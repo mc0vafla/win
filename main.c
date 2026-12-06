@@ -77,7 +77,7 @@
 #define MAX_AUTOSTART 32
 #define MAX_OUTPUT_CFGS 16
 #define MAX_SWITCHER_ITEMS 16
-#define MAX_WORKSPACES 8
+#define MAX_WORKSPACES 4
 #define WS_DIVIDER_PX 24
 #define MAX_LAUNCHER_APPS 512
 #define LAUNCHER_MAX_VISIBLE 8
@@ -5130,7 +5130,7 @@ static void move_focused_to_workspace(struct wm_server *server, int delta) {
 	struct wm_output *out = output_for_toplevel(t);
 	if (!out) return;
 	int new_ws = out->active_ws + delta;
-	if (new_ws < 0) return;
+	if (new_ws < 0 || new_ws >= MAX_WORKSPACES) return;
 	t->workspace = new_ws;
 	switch_workspace(server, out, new_ws);
 }
