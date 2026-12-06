@@ -3,6 +3,7 @@
 
 #include <ctype.h>
 #include <dirent.h>
+#include <dlfcn.h>
 #include <fcntl.h>
 #include <sys/socket.h>
 #include <sys/un.h>
@@ -67,7 +68,7 @@
 
 #define WM_WORKER_THREADS 2
 #define RESIZE_THROTTLE_MS 16
-#define ANIM_TICK_MS 16
+#define ANIM_TICK_MS 7
 #define MAX_BINDS 64
 #define MAX_WINDOW_RULES 32
 #define MAX_AUTOSTART 32
@@ -79,7 +80,10 @@
 #define LAUNCHER_MAX_VISIBLE 8
 #define TILING_GAP 8
 #define TILING_ACTIVE_BORDER_PX 2
-#define BAR_H 28
+#define BAR_H 22
+#define MAX_TRAY_ITEMS 16
+#define MAX_NOTIFS 32
+#define MAX_WIFI_NETS 32
 
 #define DEFAULT_BORDER_PX 2
 #define DEFAULT_TITLEBAR_H 0
@@ -99,6 +103,7 @@ enum wm_task_type {
 	TASK_WRITE_FILE,
 	TASK_SCAN_APPS,
 	TASK_POLL_VOL,
+	TASK_POLL_CC,
 };
 
 enum bind_action {
@@ -128,6 +133,8 @@ enum bind_action {
 	ACT_WS_DOWN,
 	ACT_MOVE_WS_UP,
 	ACT_MOVE_WS_DOWN,
+	ACT_SWITCH_LAYOUT,
+	ACT_TOGGLE_CC,
 	ACT_RELOAD,
 	ACT_EXIT,
 };
@@ -181,6 +188,7 @@ struct wm_window_rule {
 	float opacity;
 	int width;
 	int height;
+	float proportion;
 	int workspace;
 	bool has_floating;
 	bool floating;
@@ -226,6 +234,12 @@ struct wm_config {
 	struct wm_window_rule window_rules[MAX_WINDOW_RULES];
 	int window_rule_count;
 
+	int cc_w;
+	int cc_h;
+	int cc_warm_temp;
+	bool cc_dnd;
+	int cc_notif_timeout;
+
 	struct wm_animations_cfg anims;
 };
 
@@ -259,6 +273,7 @@ struct wm_server {
 	struct wlr_scene *scene;
 	struct wlr_scene_output_layout *scene_layout;
 	struct wlr_scene_tree *bg_tree;
+	struct wlr_scene_tree *warmth_tree;
 
 	struct wlr_xdg_shell *xdg_shell;
 	struct wlr_xdg_decoration_manager_v1 *xdg_deco_mgr;
@@ -284,6 +299,7 @@ struct wm_server {
 
 	enum cursor_mode cursor_mode;
 	struct wm_toplevel *grabbed_toplevel;
+	struct wm_toplevel *last_hover_toplevel;
 	double grab_x, grab_y;
 	struct wlr_box grab_geobox;
 	uint32_t resize_edges;
@@ -385,6 +401,88 @@ struct wm_server {
 	struct wl_event_source *bar_timer;
 	int bar_vol;
 	int bar_tick;
+	xkb_layout_index_t kb_layout;
+	pid_t xwayland_pid;
+
+	void *sdbus_dl;
+	void *tray_bus;
+	struct wl_event_source *tray_source;
+	struct {
+		char service[128];
+		char unique_name[128];
+		char path[128];
+		char menu_path[128];
+		char icon_name[128];
+		struct wlr_buffer *icon_buf;
+	} tray_items[MAX_TRAY_ITEMS];
+	int tray_count;
+
+	struct wlr_scene_tree *tray_menu_tree;
+	bool tray_menu_active;
+	int tray_menu_x, tray_menu_y, tray_menu_w, tray_menu_h;
+	int tray_menu_sel;
+	bool tray_menu_is_min;
+	struct wm_toplevel *tray_menu_toplevel;
+	char tray_menu_svc[128];
+	char tray_menu_path[128];
+	struct {
+		int32_t id;
+		char label[128];
+		bool enabled;
+		bool separator;
+	} tray_menu_items[24];
+	int tray_menu_count;
+
+	struct {
+		uint32_t id;
+		char app[64];
+		char summary[128];
+		char body[256];
+		bool toast_visible;
+		int64_t expire_ms;
+	} notifs[MAX_NOTIFS];
+	int notif_count;
+	uint32_t next_notif_id;
+	struct wlr_scene_tree *notif_tree;
+	struct wl_event_source *notif_timer;
+	bool dnd;
+	double notif_anim_x, notif_target_x, notif_vel_x;
+	bool notif_animating;
+	double notif_alpha, notif_vel_alpha;
+	bool notif_animating_alpha, notif_closing;
+	int notif_base_x;
+
+	struct wlr_scene_tree *cc_tree;
+	bool cc_active, cc_closing;
+	int cc_x, cc_y, cc_w, cc_h;
+	double cc_anim_y, cc_target_y, cc_vel_y;
+	bool cc_animating;
+	double cc_alpha, cc_vel_alpha;
+	bool cc_animating_alpha;
+	int cc_hover_btn;
+	double cc_btn_anim[4], cc_btn_vel[4];
+	double cc_btn_press[4], cc_btn_pvel[4];
+	pthread_mutex_t cc_mutex;
+	bool wifi_enabled;
+	char power_mode[32];
+	struct {
+		char ssid[64];
+		int signal;
+		bool active;
+		bool saved;
+	} wifi_nets[MAX_WIFI_NETS];
+	int wifi_count;
+	int wifi_scroll;
+	bool cc_dirty;
+	int64_t wifi_lock_ms;
+	int64_t power_lock_ms;
+
+	struct wlr_scene_tree *wifi_pw_tree;
+	bool wifi_pw_active;
+	char wifi_pw_ssid[64];
+	char wifi_pw_buf[128];
+	bool wifi_pw_show;
+	int wifi_pw_x, wifi_pw_y, wifi_pw_w, wifi_pw_h;
 };
 
 struct wm_output {
@@ -409,9 +507,15 @@ struct wm_output {
 	struct wlr_scene_buffer *ws_bg_nodes[MAX_WORKSPACES];
 	struct wlr_buffer *wp_buf;
 	struct wlr_scene_buffer *bg_node;
+	bool tiling_mode;
 	bool bar_enabled;
 	struct wlr_scene_buffer *bar_node;
 	struct wlr_scene_rect *warmth_rect;
+	double ov_scale;
+	int ov_start_x, ov_start_y, ov_ws_w, ov_ws_h, ov_ws_gap, ov_ws_count;
+	struct wlr_scene_rect *ov_bg_rect;
+	struct wlr_scene_rect *ov_ws_bdr_rect;
+	struct wlr_scene_rect *ov_ws_bg_rects[MAX_WORKSPACES];
 };
 
 struct wm_toplevel {
@@ -447,16 +551,24 @@ struct wm_toplevel {
 	struct wm_anim_spec pos_anim_spec;
 	double anim_alpha, target_alpha, vel_alpha;
 	bool animating_alpha;
+	double cur_opacity, target_opacity, vel_opacity;
+	bool animating_opacity;
+	double anim_tile_w, target_tile_w, vel_tile_w;
+	bool animating_tile_w;
 
 	int frame_w;
 	int frame_h;
 	int tile_width;
+	double ov_win_scale;
 	int workspace;
 	bool active;
 	bool minimized;
 	bool maximized;
+	bool is_fullscreen;
 	bool closing;
 	bool force_floating;
+	bool pending_fullscreen;
+	bool pending_maximize;
 	float rule_opacity;
 	struct wlr_box saved_geo;
 	struct wlr_box pre_tile_geo;
@@ -503,7 +615,7 @@ static const float COL_SW_BG[4]           = {0.10f, 0.10f, 0.10f, 0.92f};
 static const float COL_SW_BORDER[4]       = {0.42f, 0.42f, 0.42f, 0.95f};
 static const float COL_SW_SEL[4]          = {0.35f, 0.50f, 0.65f, 0.95f};
 static const float COL_SW_FALLBACK[4]     = {0.25f, 0.25f, 0.25f, 1.00f};
-static const float COL_SW_MIN_DOT[4]      = {0.80f, 0.68f, 0.35f, 1.00f};
+static const float COL_SW_MIN_DOT[4]      = {0.90f, 0.42f, 0.50f, 1.00f};
 
 static void pixel_buffer_destroy(struct wlr_buffer *wlr_buf) {
 	struct wm_pixel_buffer *buf = wl_container_of(wlr_buf, buf, base);
@@ -914,48 +1026,32 @@ static struct wlr_buffer *load_app_icon_buffer(const char *app_id) {
 
 static void init_default_animations(struct wm_animations_cfg *a) {
 	a->screenshot_ui_open = (struct wm_anim_spec){
-		.kind = ANIM_EASE_OUT_QUAD, .duration_ms = 200
+		.kind = ANIM_EASE_OUT_QUAD, .duration_ms = 100
 	};
 	a->workspace_switch = (struct wm_anim_spec){
-		.kind = ANIM_SPRING, .damping_ratio = 0.92, .stiffness = 380, .epsilon = 0.0005
+		.kind = ANIM_SPRING, .damping_ratio = 0.92, .stiffness = 1520, .epsilon = 0.0005
 	};
 	a->window_open = (struct wm_anim_spec){
-		.kind = ANIM_SPRING, .damping_ratio = 0.92, .stiffness = 380, .epsilon = 0.0005
+		.kind = ANIM_SPRING, .damping_ratio = 0.92, .stiffness = 1520, .epsilon = 0.0005
 	};
 	a->window_close = (struct wm_anim_spec){
-		.kind = ANIM_EASE_OUT_QUAD, .duration_ms = 180
+		.kind = ANIM_EASE_OUT_QUAD, .duration_ms = 90
 	};
 	a->horizontal_view_movement = (struct wm_anim_spec){
-		.kind = ANIM_SPRING, .damping_ratio = 0.92, .stiffness = 380, .epsilon = 0.0005
+		.kind = ANIM_SPRING, .damping_ratio = 0.92, .stiffness = 1520, .epsilon = 0.0005
 	};
 	a->window_movement = (struct wm_anim_spec){
-		.kind = ANIM_SPRING, .damping_ratio = 0.92, .stiffness = 380, .epsilon = 0.0005
+		.kind = ANIM_SPRING, .damping_ratio = 0.92, .stiffness = 1520, .epsilon = 0.0005
 	};
 	a->window_resize = (struct wm_anim_spec){
-		.kind = ANIM_SPRING, .damping_ratio = 0.92, .stiffness = 420, .epsilon = 0.0005
+		.kind = ANIM_SPRING, .damping_ratio = 0.92, .stiffness = 1680, .epsilon = 0.0005
 	};
 	a->config_notification_open_close = (struct wm_anim_spec){
-		.kind = ANIM_SPRING, .damping_ratio = 0.92, .stiffness = 380, .epsilon = 0.001
+		.kind = ANIM_SPRING, .damping_ratio = 0.92, .stiffness = 1520, .epsilon = 0.001
 	};
 	a->overview_open_close = (struct wm_anim_spec){
-		.kind = ANIM_SPRING, .damping_ratio = 0.92, .stiffness = 380, .epsilon = 0.0005
+		.kind = ANIM_SPRING, .damping_ratio = 0.92, .stiffness = 1520, .epsilon = 0.0005
 	};
-}
-
-static struct wm_anim_spec *find_anim_spec(
-	struct wm_animations_cfg *a,
-	const char *name
-) {
-	if (strcmp(name, "screenshot-ui-open") == 0) return &a->screenshot_ui_open;
-	if (strcmp(name, "workspace-switch") == 0) return &a->workspace_switch;
-	if (strcmp(name, "window-open") == 0) return &a->window_open;
-	if (strcmp(name, "window-close") == 0) return &a->window_close;
-	if (strcmp(name, "horizontal-view-movement") == 0) return &a->horizontal_view_movement;
-	if (strcmp(name, "window-movement") == 0) return &a->window_movement;
-	if (strcmp(name, "window-resize") == 0) return &a->window_resize;
-	if (strcmp(name, "config-notification-open-close") == 0) return &a->config_notification_open_close;
-	if (strcmp(name, "overview-open-close") == 0) return &a->overview_open_close;
-	return NULL;
 }
 
 static uint32_t parse_mod_name(const char *val) {
@@ -1033,6 +1129,7 @@ static void add_default_binds(struct wm_config *cfg) {
 		{WLR_MODIFIER_CTRL, true, XKB_KEY_2, ACT_MOVE_MONITOR_RIGHT, ""},
 		{0, true, XKB_KEY_3, ACT_COL_WIDTH_FULL, ""},
 		{0, true, XKB_KEY_t, ACT_CENTER_WINDOW, ""},
+		{0, true, XKB_KEY_b, ACT_TOGGLE_CC, ""},
 		{0, true, XKB_KEY_a, ACT_FOCUS_COL_LEFT, ""},
 		{0, true, XKB_KEY_d, ACT_FOCUS_COL_RIGHT, ""},
 		{WLR_MODIFIER_CTRL, true, XKB_KEY_a, ACT_MOVE_COL_LEFT, ""},
@@ -1041,6 +1138,7 @@ static void add_default_binds(struct wm_config *cfg) {
 		{0, true, XKB_KEY_e, ACT_TOGGLE_OVERVIEW, ""},
 		{0, true, XKB_KEY_r, ACT_SCREENSHOT, ""},
 		{0, true, XKB_KEY_Tab, ACT_NEXT_WINDOW, ""},
+		{0, true, XKB_KEY_space, ACT_SWITCH_LAYOUT, ""},
 		{0, true, XKB_KEY_r, ACT_RELOAD, ""},
 		{0, true, XKB_KEY_Escape, ACT_EXIT, ""},
 	};
@@ -1112,6 +1210,7 @@ static void write_default_config(const char *path) {
 		"Mod+Ctrl+2 = move_monitor_right\n"
 		"3 = col_width_full\n"
 		"t = center_window\n"
+		"b = toggle_control_center\n"
 		"a = focus_column_left\n"
 		"d = focus_column_right\n"
 		"Mod+Ctrl+a = move_column_left\n"
@@ -1120,43 +1219,18 @@ static void write_default_config(const char *path) {
 		"e = toggle_overview\n"
 		"r = screenshot\n"
 		"Tab = next_window\n"
+		"space = switch_layout\n"
+		"\n[control_center]\n"
+		"width = 360\n"
+		"height = 420\n"
+		"warm_temp = 4500\n"
+		"dnd = false\n"
+		"notif_timeout = 5000\n"
 		"\n[window_rules]\n"
 		"# rule = app_id:l-term opacity=0.90\n"
 		"# rule = app_id:mpv float opacity=1.0\n"
 		"r = reload\n"
 		"Escape = exit\n"
-		"\n"
-		"animations {\n"
-		"    screenshot-ui-open {\n"
-		"        duration-ms 200\n"
-		"        curve \"ease-out-quad\"\n"
-		"    }\n"
-		"    workspace-switch {\n"
-		"        spring damping-ratio=0.7 stiffness=1200 epsilon=0.0001\n"
-		"    }\n"
-		"    window-open {\n"
-		"        spring damping-ratio=0.6 stiffness=1000 epsilon=0.0001\n"
-		"    }\n"
-		"    window-close {\n"
-		"        duration-ms 150\n"
-		"        curve \"ease-out-quad\"\n"
-		"    }\n"
-		"    horizontal-view-movement {\n"
-		"        spring damping-ratio=0.8 stiffness=800 epsilon=0.0001\n"
-		"    }\n"
-		"    window-movement {\n"
-		"        spring damping-ratio=0.7 stiffness=1000 epsilon=0.0001\n"
-		"    }\n"
-		"    window-resize {\n"
-		"        spring damping-ratio=0.7 stiffness=1500 epsilon=0.0001\n"
-		"    }\n"
-		"    config-notification-open-close {\n"
-		"        spring damping-ratio=0.5 stiffness=1200 epsilon=0.001\n"
-		"    }\n"
-		"    overview-open-close {\n"
-		"        spring damping-ratio=0.8 stiffness=900 epsilon=0.0001\n"
-		"    }\n"
-		"}\n"
 	);
 	fclose(f);
 }
@@ -1220,6 +1294,11 @@ static void load_config(struct wm_server *server) {
 	cfg->repeat_delay = 600;
 	cfg->output_scale = 1.0f;
 	cfg->output_transform = WL_OUTPUT_TRANSFORM_NORMAL;
+	cfg->cc_w = 360;
+	cfg->cc_h = 420;
+	cfg->cc_warm_temp = 4500;
+	cfg->cc_dnd = false;
+	cfg->cc_notif_timeout = 5000;
 	init_default_animations(&cfg->anims);
 	add_default_binds(cfg);
 
@@ -1250,50 +1329,9 @@ static void load_config(struct wm_server *server) {
 
 	char section[64] = "";
 	char line[512];
-	int anim_depth = 0;
-	struct wm_anim_spec *cur_anim = NULL;
-
 	while (fgets(line, sizeof(line), f)) {
 		char *p = trim_str(line);
 		if (*p == '\0' || *p == '#' || *p == ';') continue;
-
-		if (anim_depth == 0 && strncmp(p, "animations", 10) == 0 &&
-		    strchr(p, '{') != NULL) {
-			anim_depth = 1;
-			cur_anim = NULL;
-			continue;
-		}
-		if (anim_depth > 0) {
-			if (strcmp(p, "}") == 0) {
-				anim_depth--;
-				if (anim_depth == 1) cur_anim = NULL;
-				continue;
-			}
-			if (anim_depth == 1) {
-				char *brace = strchr(p, '{');
-				if (brace) {
-					*brace = '\0';
-					cur_anim = find_anim_spec(&cfg->anims, trim_str(p));
-					anim_depth = 2;
-				}
-				continue;
-			}
-			if (anim_depth == 2 && cur_anim != NULL) {
-				if (strncmp(p, "duration-ms", 11) == 0) {
-					cur_anim->kind = ANIM_EASE_OUT_QUAD;
-					cur_anim->duration_ms = atoi(trim_str(p + 11));
-				} else if (strncmp(p, "spring", 6) == 0) {
-					cur_anim->kind = ANIM_SPRING;
-					char *dp = strstr(p, "damping-ratio=");
-					char *sp = strstr(p, "stiffness=");
-					char *ep = strstr(p, "epsilon=");
-					if (dp) cur_anim->damping_ratio = atof(dp + 14);
-					if (sp) cur_anim->stiffness = atof(sp + 10);
-					if (ep) cur_anim->epsilon = atof(ep + 8);
-				}
-				continue;
-			}
-		}
 
 		if (*p == '[') {
 			char *end = strchr(p, ']');
@@ -1353,10 +1391,10 @@ static void load_config(struct wm_server *server) {
 				cfg->color_temp = (int)llround(6500.0f - w * 4000.0f);
 			} else if (strcasecmp(key, "repeat_rate") == 0) {
 				int rr = atoi(val);
-				if (rr >= 1 && rr <= 200) cfg->repeat_rate = rr;
+				if (rr >= 1 && rr <= 1000) cfg->repeat_rate = rr;
 			} else if (strcasecmp(key, "repeat_delay") == 0) {
 				int rd = atoi(val);
-				if (rd >= 50 && rd <= 2000) cfg->repeat_delay = rd;
+				if (rd >= 0 && rd <= 5000) cfg->repeat_delay = rd;
 			}
 		} else if (strcasecmp(section, "display") == 0) {
 			if (strcasecmp(key, "wallpaper") == 0) {
@@ -1377,16 +1415,30 @@ static void load_config(struct wm_server *server) {
 					oc->transform = WL_OUTPUT_TRANSFORM_NORMAL;
 				}
 				if (oc) snprintf(oc->wallpaper, sizeof(oc->wallpaper), "%s", val);
-			} else if (strncmp(key, "output.", 7) == 0 &&
-			    cfg->output_cfg_count < MAX_OUTPUT_CFGS) {
-				struct wm_output_cfg *oc = &cfg->output_cfgs[cfg->output_cfg_count];
-				snprintf(oc->name, sizeof(oc->name), "%s", key + 7);
+			} else if (strncmp(key, "output.", 7) == 0) {
+				const char *oname = key + 7;
+				struct wm_output_cfg *oc = NULL;
+				for (int oi = 0; oi < cfg->output_cfg_count; oi++) {
+					if (strcmp(cfg->output_cfgs[oi].name, oname) == 0) {
+						oc = &cfg->output_cfgs[oi];
+						break;
+					}
+				}
+				if (!oc) {
+					if (cfg->output_cfg_count >= MAX_OUTPUT_CFGS) continue;
+					oc = &cfg->output_cfgs[cfg->output_cfg_count++];
+					snprintf(oc->name, sizeof(oc->name), "%s", oname);
+				}
 				oc->scale = 1.0f;
 				oc->transform = WL_OUTPUT_TRANSFORM_NORMAL;
 				char mode_str[64] = "", tr_str[32] = "normal", flag_str[16] = "";
 				float sc = 1.0f;
 				sscanf(val, "%63s %f %31s %15s", mode_str, &sc, tr_str, flag_str);
 				if (strcasecmp(flag_str, "b") == 0 || strcasecmp(flag_str, "bar") == 0) oc->bar = true;
+				if (strcasecmp(tr_str, "b") == 0 || strcasecmp(tr_str, "bar") == 0) {
+					oc->bar = true;
+					snprintf(tr_str, sizeof(tr_str), "normal");
+				}
 				int w = 0, h = 0, hz = 0;
 				if (sscanf(mode_str, "%dx%d@%d", &w, &h, &hz) >= 2) {
 					oc->w = w;
@@ -1395,7 +1447,6 @@ static void load_config(struct wm_server *server) {
 				}
 				if (sc > 0.25f && sc <= 4.0f) oc->scale = sc;
 				oc->transform = parse_transform(tr_str);
-				cfg->output_cfg_count++;
 			} else if (strcasecmp(key, "mode") == 0 && strcasecmp(val, "preferred") != 0) {
 				int w = 0, h = 0, hz = 0;
 				if (sscanf(val, "%dx%d@%d", &w, &h, &hz) >= 2 && w > 0 && h > 0) {
@@ -1409,7 +1460,7 @@ static void load_config(struct wm_server *server) {
 			} else if (strcasecmp(key, "transform") == 0) {
 				cfg->output_transform = parse_transform(val);
 			} else if (strcasecmp(key, "bar") == 0) {
-				cfg->output_bar = (strcasecmp(val, "true") == 0 || strcmp(val, "1") == 0 || strcasecmp(val, "b") == 0);
+				cfg->output_bar = (strcasecmp(val, "true") == 0 || strcmp(val, "1") == 0 || strcasecmp(val, "b") == 0 || strcasecmp(val, "bar") == 0);
 			}
 		} else if (strcasecmp(section, "autostart") == 0) {
 			if (strcasecmp(key, "exec") == 0 &&
@@ -1473,11 +1524,30 @@ static void load_config(struct wm_server *server) {
 			else if (strcasecmp(val, "focus_column_right") == 0) b->action = ACT_FOCUS_COL_RIGHT;
 			else if (strcasecmp(val, "move_column_left") == 0) b->action = ACT_MOVE_COL_LEFT;
 			else if (strcasecmp(val, "move_column_right") == 0) b->action = ACT_MOVE_COL_RIGHT;
+			else if (strcasecmp(val, "toggle_control_center") == 0 || strcasecmp(val, "control_center") == 0) b->action = ACT_TOGGLE_CC;
+			else if (strcasecmp(val, "switch_layout") == 0 || strcasecmp(val, "next_layout") == 0 || strcasecmp(val, "toggle_layout") == 0) b->action = ACT_SWITCH_LAYOUT;
 			else if (strcasecmp(val, "reload") == 0) b->action = ACT_RELOAD;
 			else if (strcasecmp(val, "exit") == 0) b->action = ACT_EXIT;
 			else continue;
 
 			if (b == &cfg->binds[cfg->bind_count]) cfg->bind_count++;
+		} else if (strcasecmp(section, "control_center") == 0) {
+			if (strcasecmp(key, "width") == 0) {
+				int v = atoi(val);
+				if (v >= 300 && v <= 640) cfg->cc_w = v;
+			} else if (strcasecmp(key, "height") == 0) {
+				int v = atoi(val);
+				if (v >= 320 && v <= 760) cfg->cc_h = v;
+			} else if (strcasecmp(key, "warm_temp") == 0) {
+				int v = atoi(val);
+				if (v >= 2000 && v <= 6400) cfg->cc_warm_temp = v;
+			} else if (strcasecmp(key, "dnd") == 0) {
+				cfg->cc_dnd = (strcasecmp(val, "true") == 0 || strcmp(val, "1") == 0);
+				server->dnd = cfg->cc_dnd;
+			} else if (strcasecmp(key, "notif_timeout") == 0) {
+				int v = atoi(val);
+				if (v >= 1000 && v <= 30000) cfg->cc_notif_timeout = v;
+			}
 		} else if (strcasecmp(section, "window_rules") == 0 && strcasecmp(key, "rule") == 0) {
 			if (cfg->window_rule_count < MAX_WINDOW_RULES) {
 				struct wm_window_rule *r = &cfg->window_rules[cfg->window_rule_count];
@@ -1497,6 +1567,8 @@ static void load_config(struct wm_server *server) {
 						if (r->opacity >= 0.1f && r->opacity <= 1.0f) r->has_opacity = true;
 					} else if (strncasecmp(tok, "width=", 6) == 0) {
 						r->width = atoi(tok + 6);
+					} else if (strncasecmp(tok, "proportion=", 11) == 0) {
+						r->proportion = strtof(tok + 11, NULL);
 					} else if (strncasecmp(tok, "height=", 7) == 0) {
 						r->height = atoi(tok + 7);
 					} else if (strncasecmp(tok, "workspace=", 10) == 0) {
@@ -1522,6 +1594,8 @@ static void load_config(struct wm_server *server) {
 
 static void scan_desktop_apps(struct wm_server *server);
 
+static int64_t monotonic_ms(void);
+
 static void *worker_thread_main(void *arg) {
 	struct wm_server *server = arg;
 	for (;;) {
@@ -1541,7 +1615,9 @@ static void *worker_thread_main(void *arg) {
 		if (task->type == TASK_SPAWN) {
 			pid_t pid = fork();
 			if (pid == 0) {
-				signal(SIGCHLD, SIG_DFL);
+				struct sigaction dfl = {0};
+				dfl.sa_handler = SIG_DFL;
+				sigaction(SIGCHLD, &dfl, NULL);
 				setsid();
 				if (strncmp(task->cmd, "fish:", 5) == 0) {
 					execlp("fish", "fish", "-c", task->cmd + 5, (char *)NULL);
@@ -1583,17 +1659,106 @@ static void *worker_thread_main(void *arg) {
 				}
 				pclose(fp);
 			}
+		} else if (task->type == TASK_POLL_CC) {
+			bool wf_on = false;
+			FILE *fp1 = popen("nmcli radio wifi 2>/dev/null", "r");
+			if (fp1) {
+				char b[64] = "";
+				if (fgets(b, sizeof(b), fp1)) wf_on = (strncasecmp(trim_str(b), "enabled", 7) == 0);
+				pclose(fp1);
+			}
+			char pm[32] = "balanced";
+			FILE *fp2 = popen("powerprofilesctl get 2>/dev/null", "r");
+			if (fp2) {
+				char b[64] = "";
+				if (fgets(b, sizeof(b), fp2)) {
+					char *t = trim_str(b);
+					if (t[0]) snprintf(pm, sizeof(pm), "%s", t);
+				}
+				pclose(fp2);
+			}
+			char w_ssids[MAX_WIFI_NETS][64];
+			int w_sigs[MAX_WIFI_NETS];
+			bool w_acts[MAX_WIFI_NETS];
+			int wc = 0;
+			FILE *fp3 = popen("nmcli -t -f ACTIVE,SSID,SIGNAL dev wifi list 2>/dev/null", "r");
+			if (fp3) {
+				char line[256];
+				while (fgets(line, sizeof(line), fp3) && wc < MAX_WIFI_NETS) {
+					char *p = trim_str(line);
+					char *c1 = strchr(p, ':');
+					if (!c1) continue;
+					*c1 = '\0';
+					char *rest = c1 + 1;
+					char *c2 = strrchr(rest, ':');
+					if (!c2) continue;
+					*c2 = '\0';
+					if (!rest[0]) continue;
+					bool dup = false;
+					for (int k = 0; k < wc; k++) {
+						if (strcmp(w_ssids[k], rest) == 0) { dup = true; break; }
+					}
+					if (dup) continue;
+					w_acts[wc] = (strcmp(p, "yes") == 0 || strcmp(p, "да") == 0 || strcmp(p, "*") == 0);
+					snprintf(w_ssids[wc], 64, "%s", rest);
+					w_sigs[wc] = atoi(c2 + 1);
+					wc++;
+				}
+				pclose(fp3);
+			}
+			bool w_saved[MAX_WIFI_NETS] = {false};
+			FILE *fp4 = popen("nmcli -t -f NAME,TYPE connection show 2>/dev/null", "r");
+			if (fp4) {
+				char cline[256];
+				while (fgets(cline, sizeof(cline), fp4)) {
+					char *cp = trim_str(cline);
+					char *sep = strrchr(cp, ':');
+					if (!sep) continue;
+					*sep = '\0';
+					if (strstr(sep + 1, "wireless") == NULL) continue;
+					for (int k = 0; k < wc; k++) {
+						if (strcmp(w_ssids[k], cp) == 0) w_saved[k] = true;
+					}
+				}
+				pclose(fp4);
+			}
+			int64_t now_ms = monotonic_ms();
+			pthread_mutex_lock(&server->cc_mutex);
+			if (now_ms >= server->wifi_lock_ms) {
+				server->wifi_enabled = wf_on;
+				if (!wf_on) wc = 0;
+				server->wifi_count = wc;
+				for (int k = 0; k < wc; k++) {
+					memcpy(server->wifi_nets[k].ssid, w_ssids[k], 64);
+					server->wifi_nets[k].signal = w_sigs[k];
+					server->wifi_nets[k].active = w_acts[k];
+					server->wifi_nets[k].saved = w_saved[k];
+				}
+			}
+			if (now_ms >= server->power_lock_ms) {
+				snprintf(server->power_mode, sizeof(server->power_mode), "%s", pm);
+			}
+			pthread_mutex_unlock(&server->cc_mutex);
+			__atomic_store_n(&server->cc_dirty, true, __ATOMIC_RELEASE);
+			uint64_t one = 1;
+			ssize_t ignored = write(server->notify_fd, &one, sizeof(one));
+			(void)ignored;
 		}
 		free(task);
 	}
 	return NULL;
 }
 
+static void render_control_center_ui(struct wm_server *server);
+
 static int handle_worker_notify(int fd, uint32_t mask, void *data) {
 	(void)mask;
-	(void)data;
+	struct wm_server *server = data;
 	uint64_t count = 0;
 	while (read(fd, &count, sizeof(count)) > 0) {}
+	if (__atomic_exchange_n(&server->cc_dirty, false, __ATOMIC_ACQ_REL) && server->cc_active) {
+		render_control_center_ui(server);
+	}
 	return 0;
 }
 
@@ -1718,11 +1883,91 @@ static struct wm_output *output_for_toplevel(struct wm_toplevel *t) {
 
 static void effective_output_box(struct wm_server *server, struct wm_output *out, struct wlr_box *ob);
 
+static bool toplevel_is_tiled(struct wm_toplevel *t) {
+	if (!t || t->force_floating || t->is_fullscreen || t->maximized) return false;
+	struct wm_output *out = output_for_toplevel(t);
+	return out ? out->tiling_mode : t->server->tiling_mode;
+}
+
+static void clip_toplevel_to_output(struct wm_toplevel *t, struct wm_output *out, const struct wlr_box *out_box) {
+	if (!t || !t->content_tree) return;
+	if (!out || !out->tiling_mode || t->server->overview_mode || t->is_fullscreen || t->maximized) {
+		wlr_scene_subsurface_tree_set_clip(&t->content_tree->node, NULL);
+		return;
+	}
+	int tx = t->scene_tree->node.x;
+	int bpx = TILING_ACTIVE_BORDER_PX;
+	struct wlr_box geo = t->xdg_toplevel->base->geometry;
+	int cw = geo.width > 0 ? geo.width : (t->frame_w - 2 * bpx);
+	int ch = geo.height > 0 ? geo.height : (t->frame_h - 2 * bpx);
+	if (cw < 1) cw = 1;
+	if (ch < 1) ch = 1;
+	int c_l = out_box->x - (tx + bpx);
+	if (c_l < 0) c_l = 0;
+	int c_r = (out_box->x + out_box->width) - (tx + bpx);
+	if (c_r > cw) c_r = cw;
+	if (c_r <= c_l) {
+		wlr_scene_node_set_enabled(&t->content_tree->node, false);
+		wlr_scene_subsurface_tree_set_clip(&t->content_tree->node, NULL);
+	} else {
+		wlr_scene_node_set_enabled(&t->content_tree->node, true);
+		if (c_l > 0 || c_r < cw) {
+			struct wlr_box clip = { .x = c_l, .y = 0, .width = c_r - c_l, .height = ch };
+			wlr_scene_subsurface_tree_set_clip(&t->content_tree->node, &clip);
+		} else {
+			wlr_scene_subsurface_tree_set_clip(&t->content_tree->node, NULL);
+		}
+	}
+	int fw = t->frame_w;
+	int fh = t->frame_h;
+	int vis_l = out_box->x - tx;
+	if (vis_l < 0) vis_l = 0;
+	int vis_r = (out_box->x + out_box->width) - tx;
+	if (vis_r > fw) vis_r = fw;
+	int vis_w = vis_r > vis_l ? vis_r - vis_l : 1;
+	int r = t->server->cfg.corner_radius;
+	if (r < 0) r = 0;
+	if (r > 16) r = 16;
+	if (r > fw / 2) r = fw / 2;
+	if (r > fh / 2) r = fh / 2;
+	if (t->border_top && t->border_bottom && t->border_left && t->border_right) {
+		bool left_ok = (tx >= out_box->x);
+		bool right_ok = (tx + fw <= out_box->x + out_box->width);
+		wlr_scene_node_set_enabled(&t->border_left->node, left_ok && (fh > 2 * r));
+		wlr_scene_node_set_enabled(&t->border_right->node, right_ok && (fh > 2 * r));
+		if (vis_l > 0 || vis_r < fw) {
+			wlr_scene_node_set_enabled(&t->border_top->node, vis_r > vis_l);
+			wlr_scene_node_set_enabled(&t->border_bottom->node, vis_r > vis_l);
+			wlr_scene_node_set_position(&t->border_top->node, vis_l, 0);
+			wlr_scene_rect_set_size(t->border_top, vis_w, bpx);
+			wlr_scene_node_set_position(&t->border_bottom->node, vis_l, fh - bpx);
+			wlr_scene_rect_set_size(t->border_bottom, vis_w, bpx);
+			for (int i = 0; i < 4; i++) {
+				if (t->border_corners[i]) {
+					bool c_ok = (i == 0 || i == 2) ? (tx >= out_box->x) : (tx + fw <= out_box->x + out_box->width);
+					wlr_scene_node_set_enabled(&t->border_corners[i]->node, c_ok && r > 0 && t->server->corner_arc_active != NULL);
+				}
+			}
+		} else {
+			wlr_scene_node_set_enabled(&t->border_top->node, fw > 2 * r);
+			wlr_scene_node_set_enabled(&t->border_bottom->node, fw > 2 * r);
+			wlr_scene_node_set_position(&t->border_top->node, r, 0);
+			wlr_scene_rect_set_size(t->border_top, fw > 2 * r ? fw - 2 * r : 1, bpx);
+			wlr_scene_node_set_position(&t->border_bottom->node, r, fh - bpx);
+			wlr_scene_rect_set_size(t->border_bottom, fw > 2 * r ? fw - 2 * r : 1, bpx);
+			for (int i = 0; i < 4; i++) {
+				if (t->border_corners[i]) wlr_scene_node_set_enabled(&t->border_corners[i]->node, r > 0 && t->server->corner_arc_active != NULL);
+			}
+		}
+	}
+}
+
 static void layout_tiling(struct wm_server *server, struct wm_toplevel *focused_t) {
-	if (!server->tiling_mode || server->overview_mode) return;
+	if (server->overview_mode) return;
 
 	struct wm_output *out;
 	wl_list_for_each(out, &server->outputs, link) {
+		if (!out->tiling_mode) continue;
 		struct wlr_box out_box;
 		effective_output_box(server, out, &out_box);
 		if (out_box.width <= 0 || out_box.height <= 0) continue;
@@ -1730,7 +1975,7 @@ static void layout_tiling(struct wm_server *server, struct wm_toplevel *focused_
 		int count = 0;
 		struct wm_toplevel *t;
 		wl_list_for_each(t, &server->toplevels, link) {
-			if (!t->minimized && !t->force_floating && output_for_toplevel(t) == out && t->workspace == out->active_ws) count++;
+			if (!t->minimized && !t->force_floating && !t->is_fullscreen && !t->maximized && !(t == server->grabbed_toplevel && server->cursor_mode == CURSOR_MOVE) && output_for_toplevel(t) == out && t->workspace == out->active_ws) count++;
 		}
 		if (count == 0) continue;
 
@@ -1743,7 +1988,7 @@ static void layout_tiling(struct wm_server *server, struct wm_toplevel *focused_
 		if (count == 1) {
 			struct wm_toplevel *single = NULL;
 			wl_list_for_each(t, &server->tile_order, tile_link) {
-				if (!t->minimized && !t->force_floating && output_for_toplevel(t) == out && t->workspace == out->active_ws) {
+				if (!t->minimized && !t->force_floating && !t->is_fullscreen && !t->maximized && output_for_toplevel(t) == out && t->workspace == out->active_ws) {
 					single = t;
 					break;
 				}
@@ -1763,31 +2008,43 @@ static void layout_tiling(struct wm_server *server, struct wm_toplevel *focused_
 				}
 			}
 		}
+		if (focused_t && count > 1) {
+			double scan_x = 0.0;
+			wl_list_for_each(t, &server->tile_order, tile_link) {
+				if (t->minimized || t->force_floating || t->is_fullscreen || t->maximized || output_for_toplevel(t) != out || t->workspace != out->active_ws) continue;
+				if (t == server->grabbed_toplevel && server->cursor_mode == CURSOR_MOVE) continue;
+				int w = (t->tile_width > 0) ? t->tile_width : col_w;
+				int max_w = out_box.width - 2 * TILING_GAP - 2 * TILING_ACTIVE_BORDER_PX;
+				if (w < 120) w = 120;
+				if (w > max_w) w = max_w;
+				int fw = w + 2 * TILING_ACTIVE_BORDER_PX;
+				if (t == focused_t) {
+					double item_left = scan_x;
+					double item_right = scan_x + fw;
+					double view_w = out_box.width - 2 * TILING_GAP;
+					if (item_left < out->target_scroll_x) out->target_scroll_x = item_left;
+					else if (item_right > out->target_scroll_x + view_w) out->target_scroll_x = item_right - view_w;
+					if (fabs(out->scroll_x - out->target_scroll_x) > 0.5) {
+						out->scroll_animating = true;
+						start_anim_loop(server);
+					}
+					break;
+				}
+				scan_x += fw + TILING_GAP;
+			}
+		}
 		wl_list_for_each(t, &server->tile_order, tile_link) {
-			if (t->minimized || t->force_floating || output_for_toplevel(t) != out || t->workspace != out->active_ws) continue;
+			if (t->minimized || t->force_floating || t->is_fullscreen || t->maximized || output_for_toplevel(t) != out || t->workspace != out->active_ws) continue;
 			int w = (t->tile_width > 0) ? t->tile_width : col_w;
 			int max_w = out_box.width - 2 * TILING_GAP - 2 * TILING_ACTIVE_BORDER_PX;
 			if (w < 120) w = 120;
 			if (w > max_w) w = max_w;
 			int fw = w + 2 * TILING_ACTIVE_BORDER_PX;
 
-			if (t == focused_t && count > 1) {
-				double item_left = cur_x;
-				double item_right = cur_x + fw;
-				double view_w = out_box.width - 2 * TILING_GAP;
-				if (item_left < out->target_scroll_x) out->target_scroll_x = item_left;
-				else if (item_right > out->target_scroll_x + view_w) out->target_scroll_x = item_right - view_w;
-				if (fabs(out->scroll_x - out->target_scroll_x) > 0.5) {
-					out->scroll_animating = true;
-					start_anim_loop(server);
-				}
-			}
-
 			double tx = out_box.x + TILING_GAP + cur_x - out->scroll_x;
 			double ty = out_box.y + TILING_GAP;
 
 			if (t == server->grabbed_toplevel && server->cursor_mode == CURSOR_MOVE) {
-				cur_x += fw + TILING_GAP;
 				continue;
 			}
 			t->target_x = tx;
@@ -1803,9 +2060,11 @@ static void layout_tiling(struct wm_server *server, struct wm_toplevel *focused_
 			}
 			if (fabs(t->anim_x - tx) > 0.5 || fabs(t->anim_y - ty) > 0.5) {
 				t->animating_pos = true;
+				clip_toplevel_to_output(t, out, &out_box);
 				start_anim_loop(server);
 			} else {
-				wlr_scene_node_set_position(&t->scene_tree->node, (int)tx, (int)ty);
+				wlr_scene_node_set_position(&t->scene_tree->node, (int)llround(tx), (int)llround(ty));
+				clip_toplevel_to_output(t, out, &out_box);
 			}
 
 			wlr_xdg_toplevel_set_size(t->xdg_toplevel, w, col_h);
@@ -1817,11 +2076,11 @@ static void layout_tiling(struct wm_server *server, struct wm_toplevel *focused_
 
 static void update_toplevel_blur(struct wm_toplevel *t);
 static void opacity_iter(struct wlr_scene_buffer *buffer, int sx, int sy, void *data);
+static void apply_toplevel_content_opacity(struct wm_toplevel *t);
 static void apply_toplevel_opacity(struct wm_toplevel *t);
 static void apply_overview_scale(struct wm_toplevel *t, double scale);
 static void update_toplevel_decorations(struct wm_toplevel *toplevel);
 static struct wm_toplevel *focused_wm_toplevel(struct wm_server *server);
-
 
 static void effective_output_box(struct wm_server *server, struct wm_output *out, struct wlr_box *ob) {
 	wlr_output_layout_get_box(server->output_layout, out->wlr_output, ob);
@@ -1835,7 +2094,35 @@ static void effective_output_box(struct wm_server *server, struct wm_output *out
 static void fb_draw_text(uint32_t *px, int stride_px, int bw, int bh, int x, int y, int scale, uint32_t col, const char *txt);
 #endif
 
+static void bar_put_px(uint32_t *px, int bw, int bh, int x, int y, uint32_t col) {
+	if (x >= 0 && x < bw && y >= 0 && y < bh) px[y * bw + x] = col;
+}
+
+static void bar_fill_rect(uint32_t *px, int bw, int bh, int rx, int ry, int rw, int rh, uint32_t col) {
+	for (int y = ry; y < ry + rh; y++) {
+		for (int x = rx; x < rx + rw; x++) bar_put_px(px, bw, bh, x, y, col);
+	}
+}
+
+static void bar_draw_chip_icon(uint32_t *px, int bw, int bh, int x0, int y0, uint32_t col) {
+	bar_fill_rect(px, bw, bh, x0 + 2, y0 + 2, 10, 2, col);
+	bar_fill_rect(px, bw, bh, x0 + 2, y0 + 10, 10, 2, col);
+	bar_fill_rect(px, bw, bh, x0 + 2, y0 + 2, 2, 10, col);
+	bar_fill_rect(px, bw, bh, x0 + 10, y0 + 2, 2, 10, col);
+	bar_fill_rect(px, bw, bh, x0 + 5, y0 + 5, 4, 4, col);
+	for (int i = 4; i <= 8; i += 2) {
+		bar_fill_rect(px, bw, bh, x0 + i, y0, 1, 2, col);
+		bar_fill_rect(px, bw, bh, x0 + i, y0 + 12, 1, 2, col);
+		bar_fill_rect(px, bw, bh, x0, y0 + i, 2, 1, col);
+		bar_fill_rect(px, bw, bh, x0 + 12, y0 + i, 2, 1, col);
+	}
+	bar_fill_rect(px, bw, bh, x0 + 17, y0 + 3, 3, 9, col);
+	bar_put_px(px, bw, bh, x0 + 18, y0 + 2, col);
+	bar_put_px(px, bw, bh, x0 + 18, y0 + 12, col);
+}
+
 static struct wlr_buffer *render_bar_buffer(struct wm_server *server, struct wm_output *out, int w) {
+	(void)out;
 	int h = BAR_H;
 	if (w <= 0) return NULL;
 	size_t stride = (size_t)w * 4;
@@ -1843,12 +2130,50 @@ static struct wlr_buffer *render_bar_buffer(struct wm_server *server, struct wm_
 	if (!raw) return NULL;
 	uint32_t *px = (uint32_t *)raw;
 
-	float bg[4] = {server->cfg.canvas_color[0], server->cfg.canvas_color[1], server->cfg.canvas_color[2], 0.94f};
-	uint32_t bg_u32 = ((uint32_t)llround(bg[3] * 255.0f) << 24) |
-		((uint32_t)llround(bg[0] * bg[3] * 255.0f) << 16) |
-		((uint32_t)llround(bg[1] * bg[3] * 255.0f) << 8) |
-		(uint32_t)llround(bg[2] * bg[3] * 255.0f);
-	for (int i = 0; i < w * h; i++) px[i] = bg_u32;
+	float bg[4] = {server->cfg.canvas_color[0], server->cfg.canvas_color[1], server->cfg.canvas_color[2], 0.90f};
+	float bdr[4] = {0.58f, 0.54f, 0.49f, 0.35f};
+	int rad = server->cfg.corner_radius > 0 ? server->cfg.corner_radius : 7;
+	if (rad > 7) rad = 7;
+	if (rad > h / 2) rad = h / 2;
+	if (rad > w / 2) rad = w / 2;
+
+	for (int y = 0; y < h; y++) {
+		for (int x = 0; x < w; x++) {
+			double dx = 0.0, dy = 0.0;
+			if (y >= h - rad) {
+				dy = y - (h - rad - 0.5);
+				if (x < rad) dx = (rad - 0.5) - x;
+				else if (x >= w - rad) dx = x - (w - rad - 0.5);
+			}
+			double outer_cov = 1.0;
+			double bdr_cov = 0.0;
+			if (dx > 0.0 && dy > 0.0) {
+				double dist = sqrt(dx * dx + dy * dy);
+				outer_cov = (double)rad - dist + 0.5;
+				if (outer_cov < 0.0) outer_cov = 0.0;
+				if (outer_cov > 1.0) outer_cov = 1.0;
+				double inner_cov = dist - (double)(rad - 1) + 0.5;
+				if (inner_cov < 0.0) inner_cov = 0.0;
+				if (inner_cov > 1.0) inner_cov = 1.0;
+				bdr_cov = outer_cov < inner_cov ? outer_cov : inner_cov;
+			} else if (y == h - 1 || ((x == 0 || x == w - 1) && y >= 0)) {
+				bdr_cov = 1.0;
+			}
+			if (outer_cov > 0.001) {
+				double bg_cov = outer_cov - bdr_cov;
+				if (bg_cov < 0.0) bg_cov = 0.0;
+				double rf = bg[0] * bg[3] * bg_cov + bdr[0] * bdr[3] * bdr_cov;
+				double gf = bg[1] * bg[3] * bg_cov + bdr[1] * bdr[3] * bdr_cov;
+				double bf = bg[2] * bg[3] * bg_cov + bdr[2] * bdr[3] * bdr_cov;
+				double af = bg[3] * bg_cov + bdr[3] * bdr_cov;
+				uint8_t A = (uint8_t)llround(fmin(1.0, af) * 255.0);
+				uint8_t R = (uint8_t)llround(fmin(1.0, rf) * 255.0);
+				uint8_t G = (uint8_t)llround(fmin(1.0, gf) * 255.0);
+				uint8_t B = (uint8_t)llround(fmin(1.0, bf) * 255.0);
+				px[y * w + x] = ((uint32_t)A << 24) | ((uint32_t)R << 16) | ((uint32_t)G << 8) | B;
+			}
+		}
+	}
 
 	double used_gib = 0.0;
 	FILE *mf = fopen("/proc/meminfo", "r");
@@ -1863,10 +2188,10 @@ static struct wlr_buffer *render_bar_buffer(struct wm_server *server, struct wm_
 		if (mem_total > 0) used_gib = (double)(mem_total - mem_avail) / (1024.0 * 1024.0);
 	}
 
-	char left_txt[128];
-	snprintf(left_txt, sizeof(left_txt), "RAM %.1f GiB  WS %d", used_gib, out->active_ws + 1);
+	char ram_txt[32];
+	snprintf(ram_txt, sizeof(ram_txt), "%.1f GiB", used_gib);
 
-	const char *layout_code = "US";
+	const char *layout_code = (server->kb_layout == 1) ? "RU" : "US";
 	struct wlr_keyboard *kb = wlr_seat_get_keyboard(server->seat);
 	if (kb && kb->keymap) {
 		xkb_layout_index_t grp = kb->modifiers.group;
@@ -1874,12 +2199,8 @@ static struct wlr_buffer *render_bar_buffer(struct wm_server *server, struct wm_
 		if (lname) {
 			if (strcasestr(lname, "Russian")) layout_code = "RU";
 			else if (strcasestr(lname, "English")) layout_code = "US";
-			else layout_code = lname;
 		}
 	}
-	char lshort[8];
-	snprintf(lshort, sizeof(lshort), "%.2s", layout_code);
-	for (size_t i = 0; lshort[i]; i++) lshort[i] = (char)toupper((unsigned char)lshort[i]);
 
 	time_t now = time(NULL);
 	struct tm tm_now;
@@ -1888,39 +2209,135 @@ static struct wlr_buffer *render_bar_buffer(struct wm_server *server, struct wm_
 	strftime(time_str, sizeof(time_str), "%H:%M", &tm_now);
 
 	int vol = __atomic_load_n(&server->bar_vol, __ATOMIC_ACQUIRE);
-	char right_txt[128];
-	if (vol >= 0) {
-		snprintf(right_txt, sizeof(right_txt), "%s  VOL %d%%  %s", lshort, vol, time_str);
-	} else {
-		snprintf(right_txt, sizeof(right_txt), "%s  %s", lshort, time_str);
-	}
+	char vol_txt[24];
+	if (vol >= 0) snprintf(vol_txt, sizeof(vol_txt), "%d%%", vol);
+	else snprintf(vol_txt, sizeof(vol_txt), "--%%");
 
 	uint32_t fg = 0xFFE6E4E0;
+	int icon_y = (h - 14) / 2;
+	bar_draw_chip_icon(px, w, h, 20, icon_y, fg);
+
 #ifndef HAVE_PANGO
-	fb_draw_text(px, w, w, h, 14, 7, 2, fg, left_txt);
-	int rw = (int)strlen(right_txt) * 12;
-	fb_draw_text(px, w, w, h, w - rw - 14, 7, 2, fg, right_txt);
+	fb_draw_text(px, w, w, h, 45, 4, 2, fg, ram_txt);
+	char center_txt[32];
+	snprintf(center_txt, sizeof(center_txt), "%s  %s", time_str, layout_code);
+	int cw = (int)strlen(center_txt) * 12;
+	fb_draw_text(px, w, w, h, (w - cw) / 2, 4, 2, fg, center_txt);
+	int min_count = 0;
+	struct wm_toplevel *mt;
+	wl_list_for_each(mt, &server->toplevels, link) {
+		if (mt->minimized) min_count++;
+	}
+	int total_tray = server->tray_count + min_count;
+	int tray_w = total_tray > 0 ? (total_tray * 22 + 8) : 0;
+	int vw = (int)strlen(vol_txt) * 12;
+	fb_draw_text(px, w, w, h, w - tray_w - vw - 18, 4, 2, fg, vol_txt);
 #else
-	(void)fg;
 	cairo_surface_t *surf = cairo_image_surface_create_for_data(raw, CAIRO_FORMAT_ARGB32, w, h, (int)stride);
 	cairo_t *cr = cairo_create(surf);
 	PangoLayout *layout = pango_cairo_create_layout(cr);
-	PangoFontDescription *desc = pango_font_description_from_string("Monospace 10");
+	PangoFontDescription *desc = pango_font_description_from_string("Monospace 9");
 	pango_layout_set_font_description(layout, desc);
 	cairo_set_source_rgba(cr, 0.90, 0.89, 0.88, 1.0);
-	pango_layout_set_text(layout, left_txt, -1);
-	cairo_move_to(cr, 14, 6);
+
+	pango_layout_set_text(layout, ram_txt, -1);
+	cairo_move_to(cr, 45, 4);
 	pango_cairo_show_layout(cr, layout);
-	pango_layout_set_text(layout, right_txt, -1);
-	int tw = 0, th = 0;
-	pango_layout_get_pixel_size(layout, &tw, &th);
-	cairo_move_to(cr, w - tw - 14, 6);
+
+	char center_txt[32];
+	snprintf(center_txt, sizeof(center_txt), "%s  %s", time_str, layout_code);
+	pango_layout_set_text(layout, center_txt, -1);
+	int cw = 0, ch = 0;
+	pango_layout_get_pixel_size(layout, &cw, &ch);
+	cairo_move_to(cr, (w - cw) / 2, 4);
 	pango_cairo_show_layout(cr, layout);
+
+	int min_count = 0;
+	struct wm_toplevel *mt;
+	wl_list_for_each(mt, &server->toplevels, link) {
+		if (mt->minimized) min_count++;
+	}
+	int total_tray = server->tray_count + min_count;
+	int tray_w = total_tray > 0 ? (total_tray * 22 + 8) : 0;
+	pango_layout_set_text(layout, vol_txt, -1);
+	int vw = 0, vh = 0;
+	pango_layout_get_pixel_size(layout, &vw, &vh);
+	cairo_move_to(cr, w - tray_w - vw - 18, 4);
+	pango_cairo_show_layout(cr, layout);
+
 	pango_font_description_free(desc);
 	g_object_unref(layout);
 	cairo_destroy(cr);
 	cairo_surface_destroy(surf);
 #endif
+
+	int slot_i = 0;
+	for (int ti = 0; ti < server->tray_count; ti++, slot_i++) {
+		int ix0 = w - 14 - (total_tray - slot_i) * 22 + 4;
+		int iy0 = (h - 16) / 2;
+		struct wlr_buffer *ib = server->tray_items[ti].icon_buf;
+		if (ib && ib->impl == &pixel_buffer_impl) {
+			struct wm_pixel_buffer *pb = wl_container_of(ib, pb, base);
+			const uint8_t *src_px = pb->data;
+			for (int dy = 0; dy < 16; dy++) {
+				int sy = (dy * pb->height) / 16;
+				for (int dx = 0; dx < 16; dx++) {
+					int sx = (dx * pb->width) / 16;
+					const uint8_t *sp = src_px + (size_t)sy * pb->stride + (size_t)sx * 4;
+					uint8_t sa = sp[3];
+					if (sa == 0) continue;
+					int px_x = ix0 + dx, px_y = iy0 + dy;
+					if (px_x < 0 || px_x >= w || px_y < 0 || px_y >= h) continue;
+					uint32_t dst = px[px_y * w + px_x];
+					uint8_t da = (dst >> 24) & 0xFF, dr = (dst >> 16) & 0xFF, dg = (dst >> 8) & 0xFF, db = dst & 0xFF;
+					uint8_t inv = (uint8_t)(255 - sa);
+					uint8_t or_ = (uint8_t)(sp[2] + (dr * inv) / 255);
+					uint8_t og_ = (uint8_t)(sp[1] + (dg * inv) / 255);
+					uint8_t ob_ = (uint8_t)(sp[0] + (db * inv) / 255);
+					uint8_t oa_ = (uint8_t)(sa + (da * inv) / 255);
+					px[px_y * w + px_x] = ((uint32_t)oa_ << 24) | ((uint32_t)or_ << 16) | ((uint32_t)og_ << 8) | ob_;
+				}
+			}
+		} else {
+			bar_fill_rect(px, w, h, ix0 + 3, iy0 + 3, 10, 10, 0xFFAAAAAA);
+		}
+	}
+	wl_list_for_each(mt, &server->toplevels, link) {
+		if (!mt->minimized) continue;
+		int ix0 = w - 14 - (total_tray - slot_i) * 22 + 4;
+		int iy0 = (h - 16) / 2;
+		if (!mt->icon_buf && mt->xdg_toplevel && mt->xdg_toplevel->app_id) {
+			mt->icon_buf = load_app_icon_buffer(mt->xdg_toplevel->app_id);
+		}
+		struct wlr_buffer *ib = mt->icon_buf;
+		if (ib && ib->impl == &pixel_buffer_impl) {
+			struct wm_pixel_buffer *pb = wl_container_of(ib, pb, base);
+			const uint8_t *src_px = pb->data;
+			for (int dy = 0; dy < 16; dy++) {
+				int sy = (dy * pb->height) / 16;
+				for (int dx = 0; dx < 16; dx++) {
+					int sx = (dx * pb->width) / 16;
+					const uint8_t *sp = src_px + (size_t)sy * pb->stride + (size_t)sx * 4;
+					uint8_t sa = sp[3];
+					if (sa == 0) continue;
+					int px_x = ix0 + dx, px_y = iy0 + dy;
+					if (px_x < 0 || px_x >= w || px_y < 0 || px_y >= h) continue;
+					uint32_t dst = px[px_y * w + px_x];
+					uint8_t da = (dst >> 24) & 0xFF, dr = (dst >> 16) & 0xFF, dg = (dst >> 8) & 0xFF, db = dst & 0xFF;
+					uint8_t inv = (uint8_t)(255 - sa);
+					uint8_t or_ = (uint8_t)(sp[2] + (dr * inv) / 255);
+					uint8_t og_ = (uint8_t)(sp[1] + (dg * inv) / 255);
+					uint8_t ob_ = (uint8_t)(sp[0] + (db * inv) / 255);
+					uint8_t oa_ = (uint8_t)(sa + (da * inv) / 255);
+					px[px_y * w + px_x] = ((uint32_t)oa_ << 24) | ((uint32_t)or_ << 16) | ((uint32_t)og_ << 8) | ob_;
+				}
+			}
+		} else {
+			bar_fill_rect(px, w, h, ix0 + 3, iy0 + 3, 10, 10, 0xFFE66B80);
+		}
+		bar_fill_rect(px, w, h, ix0 + 6, h - 3, 4, 2, 0xFFE66B80);
+		slot_i++;
+	}
 
 	struct wm_pixel_buffer *buf = calloc(1, sizeof(*buf));
 	wlr_buffer_init(&buf->base, &pixel_buffer_impl, w, h);
@@ -1951,13 +2368,16 @@ static void update_output_bar(struct wm_server *server, struct wm_output *out) {
 	}
 	wlr_buffer_drop(buf);
 	wlr_scene_node_set_position(&out->bar_node->node, ob.x, ob.y);
-	wlr_scene_node_raise_to_top(&out->bar_node->node);
-	if (server->launcher_tree) wlr_scene_node_raise_to_top(&server->launcher_tree->node);
-	if (server->switcher_tree) wlr_scene_node_raise_to_top(&server->switcher_tree->node);
-	if (server->ss_tree) wlr_scene_node_raise_to_top(&server->ss_tree->node);
+	wlr_scene_node_place_above(&out->bar_node->node, &server->bg_tree->node);
+	if (server->overview_tree) wlr_scene_node_place_above(&out->bar_node->node, &server->overview_tree->node);
 }
 
 static void apply_output_warmth(struct wm_server *server, struct wm_output *out);
+static void tray_redraw_bars(struct wm_server *server);
+static void poll_cc_async(struct wm_server *server);
+static void apply_output_config_mode(struct wm_server *server, struct wlr_output *wlr_output);
+static void update_output_manager_config(struct wm_server *server);
+static void render_tray_menu_ui(struct wm_server *server);
 
 static int bar_timer_cb(void *data) {
 	struct wm_server *server = data;
@@ -1970,6 +2390,9 @@ static int bar_timer_cb(void *data) {
 			update_output_bar(server, out);
 		apply_output_warmth(server, out);
 		}
+	}
+	if (server->cc_active && (server->bar_tick % 2 == 0)) {
+		poll_cc_async(server);
 	}
 	if (any_bar && (server->bar_tick % 2 == 0)) {
 		struct wm_task *t = calloc(1, sizeof(*t));
@@ -2027,14 +2450,33 @@ static int anim_timer_cb(void *data) {
 		}
 	}
 
-	if (server->tiling_mode && !server->overview_mode) {
+	if (!server->overview_mode) {
+		bool any_tile_w_changed = false;
+		struct wm_toplevel *tw_it;
+		wl_list_for_each(tw_it, &server->toplevels, link) {
+			if (tw_it->animating_tile_w) {
+				struct wm_anim_spec tw_spec = { .stiffness = 1800.0, .damping_ratio = 0.96, .epsilon = 0.5 };
+				tw_it->animating_tile_w = step_spring(&tw_it->anim_tile_w, tw_it->target_tile_w, &tw_it->vel_tile_w, &tw_spec, dt);
+				int nw = (int)llround(tw_it->anim_tile_w);
+				if (!tw_it->animating_tile_w) nw = (int)llround(tw_it->target_tile_w);
+				if (nw != tw_it->tile_width) {
+					tw_it->tile_width = nw;
+					any_tile_w_changed = true;
+				}
+				if (tw_it->animating_tile_w) any_active = true;
+			}
+		}
+		if (any_tile_w_changed) {
+			layout_tiling(server, focused_wm_toplevel(server));
+		}
 		wl_list_for_each(out, &server->outputs, link) {
+			if (!out->tiling_mode) continue;
 			struct wlr_box out_box;
 			effective_output_box(server, out, &out_box);
 			int count = 0;
 			struct wm_toplevel *t;
 			wl_list_for_each(t, &server->tile_order, tile_link) {
-				if (!t->minimized && output_for_toplevel(t) == out && t->workspace == out->active_ws) count++;
+				if (!t->minimized && !t->force_floating && !t->is_fullscreen && !t->maximized && output_for_toplevel(t) == out && t->workspace == out->active_ws) count++;
 			}
 			if (count == 0) continue;
 			int col_w = (int)llround((out_box.width - 2 * TILING_GAP) * 0.6) - 2 * TILING_ACTIVE_BORDER_PX;
@@ -2044,7 +2486,7 @@ static int anim_timer_cb(void *data) {
 			double cur_x = 0.0;
 			if (count == 1) {
 				wl_list_for_each(t, &server->tile_order, tile_link) {
-					if (!t->minimized && !t->force_floating && output_for_toplevel(t) == out && t->workspace == out->active_ws) {
+					if (!t->minimized && !t->force_floating && !t->is_fullscreen && !t->maximized && output_for_toplevel(t) == out && t->workspace == out->active_ws) {
 						int w = (t->tile_width > 0) ? t->tile_width : col_w;
 						int max_w = out_box.width - 2 * TILING_GAP - 2 * TILING_ACTIVE_BORDER_PX;
 						if (w < 120) w = 120;
@@ -2058,19 +2500,22 @@ static int anim_timer_cb(void *data) {
 			}
 			int max_w = out_box.width - 2 * TILING_GAP - 2 * TILING_ACTIVE_BORDER_PX;
 			wl_list_for_each(t, &server->tile_order, tile_link) {
-				if (t->minimized || t->force_floating || output_for_toplevel(t) != out || t->workspace != out->active_ws) continue;
+				if (t->minimized || t->force_floating || t->is_fullscreen || t->maximized || output_for_toplevel(t) != out || t->workspace != out->active_ws) continue;
+				if (t == server->grabbed_toplevel && server->cursor_mode == CURSOR_MOVE) continue;
 				int w = (t->tile_width > 0) ? t->tile_width : col_w;
 				if (w < 120) w = 120;
 				if (w > max_w) w = max_w;
 				int fw = w + 2 * TILING_ACTIVE_BORDER_PX;
 				t->target_x = out_box.x + TILING_GAP + cur_x - out->scroll_x;
 				t->target_y = out_box.y + TILING_GAP;
-				if (out->scroll_animating && !(t == server->grabbed_toplevel && server->cursor_mode == CURSOR_MOVE)) {
+				if (out->scroll_animating && !t->animating_pos && !(t == server->grabbed_toplevel && server->cursor_mode == CURSOR_MOVE)) {
 					t->anim_x = t->target_x;
 					t->anim_y = t->target_y;
+					t->animating_pos = false;
 					bool in_view = !(t->anim_x + fw <= out_box.x || t->anim_x >= out_box.x + out_box.width);
 					if (!t->hiding_after_anim) wlr_scene_node_set_enabled(&t->scene_tree->node, in_view);
-					wlr_scene_node_set_position(&t->scene_tree->node, (int)t->anim_x, (int)t->anim_y);
+					wlr_scene_node_set_position(&t->scene_tree->node, (int)llround(t->anim_x), (int)llround(t->anim_y));
+					clip_toplevel_to_output(t, out, &out_box);
 				}
 				cur_x += fw + TILING_GAP;
 			}
@@ -2084,7 +2529,7 @@ static int anim_timer_cb(void *data) {
 	struct wm_toplevel *t;
 	wl_list_for_each(t, &server->toplevels, link) {
 		if (t->animating_alpha) {
-			struct wm_anim_spec fade_spec = { .stiffness = 520.0, .damping_ratio = 1.0, .epsilon = 0.02 };
+			struct wm_anim_spec fade_spec = { .stiffness = 2080.0, .damping_ratio = 1.0, .epsilon = 0.02 };
 			t->animating_alpha = step_spring(&t->anim_alpha, t->target_alpha, &t->vel_alpha, &fade_spec, dt);
 			apply_toplevel_opacity(t);
 			if (t->animating_alpha) {
@@ -2103,6 +2548,12 @@ static int anim_timer_cb(void *data) {
 			int ny = (int)llround(t->anim_y);
 			if (nx != t->scene_tree->node.x || ny != t->scene_tree->node.y) {
 				wlr_scene_node_set_position(&t->scene_tree->node, nx, ny);
+				struct wm_output *tout = output_for_toplevel(t);
+				if (tout && tout->tiling_mode) {
+					struct wlr_box ob;
+					effective_output_box(server, tout, &ob);
+					clip_toplevel_to_output(t, tout, &ob);
+				}
 			}
 			update_toplevel_blur(t);
 			if (t->animating_pos) {
@@ -2114,7 +2565,7 @@ static int anim_timer_cb(void *data) {
 		}
 	}
 
-	struct wm_anim_spec ui_spec = { .stiffness = 380.0, .damping_ratio = 0.92, .epsilon = 0.001 };
+	struct wm_anim_spec ui_spec = { .stiffness = 1520.0, .damping_ratio = 0.92, .epsilon = 0.001 };
 	if ((server->launcher_active || server->ln_closing) && server->launcher_tree && (server->ln_animating || server->ln_animating_alpha)) {
 		if (server->ln_animating) {
 			server->ln_animating = step_spring(&server->ln_anim_y, server->ln_target_y, &server->ln_vel_y, &ui_spec, dt);
@@ -2191,21 +2642,24 @@ static int anim_timer_cb(void *data) {
 		if (a > 1.0f) a = 1.0f;
 		if (server->overview_tree) {
 			wlr_scene_node_for_each_buffer(&server->overview_tree->node, opacity_iter, &a);
-			if (server->ov_bg_rect) {
-				float bgc[4] = {server->cfg.canvas_color[0] * 0.7f, server->cfg.canvas_color[1] * 0.7f, server->cfg.canvas_color[2] * 0.7f, 0.94f * a};
-				float bgp[4] = {bgc[0]*bgc[3], bgc[1]*bgc[3], bgc[2]*bgc[3], bgc[3]};
-				wlr_scene_rect_set_color(server->ov_bg_rect, bgp);
-			}
-			if (server->ov_ws_bdr_rect) {
-				float bc[4] = {server->cfg.accent_color[0], server->cfg.accent_color[1], server->cfg.accent_color[2], 0.80f * a};
-				float bp[4] = {bc[0]*bc[3], bc[1]*bc[3], bc[2]*bc[3], bc[3]};
-				wlr_scene_rect_set_color(server->ov_ws_bdr_rect, bp);
-			}
-			for (int wi = 0; wi < MAX_WORKSPACES; wi++) {
-				if (server->ov_ws_bg_rects[wi]) {
-					float wc[4] = {server->cfg.canvas_color[0], server->cfg.canvas_color[1], server->cfg.canvas_color[2], 0.95f * a};
-					float wp[4] = {wc[0]*wc[3], wc[1]*wc[3], wc[2]*wc[3], wc[3]};
-					wlr_scene_rect_set_color(server->ov_ws_bg_rects[wi], wp);
+			struct wm_output *oo;
+			wl_list_for_each(oo, &server->outputs, link) {
+				if (oo->ov_bg_rect) {
+					float bgc[4] = {server->cfg.canvas_color[0] * 0.7f, server->cfg.canvas_color[1] * 0.7f, server->cfg.canvas_color[2] * 0.7f, 0.94f * a};
+					float bgp[4] = {bgc[0]*bgc[3], bgc[1]*bgc[3], bgc[2]*bgc[3], bgc[3]};
+					wlr_scene_rect_set_color(oo->ov_bg_rect, bgp);
+				}
+				if (oo->ov_ws_bdr_rect) {
+					float bc[4] = {server->cfg.accent_color[0], server->cfg.accent_color[1], server->cfg.accent_color[2], 0.80f * a};
+					float bp[4] = {bc[0]*bc[3], bc[1]*bc[3], bc[2]*bc[3], bc[3]};
+					wlr_scene_rect_set_color(oo->ov_ws_bdr_rect, bp);
+				}
+				for (int wi = 0; wi < MAX_WORKSPACES; wi++) {
+					if (oo->ov_ws_bg_rects[wi]) {
+						float wc[4] = {server->cfg.canvas_color[0], server->cfg.canvas_color[1], server->cfg.canvas_color[2], 0.95f * a};
+						float wp[4] = {wc[0]*wc[3], wc[1]*wc[3], wc[2]*wc[3], wc[3]};
+						wlr_scene_rect_set_color(oo->ov_ws_bg_rects[wi], wp);
+					}
 				}
 			}
 		}
@@ -2216,9 +2670,80 @@ static int anim_timer_cb(void *data) {
 			if (server->overview_tree) {
 				wlr_scene_node_destroy(&server->overview_tree->node);
 				server->overview_tree = NULL;
-				server->ov_bg_rect = NULL;
-				server->ov_ws_bdr_rect = NULL;
-				memset(server->ov_ws_bg_rects, 0, sizeof(server->ov_ws_bg_rects));
+				struct wm_output *oo;
+				wl_list_for_each(oo, &server->outputs, link) {
+					oo->ov_bg_rect = NULL;
+					oo->ov_ws_bdr_rect = NULL;
+					memset(oo->ov_ws_bg_rects, 0, sizeof(oo->ov_ws_bg_rects));
+				}
+			}
+		}
+	}
+
+	if ((server->cc_active || server->cc_closing) && server->cc_tree) {
+		if (server->cc_animating) {
+			server->cc_animating = step_spring(&server->cc_anim_y, server->cc_target_y, &server->cc_vel_y, &ui_spec, dt);
+			wlr_scene_node_set_position(&server->cc_tree->node, server->cc_x, (int)llround(server->cc_anim_y));
+			if (server->cc_animating) any_active = true;
+		}
+		if (server->cc_animating_alpha) {
+			double cc_ta = server->cc_closing ? 0.0 : 1.0;
+			server->cc_animating_alpha = step_spring(&server->cc_alpha, cc_ta, &server->cc_vel_alpha, &ui_spec, dt);
+			float a = (float)server->cc_alpha;
+			if (a < 0.0f) a = 0.0f;
+			if (a > 1.0f) a = 1.0f;
+			wlr_scene_node_for_each_buffer(&server->cc_tree->node, opacity_iter, &a);
+			if (server->cc_animating_alpha) {
+				any_active = true;
+			} else if (server->cc_closing) {
+				server->cc_closing = false;
+				server->cc_active = false;
+				if (server->cc_tree) {
+					wlr_scene_node_destroy(&server->cc_tree->node);
+					server->cc_tree = NULL;
+				}
+			}
+		}
+		if (server->cc_active && !server->cc_closing) {
+			struct wm_anim_spec btn_spec = { .stiffness = 2000.0, .damping_ratio = 0.90, .epsilon = 0.01 };
+			bool btn_changed = false;
+			for (int bi = 0; bi < 4; bi++) {
+				double ht = (server->cc_hover_btn == bi) ? 1.0 : 0.0;
+				if (fabs(server->cc_btn_anim[bi] - ht) > 0.01 || fabs(server->cc_btn_vel[bi]) > 0.01) {
+					step_spring(&server->cc_btn_anim[bi], ht, &server->cc_btn_vel[bi], &btn_spec, dt);
+					btn_changed = true;
+					any_active = true;
+				}
+				if (fabs(server->cc_btn_press[bi]) > 0.01 || fabs(server->cc_btn_pvel[bi]) > 0.01) {
+					step_spring(&server->cc_btn_press[bi], 0.0, &server->cc_btn_pvel[bi], &btn_spec, dt);
+					btn_changed = true;
+					any_active = true;
+				}
+			}
+			if (btn_changed) render_control_center_ui(server);
+		}
+	}
+	if (server->notif_tree && (server->notif_animating || server->notif_animating_alpha)) {
+		if (server->notif_animating) {
+			server->notif_animating = step_spring(&server->notif_anim_x, server->notif_target_x, &server->notif_vel_x, &ui_spec, dt);
+			wlr_scene_node_set_position(&server->notif_tree->node, (int)llround(server->notif_anim_x), 0);
+			if (server->notif_animating) any_active = true;
+		}
+		if (server->notif_animating_alpha) {
+			double n_ta = server->notif_closing ? 0.0 : 1.0;
+			server->notif_animating_alpha = step_spring(&server->notif_alpha, n_ta, &server->notif_vel_alpha, &ui_spec, dt);
+			float a = (float)server->notif_alpha;
+			if (a < 0.0f) a = 0.0f;
+			if (a > 1.0f) a = 1.0f;
+			wlr_scene_node_for_each_buffer(&server->notif_tree->node, opacity_iter, &a);
+			if (server->notif_animating_alpha) {
+				any_active = true;
+			} else if (server->notif_closing) {
+				server->notif_closing = false;
+				if (server->notif_tree) {
+					wlr_scene_node_destroy(&server->notif_tree->node);
+					server->notif_tree = NULL;
+				}
 			}
 		}
 	}
@@ -3106,11 +3631,17 @@ static void opacity_iter(
 	}
 }
 
-static void apply_toplevel_content_opacity(struct wm_toplevel *t) {
-	float base_op = (t->rule_opacity >= 0.05f) ? t->rule_opacity : (t->active ? t->server->cfg.window_opacity : t->server->cfg.inactive_opacity);
-	float op = (t->maximized || t->xdg_toplevel->current.fullscreen) ? 1.0f : base_op;
+static float toplevel_desired_opacity(struct wm_toplevel *t) {
+	float base_op = (t->rule_opacity >= 0.05f) ? t->rule_opacity : t->server->cfg.window_opacity;
+	float op = (t->maximized || t->is_fullscreen) ? 1.0f : base_op;
 	if (op < 0.2f) op = 0.2f;
 	if (op > 1.0f) op = 1.0f;
+	return op;
+}
+
+static void apply_toplevel_content_opacity(struct wm_toplevel *t) {
+	if (!t || !t->content_tree) return;
+	float op = toplevel_desired_opacity(t);
 	float a = (float)(t->anim_alpha > 0.0 || t->animating_alpha ? t->anim_alpha : 1.0);
 	if (a < 0.0f) a = 0.0f;
 	if (a > 1.0f) a = 1.0f;
@@ -3119,10 +3650,8 @@ static void apply_toplevel_content_opacity(struct wm_toplevel *t) {
 }
 
 static void apply_toplevel_opacity(struct wm_toplevel *t) {
-	float base_op = (t->rule_opacity >= 0.05f) ? t->rule_opacity : (t->active ? t->server->cfg.window_opacity : t->server->cfg.inactive_opacity);
-	float op = (t->maximized || t->xdg_toplevel->current.fullscreen) ? 1.0f : base_op;
-	if (op < 0.2f) op = 0.2f;
-	if (op > 1.0f) op = 1.0f;
+	if (!t || !t->content_tree) return;
+	float op = toplevel_desired_opacity(t);
 	float a = (float)(t->anim_alpha > 0.0 || t->animating_alpha ? t->anim_alpha : 1.0);
 	if (a < 0.0f) a = 0.0f;
 	if (a > 1.0f) a = 1.0f;
@@ -3152,6 +3681,9 @@ static void reload_runtime_config(struct wm_server *server) {
 	load_config(server);
 	struct wm_toplevel *t;
 	wl_list_for_each(t, &server->toplevels, link) {
+		t->target_opacity = toplevel_desired_opacity(t);
+		t->cur_opacity = t->target_opacity;
+		t->animating_opacity = false;
 		update_toplevel_decorations(t);
 		apply_toplevel_opacity(t);
 	}
@@ -3168,16 +3700,17 @@ static void reload_runtime_config(struct wm_server *server) {
 				break;
 			}
 		}
+		apply_output_config_mode(server, out->wlr_output);
 		apply_output_wallpaper(out);
 		update_output_bar(server, out);
+		apply_output_warmth(server, out);
 	}
+	update_output_manager_config(server);
 	struct wm_keyboard *kb;
 	wl_list_for_each(kb, &server->keyboards, link) {
 		wlr_keyboard_set_repeat_info(kb->wlr_keyboard, server->cfg.repeat_rate, server->cfg.repeat_delay);
 	}
-	if (server->tiling_mode) {
-		layout_tiling(server, focused_wm_toplevel(server));
-	}
+	layout_tiling(server, focused_wm_toplevel(server));
 }
 
 static int handle_config_inotify(int fd, uint32_t mask, void *data) {
@@ -3484,6 +4017,18 @@ static void hide_switcher(struct wm_server *server) {
 	}
 }
 
+static void raise_overlays(struct wm_server *server) {
+	if (server->resize_outline && server->resize_outline->node.enabled) wlr_scene_node_raise_to_top(&server->resize_outline->node);
+	if (server->launcher_tree) wlr_scene_node_raise_to_top(&server->launcher_tree->node);
+	if (server->switcher_tree) wlr_scene_node_raise_to_top(&server->switcher_tree->node);
+	if (server->tray_menu_tree) wlr_scene_node_raise_to_top(&server->tray_menu_tree->node);
+	if (server->cc_tree) wlr_scene_node_raise_to_top(&server->cc_tree->node);
+	if (server->wifi_pw_tree) wlr_scene_node_raise_to_top(&server->wifi_pw_tree->node);
+	if (server->notif_tree) wlr_scene_node_raise_to_top(&server->notif_tree->node);
+	if (server->ss_tree) wlr_scene_node_raise_to_top(&server->ss_tree->node);
+	if (server->warmth_tree && server->warmth_tree->node.enabled) wlr_scene_node_raise_to_top(&server->warmth_tree->node);
+}
+
 static void set_toplevel_deco_active(struct wm_toplevel *toplevel, bool active);
 static void layout_overview(struct wm_server *server);
 static void switch_workspace(struct wm_server *server, struct wm_output *out, int new_ws);
@@ -3549,25 +4094,21 @@ static void show_switcher(struct wm_server *server) {
 		wlr_scene_node_set_position(&server->sw_bg_rect->node, 1, 1);
 	}
 
-	int idx = 0;
+	struct wm_toplevel *items[MAX_SWITCHER_ITEMS];
+	int nitems = 0;
 	struct wm_toplevel *t;
 	wl_list_for_each(t, &server->toplevels, link) {
-		if (idx >= count) break;
+		if (nitems >= count) break;
+		items[nitems++] = t;
+	}
+	for (int idx = 0; idx < nitems; idx++) {
+		t = items[idx];
 		int sx = pad + idx * (slot + gap);
 		int sy = pad;
 
 		bool is_sel = (idx == server->switcher_index);
 		set_toplevel_deco_active(t, is_sel);
 		if (is_sel) {
-			if (!t->minimized) {
-				wlr_scene_node_raise_to_top(&t->scene_tree->node);
-				struct wm_output *tout = output_for_toplevel(t);
-				if (tout && t->workspace != tout->active_ws) {
-					switch_workspace(server, tout, t->workspace);
-				}
-				if (server->overview_mode) layout_overview(server);
-				else if (server->tiling_mode) layout_tiling(server, t);
-			}
 			server->sw_hl_rect = wlr_scene_rect_create(
 				server->switcher_tree,
 				slot,
@@ -3612,22 +4153,51 @@ static void show_switcher(struct wm_server *server) {
 			wlr_scene_node_set_position(&dot->node, sx + (slot - 8) / 2, sy + slot - 5);
 			wlr_scene_node_raise_to_top(&dot->node);
 		}
-		idx++;
 	}
 
 	if (first_sw) {
 		float a0 = 0.0f;
 		wlr_scene_node_for_each_buffer(&server->switcher_tree->node, opacity_iter, &a0);
 	}
-	wlr_scene_node_raise_to_top(&server->switcher_tree->node);
 	server->switcher_active = true;
+	if (server->switcher_index >= 0 && server->switcher_index < nitems) {
+		struct wm_toplevel *sel = items[server->switcher_index];
+		if (!sel->minimized) {
+			struct wm_output *tout = output_for_toplevel(sel);
+			if (tout && sel->workspace != tout->active_ws) {
+				int old_ws = tout->active_ws;
+				int new_ws = sel->workspace;
+				if (old_ws >= 0 && old_ws < MAX_WORKSPACES) tout->ws_scroll_x[old_ws] = tout->target_scroll_x;
+				tout->active_ws = new_ws;
+				tout->scroll_x = tout->ws_scroll_x[new_ws];
+				tout->target_scroll_x = tout->ws_scroll_x[new_ws];
+				struct wlr_box fb;
+				wlr_output_layout_get_box(server->output_layout, tout->wlr_output, &fb);
+				tout->target_ws_scroll_y = (double)new_ws * (fb.height + WS_DIVIDER_PX);
+				tout->ws_scroll_animating = true;
+				struct wm_toplevel *wt;
+				wl_list_for_each(wt, &server->toplevels, link) {
+					if (output_for_toplevel(wt) == tout && !wt->minimized) {
+						wlr_scene_node_set_enabled(&wt->scene_tree->node, wt->workspace == new_ws);
+					}
+				}
+				update_output_bar(server, tout);
+			}
+			wlr_scene_node_raise_to_top(&sel->scene_tree->node);
+			if (server->overview_mode) layout_overview(server);
+			else layout_tiling(server, sel);
+		}
+	}
+	raise_overlays(server);
 }
 
 static void effective_deco_insets(struct wm_server *server, struct wm_toplevel *toplevel, int *bpx_out, int *tbh_out) {
-	if (server->overview_mode && (!server->ov_output || !toplevel || output_for_toplevel(toplevel) == server->ov_output)) {
+	bool is_tiled = toplevel ? toplevel_is_tiled(toplevel) : false;
+	if ((toplevel && (toplevel->is_fullscreen || toplevel->maximized)) ||
+	    (server->overview_mode && (!server->ov_output || !toplevel || output_for_toplevel(toplevel) == server->ov_output))) {
 		*bpx_out = 0;
 		*tbh_out = 0;
-	} else if (server->tiling_mode) {
+	} else if (is_tiled) {
 		*bpx_out = TILING_ACTIVE_BORDER_PX;
 		*tbh_out = TILING_ACTIVE_BORDER_PX;
 	} else {
@@ -3716,7 +4286,7 @@ static void create_toplevel_decorations(struct wm_toplevel *toplevel) {
 	}
 
 	int bpx, tbh;
-	effective_deco_insets(server, NULL, &bpx, &tbh);
+	effective_deco_insets(server, toplevel, &bpx, &tbh);
 	wlr_scene_node_set_position(&toplevel->content_tree->node, bpx, tbh);
 }
 
@@ -3730,14 +4300,14 @@ static void update_toplevel_decorations(struct wm_toplevel *toplevel) {
 		set_rect_color_premul(toplevel->border_right, obcol);
 		return;
 	}
-	bool tiling = server->tiling_mode;
+	bool tiling = toplevel_is_tiled(toplevel);
 
 	struct wlr_box geo = toplevel->xdg_toplevel->base->geometry;
 	int cw = geo.width > 0 ? geo.width : 640;
 	int ch = geo.height > 0 ? geo.height : 400;
 
 	int bpx, tbh;
-	effective_deco_insets(server, NULL, &bpx, &tbh);
+	effective_deco_insets(server, toplevel, &bpx, &tbh);
 	int fw = cw + 2 * bpx;
 	int fh = ch + tbh + bpx;
 	toplevel->frame_w = fw;
@@ -3809,6 +4379,15 @@ static void update_toplevel_decorations(struct wm_toplevel *toplevel) {
 	for (int i = 0; i < 4; i++) wlr_scene_node_set_enabled(&toplevel->btn_max_edges[i]->node, show_tb);
 	for (int i = 0; i < 10; i++) wlr_scene_node_set_enabled(&toplevel->btn_close_dots[i]->node, show_tb);
 
+	if (tiling) {
+		struct wm_output *tout = output_for_toplevel(toplevel);
+		if (tout) {
+			struct wlr_box ob;
+			effective_output_box(server, tout, &ob);
+			clip_toplevel_to_output(toplevel, tout, &ob);
+		}
+	}
+
 	if (!show_tb) return;
 
 	wlr_scene_node_set_position(&toplevel->titlebar_bg->node, bpx, bpx);
@@ -3843,6 +4422,7 @@ static void update_toplevel_decorations(struct wm_toplevel *toplevel) {
 }
 
 static void set_toplevel_deco_active(struct wm_toplevel *toplevel, bool active) {
+	if (!toplevel) return;
 	toplevel->active = active;
 	update_toplevel_decorations(toplevel);
 	apply_toplevel_opacity(toplevel);
@@ -3905,7 +4485,8 @@ static void focus_toplevel_ex(struct wm_toplevel *toplevel, bool scroll_tiling) 
 		toplevel->vel_alpha = 0.0;
 		toplevel->animating_alpha = true;
 		start_anim_loop(server);
-		if (server->tiling_mode) layout_tiling(server, scroll_tiling ? toplevel : NULL);
+		layout_tiling(server, scroll_tiling ? toplevel : NULL);
+		tray_redraw_bars(server);
 	}
 
 	struct wlr_seat *seat = server->seat;
@@ -3914,7 +4495,7 @@ static void focus_toplevel_ex(struct wm_toplevel *toplevel, bool scroll_tiling) 
 
 	if (prev_surface == surface) {
 		wlr_scene_node_raise_to_top(&toplevel->scene_tree->node);
-		if (scroll_tiling && server->tiling_mode) layout_tiling(server, toplevel);
+		if (scroll_tiling && toplevel_is_tiled(toplevel)) layout_tiling(server, toplevel);
 		return;
 	}
 	if (prev_surface != NULL) {
@@ -3931,12 +4512,13 @@ static void focus_toplevel_ex(struct wm_toplevel *toplevel, bool scroll_tiling) 
 	}
 
 	wlr_scene_node_raise_to_top(&toplevel->scene_tree->node);
+	raise_overlays(server);
 	wl_list_remove(&toplevel->link);
 	wl_list_insert(&server->toplevels, &toplevel->link);
 	wlr_xdg_toplevel_set_activated(toplevel->xdg_toplevel, true);
 	set_toplevel_deco_active(toplevel, true);
 
-	if (scroll_tiling && server->tiling_mode) layout_tiling(server, toplevel);
+	if (scroll_tiling && toplevel_is_tiled(toplevel)) layout_tiling(server, toplevel);
 
 	struct wlr_keyboard *keyboard = wlr_seat_get_keyboard(seat);
 	if (keyboard != NULL) {
@@ -3983,79 +4565,74 @@ static void minimize_toplevel(struct wm_toplevel *toplevel) {
 			break;
 		}
 	}
-	if (server->tiling_mode) layout_tiling(server, NULL);
+	layout_tiling(server, NULL);
+	tray_redraw_bars(server);
 }
 
 static void toggle_maximize_toplevel(struct wm_toplevel *toplevel) {
-	if (toplevel == NULL) return;
+	if (!toplevel || !toplevel->xdg_toplevel || !toplevel->xdg_toplevel->base || !toplevel->xdg_toplevel->base->initialized) return;
 	struct wm_server *server = toplevel->server;
+	struct wm_output *wm_out = output_for_toplevel(toplevel);
+	if (!wm_out) return;
+	struct wlr_box out_box = {0};
+	wlr_output_layout_get_box(server->output_layout, wm_out->wlr_output, &out_box);
+	if (out_box.width <= 0 || out_box.height <= 0) return;
 
-	if (server->tiling_mode) {
-		struct wm_output *out = output_for_toplevel(toplevel);
-		struct wlr_box out_box = {0};
-		if (out) wlr_output_layout_get_box(server->output_layout, out->wlr_output, &out_box);
-		if (!toplevel->maximized) {
-			toplevel->saved_geo.width = toplevel->tile_width;
-			toplevel->maximized = true;
-			int full_w = out_box.width - 2 * TILING_GAP - 2 * TILING_ACTIVE_BORDER_PX;
-			if (full_w > 120) toplevel->tile_width = full_w;
-		} else {
-			toplevel->maximized = false;
-			toplevel->tile_width = toplevel->saved_geo.width;
-		}
-		layout_tiling(server, toplevel);
-		return;
-	}
-
-	int bpx, tbh;
-	effective_deco_insets(server, NULL, &bpx, &tbh);
-
-	if (!toplevel->maximized) {
+	if (!toplevel->is_fullscreen && !toplevel->maximized) {
 		struct wlr_box geo = toplevel->xdg_toplevel->base->geometry;
 		toplevel->saved_geo.x = toplevel->scene_tree->node.x;
 		toplevel->saved_geo.y = toplevel->scene_tree->node.y;
-		toplevel->saved_geo.width = geo.width > 0 ? geo.width : 640;
+		toplevel->saved_geo.width = toplevel_is_tiled(toplevel) ? toplevel->tile_width : (geo.width > 0 ? geo.width : 640);
 		toplevel->saved_geo.height = geo.height > 0 ? geo.height : 400;
 
-		double cx = toplevel->scene_tree->node.x + toplevel->frame_w / 2.0;
-		double cy = toplevel->scene_tree->node.y + toplevel->frame_h / 2.0;
-		struct wlr_output *out =
-			wlr_output_layout_output_at(server->output_layout, cx, cy);
-		struct wlr_box out_box;
-		wlr_output_layout_get_box(server->output_layout, out, &out_box);
-
-		int target_w = out_box.width - 2 * bpx;
-		int target_h = out_box.height - tbh - bpx;
-		if (target_w < 64) target_w = 64;
-		if (target_h < 64) target_h = 64;
-
+		toplevel->is_fullscreen = true;
 		toplevel->maximized = true;
-		wlr_xdg_toplevel_set_maximized(toplevel->xdg_toplevel, true);
+		wlr_xdg_toplevel_set_fullscreen(toplevel->xdg_toplevel, true);
+		wlr_scene_subsurface_tree_set_clip(&toplevel->content_tree->node, NULL);
+		wlr_scene_node_set_enabled(&toplevel->content_tree->node, true);
+		wlr_scene_node_set_enabled(&toplevel->scene_tree->node, true);
+		wlr_scene_node_raise_to_top(&toplevel->scene_tree->node);
+		raise_overlays(server);
 		toplevel->anim_x = toplevel->scene_tree->node.x;
 		toplevel->anim_y = toplevel->scene_tree->node.y;
 		toplevel->target_x = out_box.x;
 		toplevel->target_y = out_box.y;
 		toplevel->pos_anim_spec = server->cfg.anims.window_movement;
 		toplevel->animating_pos = true;
-		wlr_xdg_toplevel_set_size(toplevel->xdg_toplevel, target_w, target_h);
+		wlr_xdg_toplevel_set_size(toplevel->xdg_toplevel, out_box.width, out_box.height);
+		update_toplevel_decorations(toplevel);
+		apply_toplevel_opacity(toplevel);
+		layout_tiling(server, NULL);
+		start_anim_loop(server);
+		wl_display_flush_clients(server->wl_display);
 	} else {
+		toplevel->is_fullscreen = false;
 		toplevel->maximized = false;
+		wlr_xdg_toplevel_set_fullscreen(toplevel->xdg_toplevel, false);
 		wlr_xdg_toplevel_set_maximized(toplevel->xdg_toplevel, false);
 		toplevel->anim_x = toplevel->scene_tree->node.x;
 		toplevel->anim_y = toplevel->scene_tree->node.y;
-		toplevel->target_x = toplevel->saved_geo.x;
-		toplevel->target_y = toplevel->saved_geo.y;
-		toplevel->pos_anim_spec = server->cfg.anims.window_movement;
-		toplevel->animating_pos = true;
-		wlr_xdg_toplevel_set_size(
-			toplevel->xdg_toplevel,
-			toplevel->saved_geo.width,
-			toplevel->saved_geo.height
-		);
+		if (wm_out->tiling_mode && !toplevel->force_floating) {
+			toplevel->tile_width = toplevel->saved_geo.width;
+			update_toplevel_decorations(toplevel);
+			apply_toplevel_opacity(toplevel);
+			layout_tiling(server, toplevel);
+		} else {
+			toplevel->target_x = toplevel->saved_geo.x;
+			toplevel->target_y = toplevel->saved_geo.y;
+			toplevel->pos_anim_spec = server->cfg.anims.window_movement;
+			toplevel->animating_pos = true;
+			wlr_xdg_toplevel_set_size(
+				toplevel->xdg_toplevel,
+				toplevel->saved_geo.width > 0 ? toplevel->saved_geo.width : 640,
+				toplevel->saved_geo.height > 0 ? toplevel->saved_geo.height : 400
+			);
+			update_toplevel_decorations(toplevel);
+			apply_toplevel_opacity(toplevel);
+		}
+		start_anim_loop(server);
+		wl_display_flush_clients(server->wl_display);
 	}
-	start_anim_loop(server);
-	update_toplevel_decorations(toplevel);
-	wl_display_flush_clients(server->wl_display);
 }
 
 static struct wm_toplevel *focused_wm_toplevel(struct wm_server *server) {
@@ -4091,7 +4668,7 @@ static void dump_windows_state(struct wm_server *server) {
 			aid, ttl, t->workspace,
 			t->scene_tree->node.x, t->scene_tree->node.y,
 			geo.width, geo.height,
-			(server->tiling_mode && !t->force_floating) ? "tiling" : "floating",
+			toplevel_is_tiled(t) ? "tiling" : "floating",
 			t->minimized ? ",minimized" : "",
 			t->maximized ? ",maximized" : "",
 			t->active ? ",focused" : ""
@@ -4133,13 +4710,28 @@ static void apply_window_rules(struct wm_toplevel *t) {
 		if (r->has_opacity) t->rule_opacity = r->opacity;
 		if (r->has_floating) t->force_floating = r->floating;
 		if (r->workspace >= 0 && r->workspace < MAX_WORKSPACES) t->workspace = r->workspace;
-		if (r->width > 0 || r->height > 0) {
-			struct wlr_box g = t->xdg_toplevel->base->geometry;
-			int nw = r->width > 0 ? r->width : g.width;
-			int nh = r->height > 0 ? r->height : g.height;
-			wlr_xdg_toplevel_set_size(t->xdg_toplevel, nw, nh);
+		if (r->proportion > 0.05f && r->proportion <= 1.0f) {
+			struct wm_output *ro = output_for_toplevel(t);
+			if (ro) {
+				struct wlr_box rob = {0};
+				effective_output_box(server, ro, &rob);
+				if (rob.width > 0) {
+					int pw = (int)llround((rob.width - 2 * TILING_GAP) * r->proportion) - 2 * TILING_ACTIVE_BORDER_PX;
+					if (pw < 120) pw = 120;
+					t->tile_width = pw;
+				}
+			}
 		}
-		if (r->fullscreen) wlr_xdg_toplevel_set_fullscreen(t->xdg_toplevel, true);
+		if (r->width > 0 || r->height > 0) {
+			if (r->width > 0) t->tile_width = r->width;
+			if (!toplevel_is_tiled(t)) {
+				struct wlr_box g = t->xdg_toplevel->base->geometry;
+				int nw = r->width > 0 ? r->width : g.width;
+				int nh = r->height > 0 ? r->height : g.height;
+				wlr_xdg_toplevel_set_size(t->xdg_toplevel, nw, nh);
+			}
+		}
+		if (r->fullscreen) t->pending_fullscreen = true;
 	}
 }
 
@@ -4215,7 +4807,7 @@ static void switch_workspace(struct wm_server *server, struct wm_output *out, in
 	wl_list_for_each(t, &server->toplevels, link) {
 		if (output_for_toplevel(t) != out || t->minimized || t == dragged) continue;
 		if (t->workspace == old_ws) {
-			if (!server->tiling_mode && !t->hiding_after_anim) {
+			if (!out->tiling_mode && !t->hiding_after_anim) {
 				struct wlr_box g = t->xdg_toplevel->base->geometry;
 				t->pre_tile_geo.x = t->scene_tree->node.x;
 				t->pre_tile_geo.y = t->scene_tree->node.y;
@@ -4235,8 +4827,8 @@ static void switch_workspace(struct wm_server *server, struct wm_output *out, in
 		} else if (t->workspace == new_ws) {
 			t->hiding_after_anim = false;
 			wlr_scene_node_set_enabled(&t->scene_tree->node, true);
-			int rest_x = (!server->tiling_mode && t->has_pre_tile_geo) ? t->pre_tile_geo.x : t->scene_tree->node.x;
-			int rest_y = server->tiling_mode ? (out_box.y + TILING_GAP) : (t->has_pre_tile_geo ? t->pre_tile_geo.y : (out_box.y + 40));
+			int rest_x = (t->is_fullscreen || t->maximized) ? full_box.x : ((!out->tiling_mode && t->has_pre_tile_geo) ? t->pre_tile_geo.x : t->scene_tree->node.x);
+			int rest_y = (t->is_fullscreen || t->maximized) ? full_box.y : (out->tiling_mode ? (out_box.y + TILING_GAP) : (t->has_pre_tile_geo ? t->pre_tile_geo.y : (out_box.y + 40)));
 			t->anim_x = rest_x;
 			t->anim_y = rest_y + dir * ws_stride;
 			t->vel_x = 0.0;
@@ -4245,12 +4837,12 @@ static void switch_workspace(struct wm_server *server, struct wm_output *out, in
 			t->target_y = rest_y;
 			t->pos_anim_spec = server->cfg.anims.workspace_switch;
 			t->animating_pos = true;
-			wlr_scene_node_set_position(&t->scene_tree->node, (int)t->anim_x, (int)t->anim_y);
+			wlr_scene_node_set_position(&t->scene_tree->node, (int)llround(t->anim_x), (int)llround(t->anim_y));
 		}
 	}
 	if (new_focus) focus_toplevel(new_focus);
 	else wlr_seat_keyboard_notify_clear_focus(server->seat);
-	if (server->tiling_mode) {
+	if (out->tiling_mode) {
 		layout_tiling(server, new_focus);
 		out->scroll_x = out->target_scroll_x;
 		out->scroll_vx = 0.0;
@@ -4264,7 +4856,7 @@ static void switch_workspace(struct wm_server *server, struct wm_output *out, in
 				t->vel_y = 0.0;
 				t->pos_anim_spec = server->cfg.anims.workspace_switch;
 				t->animating_pos = true;
-				wlr_scene_node_set_position(&t->scene_tree->node, (int)t->anim_x, (int)t->anim_y);
+				wlr_scene_node_set_position(&t->scene_tree->node, (int)llround(t->anim_x), (int)llround(t->anim_y));
 			}
 		}
 	}
@@ -4288,11 +4880,11 @@ static struct wm_output *current_cursor_output(struct wm_server *server);
 static void focus_tile_direction(struct wm_server *server, int dir) {
 	struct wm_output *co = current_cursor_output(server);
 	struct wm_toplevel *cur = focused_wm_toplevel(server);
-	if (!cur || (co && cur->workspace != co->active_ws)) {
+	if (!cur || (co && (output_for_toplevel(cur) != co || cur->workspace != co->active_ws))) {
 		if (!co) return;
 		struct wm_toplevel *it;
 		wl_list_for_each(it, &server->tile_order, tile_link) {
-			if (!it->minimized && output_for_toplevel(it) == co && it->workspace == co->active_ws) {
+			if (!it->minimized && !it->force_floating && output_for_toplevel(it) == co && it->workspace == co->active_ws) {
 				focus_toplevel(it);
 				if (server->overview_mode) layout_overview(server);
 				return;
@@ -4304,7 +4896,7 @@ static void focus_tile_direction(struct wm_server *server, int dir) {
 	struct wl_list *node = (dir < 0) ? cur->tile_link.prev : cur->tile_link.next;
 	while (node != &server->tile_order) {
 		struct wm_toplevel *cand = wl_container_of(node, cand, tile_link);
-		if (!cand->minimized && output_for_toplevel(cand) == output_for_toplevel(cur) && cand->workspace == cur->workspace) {
+		if (!cand->minimized && !cand->force_floating && output_for_toplevel(cand) == output_for_toplevel(cur) && cand->workspace == cur->workspace) {
 			focus_toplevel(cand);
 			if (server->overview_mode) layout_overview(server);
 			return;
@@ -4315,7 +4907,7 @@ static void focus_tile_direction(struct wm_server *server, int dir) {
 
 static void move_tile_direction(struct wm_server *server, int dir) {
 	struct wm_toplevel *cur = focused_wm_toplevel(server);
-	if (!cur || !server->tiling_mode) return;
+	if (!cur || !toplevel_is_tiled(cur)) return;
 
 	struct wl_list *target = (dir < 0) ? cur->tile_link.prev : cur->tile_link.next;
 	while (target != &server->tile_order) {
@@ -4337,235 +4929,234 @@ static void move_tile_direction(struct wm_server *server, int dir) {
 
 static void layout_overview(struct wm_server *server) {
 	if (!server->overview_mode) return;
-	struct wlr_output *cur_out = wlr_output_layout_output_at(
-		server->output_layout, server->cursor->x, server->cursor->y
-	);
-	struct wlr_box out_box;
-	wlr_output_layout_get_box(server->output_layout, cur_out, &out_box);
-	if (out_box.width <= 0 || out_box.height <= 0) return;
 
 	if (server->overview_tree) {
 		wlr_scene_node_destroy(&server->overview_tree->node);
 		server->overview_tree = NULL;
 	}
-	server->ov_bg_rect = NULL;
-	server->ov_ws_bdr_rect = NULL;
-	memset(server->ov_ws_bg_rects, 0, sizeof(server->ov_ws_bg_rects));
 	server->overview_tree = wlr_scene_tree_create(&server->scene->tree);
 	wlr_scene_node_place_above(&server->overview_tree->node, &server->bg_tree->node);
 
 	float COL_OV_BG[4] = {server->cfg.canvas_color[0] * 0.7f, server->cfg.canvas_color[1] * 0.7f, server->cfg.canvas_color[2] * 0.7f, 0.94f};
 	float COL_OV_WS_BORDER[4] = {server->cfg.accent_color[0], server->cfg.accent_color[1], server->cfg.accent_color[2], 0.80f};
 	float COL_OV_WS_BG[4] = {server->cfg.canvas_color[0], server->cfg.canvas_color[1], server->cfg.canvas_color[2], 0.95f};
-
-	server->ov_bg_rect = wlr_scene_rect_create(
-		server->overview_tree, out_box.width, out_box.height, COL_OV_BG
-	);
-	wlr_scene_node_set_position(&server->ov_bg_rect->node, out_box.x, out_box.y);
-
-	struct wm_output *cur_wm_out = NULL;
-	struct wm_output *o_it;
-	wl_list_for_each(o_it, &server->outputs, link) {
-		if (o_it->wlr_output == cur_out) { cur_wm_out = o_it; break; }
-	}
-	if (server->ov_output && server->ov_output != cur_wm_out) {
-		cur_wm_out = server->ov_output;
-		cur_out = cur_wm_out->wlr_output;
-		wlr_output_layout_get_box(server->output_layout, cur_out, &out_box);
-	}
-	server->ov_output = cur_wm_out;
-
-	int max_ws = 0;
-	struct wm_toplevel *t;
-	wl_list_for_each(t, &server->toplevels, link) {
-		if (!t->minimized && output_for_toplevel(t) == cur_wm_out && t->workspace > max_ws) max_ws = t->workspace;
-	}
-	if (cur_wm_out && cur_wm_out->active_ws > max_ws) max_ws = cur_wm_out->active_ws;
-	int ws_count = max_ws + 1;
-	if (ws_count < 2) ws_count = 2;
-	if (ws_count > 4) ws_count = 4;
-
-	double scale = 0.44;
-	int ws_w = (int)(out_box.width * scale);
-	int ws_h = (int)(out_box.height * scale);
-	int ws_gap = 16;
-	int total_h = ws_count * ws_h + (ws_count - 1) * ws_gap;
-	if (total_h > out_box.height - 40) {
-		scale = (double)(out_box.height - 40 - (ws_count - 1) * ws_gap) / (ws_count * out_box.height);
-		ws_w = (int)(out_box.width * scale);
-		ws_h = (int)(out_box.height * scale);
-		total_h = ws_count * ws_h + (ws_count - 1) * ws_gap;
-	}
-
-	int start_x = out_box.x + (out_box.width - ws_w) / 2;
-	int start_y = out_box.y + (out_box.height - total_h) / 2;
-	server->ov_scale = scale;
-	server->ov_start_x = start_x;
-	server->ov_start_y = start_y;
-	server->ov_ws_w = ws_w;
-	server->ov_ws_h = ws_h;
-	server->ov_ws_gap = ws_gap;
-	server->ov_ws_count = ws_count;
-
-	for (int ws = 0; ws < ws_count; ws++) {
-		int wy = start_y + ws * (ws_h + ws_gap);
-		bool is_cur_ws = (cur_wm_out && ws == cur_wm_out->active_ws);
-
-		if (is_cur_ws) {
-			server->ov_ws_bdr_rect = wlr_scene_rect_create(
-				server->overview_tree, ws_w + 4, ws_h + 4, COL_OV_WS_BORDER
-			);
-			wlr_scene_node_set_position(&server->ov_ws_bdr_rect->node, start_x - 2, wy - 2);
-		}
-
-		if (cur_wm_out && cur_wm_out->wp_buf) {
-			struct wlr_scene_buffer *wp = wlr_scene_buffer_create(server->overview_tree, cur_wm_out->wp_buf);
-			wlr_scene_buffer_set_dest_size(wp, ws_w, ws_h);
-			wlr_scene_node_set_position(&wp->node, start_x, wy);
-		} else {
-			server->ov_ws_bg_rects[ws] = wlr_scene_rect_create(
-				server->overview_tree, ws_w, ws_h, COL_OV_WS_BG
-			);
-			wlr_scene_node_set_position(&server->ov_ws_bg_rects[ws]->node, start_x, wy);
-		}
-
-		int gap_s = (int)llround(TILING_GAP * scale);
-		if (gap_s < 4) gap_s = 4;
-		int total_tile_w = 0;
-		if (server->tiling_mode) {
-			wl_list_for_each(t, &server->tile_order, tile_link) {
-				if (t->minimized || output_for_toplevel(t) != cur_wm_out || t->workspace != ws) continue;
-				struct wlr_box geo = t->xdg_toplevel->base->geometry;
-				int full_w = geo.width > 0 ? geo.width : 640;
-				total_tile_w += (int)llround(full_w * scale) + gap_s;
-			}
-			if (total_tile_w > gap_s) total_tile_w -= gap_s;
-		}
-		int ov_scroll = 0;
-		if (server->tiling_mode && total_tile_w + 2 * gap_s > ws_w) {
-			struct wm_toplevel *ft = focused_wm_toplevel(server);
-			int scan_x = 0;
-			wl_list_for_each(t, &server->tile_order, tile_link) {
-				if (t->minimized || output_for_toplevel(t) != cur_wm_out || t->workspace != ws) continue;
-				struct wlr_box geo = t->xdg_toplevel->base->geometry;
-				int full_w = geo.width > 0 ? geo.width : 640;
-				int sw_i = (int)llround(full_w * scale);
-				if (t == ft || t->active) {
-					ov_scroll = scan_x + sw_i / 2 - ws_w / 2;
-					break;
-				}
-				scan_x += sw_i + gap_s;
-			}
-			int max_ov_scroll = total_tile_w + 2 * gap_s - ws_w;
-			if (ov_scroll < 0) ov_scroll = 0;
-			if (ov_scroll > max_ov_scroll) ov_scroll = max_ov_scroll;
-		}
-		int cur_x = (total_tile_w > 0 && total_tile_w + 2 * gap_s <= ws_w)
-			? (ws_w - total_tile_w) / 2
-			: (gap_s - ov_scroll);
-		wl_list_for_each(t, &server->tile_order, tile_link) {
-			if (t->minimized || output_for_toplevel(t) != cur_wm_out || t->workspace != ws) continue;
-			struct wlr_box geo = t->xdg_toplevel->base->geometry;
-			int def_w = server->tiling_mode ? ((out_box.width - 3 * TILING_GAP) / 2 - 2 * TILING_ACTIVE_BORDER_PX) : 640;
-			int def_h = server->tiling_mode ? (out_box.height - 2 * TILING_GAP - 2 * TILING_ACTIVE_BORDER_PX) : 400;
-			int full_w = geo.width > 0 ? geo.width : def_w;
-			int full_h = geo.height > 0 ? geo.height : def_h;
-
-			int sw = (int)llround(full_w * scale);
-			int sh = (int)llround(full_h * scale);
-			int rel_x = t->pre_tile_geo.x - out_box.x;
-			int rel_y = t->pre_tile_geo.y - out_box.y;
-			int max_rx = out_box.width - full_w;
-			int max_ry = out_box.height - full_h;
-			if (max_rx < 0) max_rx = 0;
-			if (max_ry < 0) max_ry = 0;
-			if (rel_x < 0) rel_x = 0;
-			if (rel_x > max_rx) rel_x = max_rx;
-			if (rel_y < 0) rel_y = 0;
-			if (rel_y > max_ry) rel_y = max_ry;
-			int tx = server->tiling_mode
-				? (start_x + cur_x)
-				: (start_x + (int)llround(rel_x * scale));
-			int ty = server->tiling_mode
-				? (wy + (ws_h - sh) / 2)
-				: (wy + (int)llround(rel_y * scale));
-
-			wlr_scene_node_set_enabled(&t->scene_tree->node, true);
-			wlr_scene_node_raise_to_top(&t->scene_tree->node);
-			apply_overview_scale(t, scale);
-
-			const float *obcol = t->active ? server->cfg.border_color : server->cfg.inactive_border_color;
-			set_rect_color_premul(t->border_top, obcol);
-			set_rect_color_premul(t->border_bottom, obcol);
-			set_rect_color_premul(t->border_left, obcol);
-			set_rect_color_premul(t->border_right, obcol);
-			wlr_scene_node_set_enabled(&t->border_top->node, true);
-			wlr_scene_node_set_enabled(&t->border_bottom->node, true);
-			wlr_scene_node_set_enabled(&t->border_left->node, true);
-			wlr_scene_node_set_enabled(&t->border_right->node, true);
-			wlr_scene_node_set_position(&t->border_top->node, 0, 0);
-			wlr_scene_rect_set_size(t->border_top, sw > 0 ? sw : 1, 1);
-			wlr_scene_node_set_position(&t->border_bottom->node, 0, sh > 1 ? sh - 1 : 0);
-			wlr_scene_rect_set_size(t->border_bottom, sw > 0 ? sw : 1, 1);
-			wlr_scene_node_set_position(&t->border_left->node, 0, 0);
-			wlr_scene_rect_set_size(t->border_left, 1, sh > 0 ? sh : 1);
-			wlr_scene_node_set_position(&t->border_right->node, sw > 1 ? sw - 1 : 0, 0);
-			wlr_scene_rect_set_size(t->border_right, 1, sh > 0 ? sh : 1);
-			for (int i = 0; i < 4; i++) wlr_scene_node_set_enabled(&t->border_corners[i]->node, false);
-			wlr_scene_node_set_enabled(&t->titlebar_bg->node, false);
-			wlr_scene_node_set_enabled(&t->btn_min_bar->node, false);
-			for (int i = 0; i < 4; i++) wlr_scene_node_set_enabled(&t->btn_max_edges[i]->node, false);
-			for (int i = 0; i < 10; i++) wlr_scene_node_set_enabled(&t->btn_close_dots[i]->node, false);
-			int child_x = 0, child_y = 0;
-			if (!wl_list_empty(&t->content_tree->children)) {
-				struct wlr_scene_node *ch = wl_container_of(t->content_tree->children.next, ch, link);
-				child_x = ch->x;
-				child_y = ch->y;
-			}
-			wlr_scene_node_set_position(&t->content_tree->node, -child_x - (int)llround(geo.x * scale), -child_y - (int)llround(geo.y * scale));
-			t->frame_w = sw;
-			t->frame_h = sh;
-
-			if (t != server->grabbed_toplevel || server->cursor_mode == CURSOR_PASSTHROUGH) {
-				t->hiding_after_anim = false;
-				if (!t->animating_pos) {
-					t->anim_x = t->scene_tree->node.x;
-					t->anim_y = t->scene_tree->node.y;
-					t->vel_x = 0.0;
-					t->vel_y = 0.0;
-				}
-				t->target_x = tx;
-				t->target_y = ty;
-				t->pos_anim_spec = server->cfg.anims.overview_open_close;
-				if (abs(t->scene_tree->node.x - tx) > 1 || abs(t->scene_tree->node.y - ty) > 1) {
-					t->animating_pos = true;
-				}
-			}
-			cur_x += sw + gap_s;
-		}
-	}
 	float oa = (float)server->ov_alpha;
 	if (oa < 0.0f) oa = 0.0f;
 	if (oa > 1.0f) oa = 1.0f;
-	if (server->overview_tree) {
-		wlr_scene_node_for_each_buffer(&server->overview_tree->node, opacity_iter, &oa);
-		if (server->ov_bg_rect) {
-			float bgc[4] = {server->cfg.canvas_color[0] * 0.7f, server->cfg.canvas_color[1] * 0.7f, server->cfg.canvas_color[2] * 0.7f, 0.94f * oa};
-			float bgp[4] = {bgc[0]*bgc[3], bgc[1]*bgc[3], bgc[2]*bgc[3], bgc[3]};
-			wlr_scene_rect_set_color(server->ov_bg_rect, bgp);
+
+	struct wm_output *cur_wm_out;
+	wl_list_for_each(cur_wm_out, &server->outputs, link) {
+		cur_wm_out->ov_bg_rect = NULL;
+		cur_wm_out->ov_ws_bdr_rect = NULL;
+		memset(cur_wm_out->ov_ws_bg_rects, 0, sizeof(cur_wm_out->ov_ws_bg_rects));
+
+		struct wlr_box out_box;
+		wlr_output_layout_get_box(server->output_layout, cur_wm_out->wlr_output, &out_box);
+		if (out_box.width <= 0 || out_box.height <= 0) continue;
+
+		cur_wm_out->ov_bg_rect = wlr_scene_rect_create(
+			server->overview_tree, out_box.width, out_box.height, COL_OV_BG
+		);
+		wlr_scene_node_set_position(&cur_wm_out->ov_bg_rect->node, out_box.x, out_box.y);
+
+		int max_ws = 0;
+		struct wm_toplevel *t;
+		wl_list_for_each(t, &server->toplevels, link) {
+			if (!t->minimized && output_for_toplevel(t) == cur_wm_out && t->workspace > max_ws) max_ws = t->workspace;
 		}
-		if (server->ov_ws_bdr_rect) {
-			float bc[4] = {server->cfg.accent_color[0], server->cfg.accent_color[1], server->cfg.accent_color[2], 0.80f * oa};
-			float bp[4] = {bc[0]*bc[3], bc[1]*bc[3], bc[2]*bc[3], bc[3]};
-			wlr_scene_rect_set_color(server->ov_ws_bdr_rect, bp);
+		if (cur_wm_out->active_ws > max_ws) max_ws = cur_wm_out->active_ws;
+		int ws_count = max_ws + 1;
+		if (ws_count < 2) ws_count = 2;
+		if (ws_count > 4) ws_count = 4;
+
+		double scale = 0.44;
+		int ws_w = (int)(out_box.width * scale);
+		int ws_h = (int)(out_box.height * scale);
+		int ws_gap = 16;
+		int total_h = ws_count * ws_h + (ws_count - 1) * ws_gap;
+		if (total_h > out_box.height - 40) {
+			scale = (double)(out_box.height - 40 - (ws_count - 1) * ws_gap) / (ws_count * out_box.height);
+			ws_w = (int)(out_box.width * scale);
+			ws_h = (int)(out_box.height * scale);
+			total_h = ws_count * ws_h + (ws_count - 1) * ws_gap;
 		}
-		for (int wi = 0; wi < MAX_WORKSPACES; wi++) {
-			if (server->ov_ws_bg_rects[wi]) {
-				float wc[4] = {server->cfg.canvas_color[0], server->cfg.canvas_color[1], server->cfg.canvas_color[2], 0.95f * oa};
-				float wp[4] = {wc[0]*wc[3], wc[1]*wc[3], wc[2]*wc[3], wc[3]};
-				wlr_scene_rect_set_color(server->ov_ws_bg_rects[wi], wp);
+
+		int start_x = out_box.x + (out_box.width - ws_w) / 2;
+		int start_y = out_box.y + (out_box.height - total_h) / 2;
+		cur_wm_out->ov_scale = scale;
+		cur_wm_out->ov_start_x = start_x;
+		cur_wm_out->ov_start_y = start_y;
+		cur_wm_out->ov_ws_w = ws_w;
+		cur_wm_out->ov_ws_h = ws_h;
+		cur_wm_out->ov_ws_gap = ws_gap;
+		cur_wm_out->ov_ws_count = ws_count;
+
+		bool ov_tiling = cur_wm_out->tiling_mode;
+
+		for (int ws = 0; ws < ws_count; ws++) {
+			int wy = start_y + ws * (ws_h + ws_gap);
+			bool is_cur_ws = (ws == cur_wm_out->active_ws);
+
+			if (is_cur_ws) {
+				cur_wm_out->ov_ws_bdr_rect = wlr_scene_rect_create(
+					server->overview_tree, ws_w + 4, ws_h + 4, COL_OV_WS_BORDER
+				);
+				wlr_scene_node_set_position(&cur_wm_out->ov_ws_bdr_rect->node, start_x - 2, wy - 2);
+			}
+
+			if (cur_wm_out->wp_buf) {
+				struct wlr_scene_buffer *wp = wlr_scene_buffer_create(server->overview_tree, cur_wm_out->wp_buf);
+				wlr_scene_buffer_set_dest_size(wp, ws_w, ws_h);
+				wlr_scene_node_set_position(&wp->node, start_x, wy);
+			} else {
+				cur_wm_out->ov_ws_bg_rects[ws] = wlr_scene_rect_create(
+					server->overview_tree, ws_w, ws_h, COL_OV_WS_BG
+				);
+				wlr_scene_node_set_position(&cur_wm_out->ov_ws_bg_rects[ws]->node, start_x, wy);
+			}
+
+			int gap_s = (int)llround(TILING_GAP * scale);
+			if (gap_s < 4) gap_s = 4;
+			double row_scale = scale;
+			int total_tile_w = 0;
+			int ws_win_cnt = 0;
+			if (ov_tiling) {
+				int raw_w_sum = 0;
+				wl_list_for_each(t, &server->tile_order, tile_link) {
+					if (t->minimized || output_for_toplevel(t) != cur_wm_out || t->workspace != ws) continue;
+					struct wlr_box geo = t->xdg_toplevel->base->geometry;
+					int full_w = geo.width > 0 ? geo.width : 640;
+					raw_w_sum += full_w;
+					ws_win_cnt++;
+				}
+				int gaps_w = (ws_win_cnt > 1) ? (ws_win_cnt - 1) * gap_s : 0;
+				if (raw_w_sum > 0 && (int)llround(raw_w_sum * scale) + gaps_w + 2 * gap_s > ws_w) {
+					int avail = ws_w - gaps_w - 2 * gap_s;
+					if (avail < 60) avail = 60;
+					row_scale = (double)avail / (double)raw_w_sum;
+					if (row_scale > scale) row_scale = scale;
+				}
+				wl_list_for_each(t, &server->tile_order, tile_link) {
+					if (t->minimized || output_for_toplevel(t) != cur_wm_out || t->workspace != ws) continue;
+					struct wlr_box geo = t->xdg_toplevel->base->geometry;
+					int full_w = geo.width > 0 ? geo.width : 640;
+					total_tile_w += (int)llround(full_w * row_scale) + gap_s;
+				}
+				if (total_tile_w > gap_s) total_tile_w -= gap_s;
+			}
+			int cur_x = (total_tile_w > 0 && total_tile_w <= ws_w)
+				? (ws_w - total_tile_w) / 2
+				: gap_s;
+			wl_list_for_each(t, &server->tile_order, tile_link) {
+				if (t->minimized || output_for_toplevel(t) != cur_wm_out || t->workspace != ws) continue;
+				struct wlr_box geo = t->xdg_toplevel->base->geometry;
+				int def_w = ov_tiling ? ((out_box.width - 3 * TILING_GAP) / 2 - 2 * TILING_ACTIVE_BORDER_PX) : 640;
+				int def_h = ov_tiling ? (out_box.height - 2 * TILING_GAP - 2 * TILING_ACTIVE_BORDER_PX) : 400;
+				int full_w = geo.width > 0 ? geo.width : def_w;
+				int full_h = geo.height > 0 ? geo.height : def_h;
+
+				double ws_sc = ov_tiling ? row_scale : scale;
+				t->ov_win_scale = ws_sc;
+				int sw = (int)llround(full_w * ws_sc);
+				int sh = (int)llround(full_h * ws_sc);
+				int rel_x = t->pre_tile_geo.x - out_box.x;
+				int rel_y = t->pre_tile_geo.y - out_box.y;
+				int max_rx = out_box.width - full_w;
+				int max_ry = out_box.height - full_h;
+				if (max_rx < 0) max_rx = 0;
+				if (max_ry < 0) max_ry = 0;
+				if (rel_x < 0) rel_x = 0;
+				if (rel_x > max_rx) rel_x = max_rx;
+				if (rel_y < 0) rel_y = 0;
+				if (rel_y > max_ry) rel_y = max_ry;
+				int tx = ov_tiling ? (start_x + cur_x) : (start_x + (int)llround(rel_x * ws_sc));
+				int ty = ov_tiling ? (wy + (ws_h - sh) / 2) : (wy + (int)llround(rel_y * ws_sc));
+
+				bool ov_vis = !(tx + sw <= out_box.x || tx >= out_box.x + out_box.width);
+				wlr_scene_subsurface_tree_set_clip(&t->content_tree->node, NULL);
+				wlr_scene_node_set_enabled(&t->content_tree->node, ov_vis);
+				wlr_scene_node_set_enabled(&t->scene_tree->node, ov_vis);
+				wlr_scene_node_raise_to_top(&t->scene_tree->node);
+				apply_overview_scale(t, ws_sc);
+
+				const float *obcol = t->active ? server->cfg.border_color : server->cfg.inactive_border_color;
+				set_rect_color_premul(t->border_top, obcol);
+				set_rect_color_premul(t->border_bottom, obcol);
+				set_rect_color_premul(t->border_left, obcol);
+				set_rect_color_premul(t->border_right, obcol);
+				int b_l = out_box.x - tx; if (b_l < 0) b_l = 0;
+				int b_r = (out_box.x + out_box.width) - tx; if (b_r > sw) b_r = sw;
+				int b_w = b_r > b_l ? b_r - b_l : 1;
+				wlr_scene_node_set_enabled(&t->border_top->node, b_r > b_l);
+				wlr_scene_node_set_enabled(&t->border_bottom->node, b_r > b_l);
+				wlr_scene_node_set_enabled(&t->border_left->node, tx >= out_box.x);
+				wlr_scene_node_set_enabled(&t->border_right->node, tx + sw <= out_box.x + out_box.width);
+				wlr_scene_node_set_position(&t->border_top->node, b_l, 0);
+				wlr_scene_rect_set_size(t->border_top, b_w, 1);
+				wlr_scene_node_set_position(&t->border_bottom->node, b_l, sh > 1 ? sh - 1 : 0);
+				wlr_scene_rect_set_size(t->border_bottom, b_w, 1);
+				wlr_scene_node_set_position(&t->border_left->node, 0, 0);
+				wlr_scene_rect_set_size(t->border_left, 1, sh > 0 ? sh : 1);
+				wlr_scene_node_set_position(&t->border_right->node, sw > 1 ? sw - 1 : 0, 0);
+				wlr_scene_rect_set_size(t->border_right, 1, sh > 0 ? sh : 1);
+				for (int i = 0; i < 4; i++) wlr_scene_node_set_enabled(&t->border_corners[i]->node, false);
+				wlr_scene_node_set_enabled(&t->titlebar_bg->node, false);
+				wlr_scene_node_set_enabled(&t->btn_min_bar->node, false);
+				for (int i = 0; i < 4; i++) wlr_scene_node_set_enabled(&t->btn_max_edges[i]->node, false);
+				for (int i = 0; i < 10; i++) wlr_scene_node_set_enabled(&t->btn_close_dots[i]->node, false);
+				int child_x = 0, child_y = 0;
+				if (!wl_list_empty(&t->content_tree->children)) {
+					struct wlr_scene_node *ch = wl_container_of(t->content_tree->children.next, ch, link);
+					child_x = ch->x;
+					child_y = ch->y;
+				}
+				wlr_scene_node_set_position(&t->content_tree->node, -child_x - (int)llround(geo.x * ws_sc), -child_y - (int)llround(geo.y * ws_sc));
+				t->frame_w = sw;
+				t->frame_h = sh;
+
+				if (t != server->grabbed_toplevel || server->cursor_mode == CURSOR_PASSTHROUGH) {
+					t->hiding_after_anim = false;
+					if (!t->animating_pos) {
+						t->anim_x = t->scene_tree->node.x;
+						t->anim_y = t->scene_tree->node.y;
+						t->vel_x = 0.0;
+						t->vel_y = 0.0;
+					}
+					t->target_x = tx;
+					t->target_y = ty;
+					t->pos_anim_spec = server->cfg.anims.overview_open_close;
+					if (abs(t->scene_tree->node.x - tx) > 1 || abs(t->scene_tree->node.y - ty) > 1) {
+						t->animating_pos = true;
+					}
+				}
+				cur_x += sw + gap_s;
 			}
 		}
+
+		if (cur_wm_out->ov_bg_rect) {
+			float bgc[4] = {server->cfg.canvas_color[0] * 0.7f, server->cfg.canvas_color[1] * 0.7f, server->cfg.canvas_color[2] * 0.7f, 0.94f * oa};
+			float bgp[4] = {bgc[0]*bgc[3], bgc[1]*bgc[3], bgc[2]*bgc[3], bgc[3]};
+			wlr_scene_rect_set_color(cur_wm_out->ov_bg_rect, bgp);
+		}
+		if (cur_wm_out->ov_ws_bdr_rect) {
+			float bc[4] = {server->cfg.accent_color[0], server->cfg.accent_color[1], server->cfg.accent_color[2], 0.80f * oa};
+			float bp[4] = {bc[0]*bc[3], bc[1]*bc[3], bc[2]*bc[3], bc[3]};
+			wlr_scene_rect_set_color(cur_wm_out->ov_ws_bdr_rect, bp);
+		}
+		for (int wi = 0; wi < MAX_WORKSPACES; wi++) {
+			if (cur_wm_out->ov_ws_bg_rects[wi]) {
+				float wc[4] = {server->cfg.canvas_color[0], server->cfg.canvas_color[1], server->cfg.canvas_color[2], 0.95f * oa};
+				float wp[4] = {wc[0]*wc[3], wc[1]*wc[3], wc[2]*wc[3], wc[3]};
+				wlr_scene_rect_set_color(cur_wm_out->ov_ws_bg_rects[wi], wp);
+			}
+		}
+	}
+	if (server->grabbed_toplevel && server->cursor_mode == CURSOR_MOVE) {
+		wlr_scene_node_raise_to_top(&server->grabbed_toplevel->scene_tree->node);
+	}
+	raise_overlays(server);
+	if (server->overview_tree) {
+		wlr_scene_node_for_each_buffer(&server->overview_tree->node, opacity_iter, &oa);
 	}
 	start_anim_loop(server);
 }
@@ -4587,13 +5178,14 @@ static void toggle_overview(struct wm_server *server) {
 			update_toplevel_decorations(t);
 			struct wm_output *out = output_for_toplevel(t);
 			bool vis = (!t->minimized && out && t->workspace == out->active_ws);
+			wlr_scene_node_set_enabled(&t->content_tree->node, true);
 			wlr_scene_node_set_enabled(&t->scene_tree->node, vis);
 			t->anim_alpha = 0.25;
 			t->target_alpha = 1.0;
 			t->vel_alpha = 0.0;
 			t->animating_alpha = true;
 			apply_toplevel_opacity(t);
-			if (!server->tiling_mode && t->has_pre_tile_geo) {
+			if (!toplevel_is_tiled(t) && t->has_pre_tile_geo) {
 				wlr_xdg_toplevel_set_size(
 					t->xdg_toplevel,
 					t->pre_tile_geo.width,
@@ -4604,23 +5196,30 @@ static void toggle_overview(struct wm_server *server) {
 				t->pos_anim_spec = server->cfg.anims.overview_open_close;
 				t->anim_x = t->pre_tile_geo.x;
 				t->anim_y = t->pre_tile_geo.y + 14;
-				wlr_scene_node_set_position(&t->scene_tree->node, (int)t->anim_x, (int)t->anim_y);
+				wlr_scene_node_set_position(&t->scene_tree->node, (int)llround(t->anim_x), (int)llround(t->anim_y));
 				t->animating_pos = true;
+			} else if (toplevel_is_tiled(t)) {
+				t->animating_pos = false;
 			}
 		}
-		if (server->tiling_mode) {
-			layout_tiling(server, focused_wm_toplevel(server));
+		layout_tiling(server, focused_wm_toplevel(server));
+		struct wm_output *out_it;
+		wl_list_for_each(out_it, &server->outputs, link) {
+			if (out_it->tiling_mode) {
+				out_it->scroll_x = out_it->target_scroll_x;
+				out_it->scroll_vx = 0.0;
+				out_it->scroll_animating = false;
+			}
 		}
+		layout_tiling(server, focused_wm_toplevel(server));
 		start_anim_loop(server);
 		return;
 	}
 
-	struct wm_output *cur_wm_out = current_cursor_output(server);
-	server->ov_output = cur_wm_out;
+	server->ov_output = NULL;
 	struct wm_toplevel *t;
 	wl_list_for_each(t, &server->toplevels, link) {
-		if (cur_wm_out && output_for_toplevel(t) != cur_wm_out) continue;
-		if (!server->tiling_mode) {
+		if (!toplevel_is_tiled(t)) {
 			struct wm_output *out = output_for_toplevel(t);
 			bool is_active_vis = (out && t->workspace == out->active_ws && !t->hiding_after_anim && !t->minimized);
 			if (is_active_vis || !t->has_pre_tile_geo) {
@@ -4646,7 +5245,7 @@ static void toggle_overview(struct wm_server *server) {
 		if ((!server->ov_output || output_for_toplevel(t) == server->ov_output) && !t->minimized) {
 			t->anim_x = t->target_x;
 			t->anim_y = t->target_y - 14;
-			wlr_scene_node_set_position(&t->scene_tree->node, (int)t->anim_x, (int)t->anim_y);
+			wlr_scene_node_set_position(&t->scene_tree->node, (int)llround(t->anim_x), (int)llround(t->anim_y));
 			t->animating_pos = true;
 			t->anim_alpha = 0.25;
 			t->target_alpha = 1.0;
@@ -4658,20 +5257,21 @@ static void toggle_overview(struct wm_server *server) {
 }
 
 static void toggle_tiling_mode(struct wm_server *server) {
-	server->tiling_mode = !server->tiling_mode;
+	struct wm_output *cur_out = current_cursor_output(server);
+	if (!cur_out) return;
+	cur_out->tiling_mode = !cur_out->tiling_mode;
+	bool now_tiling = cur_out->tiling_mode;
 	struct wm_toplevel *t;
 
 	if (server->overview_mode) {
-		if (server->tiling_mode) {
-			struct wm_output *out;
-			wl_list_for_each(out, &server->outputs, link) {
-				struct wlr_box out_box;
-				wlr_output_layout_get_box(server->output_layout, out->wlr_output, &out_box);
-				if (out_box.width <= 0 || out_box.height <= 0) continue;
+		if (now_tiling) {
+			struct wlr_box out_box;
+			effective_output_box(server, cur_out, &out_box);
+			if (out_box.width > 0 && out_box.height > 0) {
 				for (int ws = 0; ws < MAX_WORKSPACES; ws++) {
 					int count = 0;
 					wl_list_for_each(t, &server->tile_order, tile_link) {
-						if (!t->minimized && !t->force_floating && output_for_toplevel(t) == out && t->workspace == ws) count++;
+						if (!t->minimized && !t->force_floating && output_for_toplevel(t) == cur_out && t->workspace == ws) count++;
 					}
 					if (count == 0) continue;
 					int col_w = (int)llround((out_box.width - 2 * TILING_GAP) * 0.6) - 2 * TILING_ACTIVE_BORDER_PX;
@@ -4680,7 +5280,7 @@ static void toggle_tiling_mode(struct wm_server *server) {
 					if (col_h < 120) col_h = 120;
 					int max_w = out_box.width - 2 * TILING_GAP - 2 * TILING_ACTIVE_BORDER_PX;
 					wl_list_for_each(t, &server->tile_order, tile_link) {
-						if (t->minimized || t->force_floating || output_for_toplevel(t) != out || t->workspace != ws) continue;
+						if (t->minimized || t->force_floating || output_for_toplevel(t) != cur_out || t->workspace != ws) continue;
 						int w = (t->tile_width > 0) ? t->tile_width : col_w;
 						if (w < 120) w = 120;
 						if (w > max_w) w = max_w;
@@ -4690,6 +5290,7 @@ static void toggle_tiling_mode(struct wm_server *server) {
 			}
 		} else {
 			wl_list_for_each(t, &server->toplevels, link) {
+				if (output_for_toplevel(t) != cur_out) continue;
 				if (t->has_pre_tile_geo) {
 					wlr_xdg_toplevel_set_size(
 						t->xdg_toplevel,
@@ -4704,9 +5305,10 @@ static void toggle_tiling_mode(struct wm_server *server) {
 		return;
 	}
 
-	if (server->tiling_mode) {
+	if (now_tiling) {
 		wl_list_for_each(t, &server->toplevels, link) {
 			struct wm_output *out = output_for_toplevel(t);
+			if (out != cur_out || t->is_fullscreen || t->maximized) continue;
 			bool is_active_vis = (out && t->workspace == out->active_ws && !t->hiding_after_anim && !t->minimized);
 			if (is_active_vis || !t->has_pre_tile_geo) {
 				struct wlr_box geo = t->xdg_toplevel->base->geometry;
@@ -4721,6 +5323,8 @@ static void toggle_tiling_mode(struct wm_server *server) {
 		layout_tiling(server, focused_wm_toplevel(server));
 	} else {
 		wl_list_for_each(t, &server->toplevels, link) {
+			if (output_for_toplevel(t) != cur_out || t->is_fullscreen || t->maximized) continue;
+			wlr_scene_subsurface_tree_set_clip(&t->content_tree->node, NULL);
 			update_toplevel_decorations(t);
 			if (t->has_pre_tile_geo) {
 				struct wm_output *out = output_for_toplevel(t);
@@ -4753,8 +5357,15 @@ static struct wm_toplevel *desktop_toplevel_at(
 	double *sx,
 	double *sy
 ) {
+	bool warmth_was_enabled = server->warmth_tree && server->warmth_tree->node.enabled;
+	if (warmth_was_enabled) {
+		server->warmth_tree->node.enabled = false;
+	}
 	struct wlr_scene_node *node =
 		wlr_scene_node_at(&server->scene->tree.node, lx, ly, sx, sy);
+	if (warmth_was_enabled) {
+		server->warmth_tree->node.enabled = true;
+	}
 	if (node == NULL) return NULL;
 
 	if (node->type == WLR_SCENE_NODE_BUFFER) {
@@ -4779,22 +5390,26 @@ static struct wm_toplevel *desktop_toplevel_at(
 static void reset_cursor_mode(struct wm_server *server) {
 	if (server->cursor_mode == CURSOR_MOVE && server->grabbed_toplevel != NULL && server->overview_mode) {
 		struct wm_toplevel *t = server->grabbed_toplevel;
-		struct wm_output *out = output_for_toplevel(t);
+		struct wm_output *out = current_cursor_output(server);
+		if (!out) out = output_for_toplevel(t);
 		struct wlr_box out_box = {0};
-		if (out) wlr_output_layout_get_box(server->output_layout, out->wlr_output, &out_box);
-		int stride = server->ov_ws_h + server->ov_ws_gap;
-		int drop_ws = (stride > 0) ? ((int)server->cursor->y - server->ov_start_y) / stride : t->workspace;
+		if (out) {
+			t->output = out;
+			wlr_output_layout_get_box(server->output_layout, out->wlr_output, &out_box);
+		}
+		int stride = out ? (out->ov_ws_h + out->ov_ws_gap) : 0;
+		int drop_ws = (out && stride > 0) ? ((int)server->cursor->y - out->ov_start_y) / stride : t->workspace;
 		if (drop_ws < 0) drop_ws = 0;
 		if (drop_ws >= MAX_WORKSPACES) drop_ws = MAX_WORKSPACES - 1;
 		t->workspace = drop_ws;
 		if (out) out->active_ws = drop_ws;
-		if (server->tiling_mode) {
+		if (out && out->tiling_mode) {
 			int drop_cx = t->scene_tree->node.x + t->frame_w / 2;
 			wl_list_remove(&t->tile_link);
 			struct wl_list *ins_before = &server->tile_order;
 			struct wm_toplevel *other;
 			wl_list_for_each(other, &server->tile_order, tile_link) {
-				if (other->minimized || other->workspace != drop_ws) continue;
+				if (other->minimized || output_for_toplevel(other) != out || other->workspace != drop_ws) continue;
 				int ocx = other->scene_tree->node.x + other->frame_w / 2;
 				if (drop_cx < ocx) {
 					ins_before = &other->tile_link;
@@ -4802,62 +5417,83 @@ static void reset_cursor_mode(struct wm_server *server) {
 				}
 			}
 			wl_list_insert(ins_before->prev, &t->tile_link);
-		} else if (server->ov_scale > 0.05) {
-			int wy = server->ov_start_y + drop_ws * stride;
-			t->pre_tile_geo.x = out_box.x + (int)llround((t->scene_tree->node.x - server->ov_start_x) / server->ov_scale);
-			t->pre_tile_geo.y = out_box.y + (int)llround((t->scene_tree->node.y - wy) / server->ov_scale);
+		} else if (out && out->ov_scale > 0.05) {
+			int wy = out->ov_start_y + drop_ws * stride;
+			t->pre_tile_geo.x = out_box.x + (int)llround((t->scene_tree->node.x - out->ov_start_x) / out->ov_scale);
+			t->pre_tile_geo.y = out_box.y + (int)llround((t->scene_tree->node.y - wy) / out->ov_scale);
 			t->has_pre_tile_geo = true;
 		}
 		server->cursor_mode = CURSOR_PASSTHROUGH;
 		server->grabbed_toplevel = NULL;
 		layout_overview(server);
-	} else if (server->cursor_mode == CURSOR_MOVE && server->grabbed_toplevel != NULL && server->tiling_mode) {
-		struct wm_toplevel *t = server->grabbed_toplevel;
-		server->cursor_mode = CURSOR_PASSTHROUGH;
-		server->grabbed_toplevel = NULL;
-		layout_tiling(server, t);
 	} else if (server->cursor_mode == CURSOR_MOVE && server->grabbed_toplevel != NULL) {
 		struct wm_toplevel *t = server->grabbed_toplevel;
-		int fx = t->scene_tree->node.x;
-		int fy = t->scene_tree->node.y;
-		struct wm_output *out = output_for_toplevel(t);
-		if (out) {
-			struct wlr_box ob;
-			wlr_output_layout_get_box(server->output_layout, out->wlr_output, &ob);
-			int max_x = ob.x + ob.width - t->frame_w;
-			int max_y = ob.y + ob.height - t->frame_h;
-			if (max_x < ob.x) max_x = ob.x;
-			if (max_y < ob.y) max_y = ob.y;
-			if (fx < ob.x) fx = ob.x;
-			if (fx > max_x) fx = max_x;
-			if (fy < ob.y) fy = ob.y;
-			if (fy > max_y) fy = max_y;
-			if (fx != t->scene_tree->node.x || fy != t->scene_tree->node.y) {
-				t->anim_x = t->scene_tree->node.x;
-				t->anim_y = t->scene_tree->node.y;
-				t->vel_x = 0.0;
-				t->vel_y = 0.0;
-				t->target_x = fx;
-				t->target_y = fy;
-				t->pos_anim_spec = server->cfg.anims.window_movement;
-				t->animating_pos = true;
-				start_anim_loop(server);
-			}
+		struct wlr_output *drop_wo = wlr_output_layout_output_at(server->output_layout, server->cursor->x, server->cursor->y);
+		if (!drop_wo) {
+			drop_wo = wlr_output_layout_output_at(server->output_layout,
+				t->scene_tree->node.x + t->frame_w / 2.0,
+				t->scene_tree->node.y + t->frame_h / 2.0);
 		}
-		struct wlr_output *drop_wo = wlr_output_layout_output_at(server->output_layout, fx + t->frame_w / 2.0, fy + t->frame_h / 2.0);
 		if (drop_wo) {
 			struct wm_output *do_it;
 			wl_list_for_each(do_it, &server->outputs, link) {
-				if (do_it->wlr_output == drop_wo) { t->output = do_it; break; }
+				if (do_it->wlr_output == drop_wo) {
+					if (t->output != do_it) {
+						t->output = do_it;
+						t->workspace = do_it->active_ws;
+					}
+					break;
+				}
 			}
 		}
-		t->pre_tile_geo.x = fx;
-		t->pre_tile_geo.y = fy;
-		t->has_pre_tile_geo = true;
+		if (toplevel_is_tiled(t)) {
+			int drop_cx = t->scene_tree->node.x + t->frame_w / 2;
+			wl_list_remove(&t->tile_link);
+			struct wl_list *ins_before = &server->tile_order;
+			struct wm_toplevel *other;
+			wl_list_for_each(other, &server->tile_order, tile_link) {
+				if (other->minimized || other->force_floating || output_for_toplevel(other) != t->output || other->workspace != t->workspace) continue;
+				int ocx = other->scene_tree->node.x + other->frame_w / 2;
+				if (drop_cx < ocx) {
+					ins_before = &other->tile_link;
+					break;
+				}
+			}
+			wl_list_insert(ins_before->prev, &t->tile_link);
+			server->cursor_mode = CURSOR_PASSTHROUGH;
+			server->grabbed_toplevel = NULL;
+			layout_tiling(server, t);
+		} else {
+			int fx = t->scene_tree->node.x;
+			int fy = t->scene_tree->node.y;
+			struct wm_output *out = output_for_toplevel(t);
+			if (out) {
+				struct wlr_box ob;
+				wlr_output_layout_get_box(server->output_layout, out->wlr_output, &ob);
+				if (fy < ob.y) fy = ob.y;
+				if (fy > ob.y + ob.height - 32) fy = ob.y + ob.height - 32;
+				if (fx + t->frame_w < ob.x + 32) fx = ob.x + 32 - t->frame_w;
+				if (fx > ob.x + ob.width - 32) fx = ob.x + ob.width - 32;
+				if (fx != t->scene_tree->node.x || fy != t->scene_tree->node.y) {
+					t->anim_x = t->scene_tree->node.x;
+					t->anim_y = t->scene_tree->node.y;
+					t->vel_x = 0.0;
+					t->vel_y = 0.0;
+					t->target_x = fx;
+					t->target_y = fy;
+					t->pos_anim_spec = server->cfg.anims.window_movement;
+					t->animating_pos = true;
+					start_anim_loop(server);
+				}
+			}
+			t->pre_tile_geo.x = fx;
+			t->pre_tile_geo.y = fy;
+			t->has_pre_tile_geo = true;
+		}
 	}
 	if (server->cursor_mode == CURSOR_RESIZE && server->grabbed_toplevel != NULL) {
 		flush_pending_resize(server);
-		if (server->tiling_mode) {
+		if (toplevel_is_tiled(server->grabbed_toplevel)) {
 			server->grabbed_toplevel->tile_width = server->last_sent_w;
 			layout_tiling(server, server->grabbed_toplevel);
 		}
@@ -4893,12 +5529,19 @@ static void begin_interactive(
 	if (mode == CURSOR_MOVE) {
 		server->grab_x = server->cursor->x - toplevel->scene_tree->node.x;
 		server->grab_y = server->cursor->y - toplevel->scene_tree->node.y;
+		wlr_scene_subsurface_tree_set_clip(&toplevel->content_tree->node, NULL);
+		wlr_scene_node_set_enabled(&toplevel->content_tree->node, true);
+		wlr_scene_node_raise_to_top(&toplevel->scene_tree->node);
+		layout_tiling(server, NULL);
+		wlr_scene_node_raise_to_top(&toplevel->scene_tree->node);
+		raise_overlays(server);
 		wlr_cursor_set_xcursor(server->cursor, server->cursor_mgr, "fleur");
 	} else {
 		struct wlr_box geo_box = toplevel->xdg_toplevel->base->geometry;
-		double sc = (server->overview_mode && server->ov_scale > 0.05) ? server->ov_scale : 1.0;
+		struct wm_output *tout = output_for_toplevel(toplevel);
+		double sc = (server->overview_mode && tout && tout->ov_scale > 0.05) ? tout->ov_scale : 1.0;
 		int bpx, tbh;
-		effective_deco_insets(server, NULL, &bpx, &tbh);
+		effective_deco_insets(server, toplevel, &bpx, &tbh);
 		int content_x = toplevel->scene_tree->node.x + bpx;
 		int content_y = toplevel->scene_tree->node.y + tbh;
 		int cw = (int)((geo_box.width > 0 ? geo_box.width : 640) * sc);
@@ -4940,10 +5583,28 @@ static void process_cursor_move(struct wm_server *server) {
 	int nx = (int)(server->cursor->x - server->grab_x);
 	int ny = (int)(server->cursor->y - server->grab_y);
 
+	struct wlr_output *cur_wo = wlr_output_layout_output_at(server->output_layout, server->cursor->x, server->cursor->y);
+	if (cur_wo) {
+		struct wm_output *cur_out = NULL, *o;
+		wl_list_for_each(o, &server->outputs, link) {
+			if (o->wlr_output == cur_wo) { cur_out = o; break; }
+		}
+		if (cur_out && cur_out != toplevel->output) {
+			struct wm_output *old_out = toplevel->output;
+			toplevel->output = cur_out;
+			toplevel->workspace = cur_out->active_ws;
+			wlr_scene_subsurface_tree_set_clip(&toplevel->content_tree->node, NULL);
+			update_toplevel_decorations(toplevel);
+			if (old_out && old_out->tiling_mode) layout_tiling(server, NULL);
+		}
+	}
+
 	wlr_scene_node_set_position(&toplevel->scene_tree->node, nx, ny);
+	wlr_scene_node_raise_to_top(&toplevel->scene_tree->node);
+	raise_overlays(server);
 	update_toplevel_blur(toplevel);
 
-	if (server->tiling_mode) {
+	if (toplevel_is_tiled(toplevel)) {
 		double cx = nx + toplevel->frame_w / 2.0;
 		struct wl_list *prev = toplevel->tile_link.prev;
 		if (prev != &server->tile_order) {
@@ -4977,7 +5638,7 @@ static void process_cursor_move(struct wm_server *server) {
 
 static void process_cursor_resize(struct wm_server *server) {
 	int bpx, tbh;
-	effective_deco_insets(server, NULL, &bpx, &tbh);
+	effective_deco_insets(server, server->grabbed_toplevel, &bpx, &tbh);
 	double border_x = server->cursor->x - server->grab_x;
 	double border_y = server->cursor->y - server->grab_y;
 	int cur_x = server->grabbed_toplevel->scene_tree->node.x + bpx;
@@ -5004,12 +5665,15 @@ static void process_cursor_resize(struct wm_server *server) {
 	}
 
 	if (server->overview_mode) {
-		int wy = server->ov_start_y + server->grabbed_toplevel->workspace * (server->ov_ws_h + server->ov_ws_gap);
-		if (new_left < server->ov_start_x) new_left = server->ov_start_x;
-		if (new_right > server->ov_start_x + server->ov_ws_w) new_right = server->ov_start_x + server->ov_ws_w;
-		if (new_top < wy) new_top = wy;
-		if (new_bottom > wy + server->ov_ws_h) new_bottom = wy + server->ov_ws_h;
-	} else if (!server->tiling_mode) {
+		struct wm_output *tout = output_for_toplevel(server->grabbed_toplevel);
+		if (tout) {
+			int wy = tout->ov_start_y + server->grabbed_toplevel->workspace * (tout->ov_ws_h + tout->ov_ws_gap);
+			if (new_left < tout->ov_start_x) new_left = tout->ov_start_x;
+			if (new_right > tout->ov_start_x + tout->ov_ws_w) new_right = tout->ov_start_x + tout->ov_ws_w;
+			if (new_top < wy) new_top = wy;
+			if (new_bottom > wy + tout->ov_ws_h) new_bottom = wy + tout->ov_ws_h;
+		}
+	} else if (!toplevel_is_tiled(server->grabbed_toplevel)) {
 		struct wm_output *out = output_for_toplevel(server->grabbed_toplevel);
 		if (out) {
 			struct wlr_box ob;
@@ -5033,7 +5697,8 @@ static void process_cursor_resize(struct wm_server *server) {
 		new_height + tbh + bpx
 	);
 
-	double sc = (server->overview_mode && server->ov_scale > 0.05) ? server->ov_scale : 1.0;
+	struct wm_output *rtout = output_for_toplevel(server->grabbed_toplevel);
+	double sc = (server->overview_mode && rtout && rtout->ov_scale > 0.05) ? rtout->ov_scale : 1.0;
 	server->pending_resize_w = (int)(new_width / sc);
 	server->pending_resize_h = (int)(new_height / sc);
 	server->resize_pending = true;
@@ -5046,6 +5711,7 @@ static void process_cursor_resize(struct wm_server *server) {
 }
 
 static void process_cursor_motion(struct wm_server *server, uint32_t time) {
+	if (server->switcher_active) return;
 	if (server->screenshot_mode) {
 		if (server->ss_dragging) {
 			int cx = (int)llround(server->cursor->x);
@@ -5056,6 +5722,58 @@ static void process_cursor_motion(struct wm_server *server, uint32_t time) {
 			server->ss_sel_h = abs(cy - server->ss_start_y);
 			update_screenshot_ui(server);
 		}
+		return;
+	}
+	if (server->cc_active && server->cc_tree) {
+		int mx = (int)llround(server->cursor->x);
+		int my = (int)llround(server->cursor->y);
+		int nh = -1;
+		if (mx >= server->cc_x && mx < server->cc_x + server->cc_w &&
+		    my >= server->cc_y && my < server->cc_y + server->cc_h) {
+			int lx = mx - server->cc_x;
+			int ly = my - server->cc_y;
+			int half_w = (server->cc_w - 36) / 2;
+			int col2_x = 14 + half_w + 8;
+			if (ly >= 40 && ly < 70) {
+				if (lx >= 14 && lx < 14 + half_w) nh = 0;
+				else if (lx >= col2_x && lx < col2_x + half_w) nh = 1;
+			} else if (ly >= 76 && ly < 106) {
+				if (lx >= 14 && lx < 14 + half_w) nh = 2;
+				else if (lx >= col2_x && lx < col2_x + half_w) nh = 3;
+			} else if (ly >= 136 && ly < 240 && lx >= 14 && lx < server->cc_w - 14) {
+				int row = (ly - 136) / 26;
+				if (row >= 0 && row < 4) nh = 10 + row;
+			} else if (ly >= 282 && ly < 402 && lx >= 14 && lx < server->cc_w - 14) {
+				int row = (ly - 282) / 40;
+				if (row >= 0 && row < 3) nh = 30 + row;
+			}
+		}
+		if (nh != server->cc_hover_btn) {
+			server->cc_hover_btn = nh;
+			if (nh >= 10) render_control_center_ui(server);
+			start_anim_loop(server);
+		}
+		wlr_cursor_set_xcursor(server->cursor, server->cursor_mgr, "default");
+		return;
+	}
+	if (server->tray_menu_active && server->tray_menu_tree) {
+		int mx = (int)llround(server->cursor->x);
+		int my = (int)llround(server->cursor->y);
+		int nsel = -1;
+		if (mx >= server->tray_menu_x && mx < server->tray_menu_x + server->tray_menu_w &&
+		    my >= server->tray_menu_y + 6 && my < server->tray_menu_y + server->tray_menu_h - 6) {
+			int row = (my - (server->tray_menu_y + 6)) / 28;
+			if (row >= 0 && row < server->tray_menu_count &&
+			    !server->tray_menu_items[row].separator &&
+			    server->tray_menu_items[row].enabled) {
+				nsel = row;
+			}
+		}
+		if (nsel != server->tray_menu_sel) {
+			server->tray_menu_sel = nsel;
+			render_tray_menu_ui(server);
+		}
+		wlr_cursor_set_xcursor(server->cursor, server->cursor_mgr, "default");
 		return;
 	}
 	if (server->launcher_active && server->launcher_tree) {
@@ -5101,10 +5819,31 @@ static void process_cursor_motion(struct wm_server *server, uint32_t time) {
 		&sy
 	);
 
-	if (server->tiling_mode && !server->overview_mode && !server->switcher_active &&
-	    toplevel != NULL && !toplevel->active && !toplevel->minimized) {
+	bool any_anim = false;
+	struct wm_output *so;
+	wl_list_for_each(so, &server->outputs, link) {
+		if (so->scroll_animating || so->ws_scroll_animating) {
+			any_anim = true;
+			break;
+		}
+	}
+	if (!any_anim) {
+		struct wm_toplevel *at;
+		wl_list_for_each(at, &server->toplevels, link) {
+			if (at->animating_pos || at->animating_tile_w) {
+				any_anim = true;
+				break;
+			}
+		}
+	}
+	struct wm_toplevel *cur_focused = focused_wm_toplevel(server);
+	bool floating_focused = (cur_focused && !toplevel_is_tiled(cur_focused));
+	if (!server->overview_mode && !server->switcher_active && !any_anim && !floating_focused &&
+	    toplevel != NULL && toplevel != server->last_hover_toplevel &&
+	    toplevel_is_tiled(toplevel) && !toplevel->active && !toplevel->minimized) {
 		focus_toplevel_ex(toplevel, false);
 	}
+	server->last_hover_toplevel = toplevel;
 
 	if (!toplevel || !surface) {
 		wlr_cursor_set_xcursor(server->cursor, server->cursor_mgr, "default");
@@ -5138,10 +5877,10 @@ static bool handle_decoration_click(
 	struct wm_toplevel *toplevel,
 	uint32_t button
 ) {
-	if (button != BTN_LEFT || toplevel->server->tiling_mode || toplevel->server->overview_mode) return false;
+	if (button != BTN_LEFT || toplevel_is_tiled(toplevel) || toplevel->server->overview_mode) return false;
 	struct wm_server *server = toplevel->server;
 	int bpx, tbh;
-	effective_deco_insets(server, NULL, &bpx, &tbh);
+	effective_deco_insets(server, toplevel, &bpx, &tbh);
 	int lx = (int)server->cursor->x - toplevel->scene_tree->node.x;
 	int ly = (int)server->cursor->y - toplevel->scene_tree->node.y;
 
@@ -5181,9 +5920,1712 @@ static bool handle_decoration_click(
 	return false;
 }
 
+typedef int (*sdbus_msg_cb_t)(void *m, void *userdata, void *ret_error);
+static int (*p_sd_bus_open_user)(void **ret);
+static void (*p_sd_bus_unref)(void *bus);
+static int (*p_sd_bus_request_name)(void *bus, const char *name, uint64_t flags);
+static int (*p_sd_bus_add_object)(void *bus, void **slot, const char *path, sdbus_msg_cb_t cb, void *userdata);
+static int (*p_sd_bus_add_match)(void *bus, void **slot, const char *match, sdbus_msg_cb_t cb, void *userdata);
+static int (*p_sd_bus_get_fd)(void *bus);
+static int (*p_sd_bus_process)(void *bus, void **r);
+static int (*p_sd_bus_flush)(void *bus);
+static int (*p_sd_bus_call_method_async)(void *bus, void **slot, const char *dest, const char *path, const char *iface, const char *member, sdbus_msg_cb_t cb, void *userdata, const char *types, ...);
+static int (*p_sd_bus_reply_method_return)(void *call, const char *types, ...);
+static int (*p_sd_bus_emit_signal)(void *bus, const char *path, const char *iface, const char *member, const char *types, ...);
+static int (*p_sd_bus_message_is_method_call)(void *m, const char *iface, const char *member);
+static int (*p_sd_bus_message_is_signal)(void *m, const char *iface, const char *member);
+static const char *(*p_sd_bus_message_get_sender)(void *m);
+static int (*p_sd_bus_message_read_basic)(void *m, char type, void *p);
+static int (*p_sd_bus_message_enter_container)(void *m, char type, const char *contents);
+static int (*p_sd_bus_message_exit_container)(void *m);
+static int (*p_sd_bus_message_read_array)(void *m, char type, const void **ptr, size_t *size);
+static int (*p_sd_bus_message_skip)(void *m, const char *types);
+static int (*p_sd_bus_message_new_method_return)(void *call, void **m);
+static int (*p_sd_bus_message_append_basic)(void *m, char type, const void *p);
+static int (*p_sd_bus_message_open_container)(void *m, char type, const char *contents);
+static int (*p_sd_bus_message_close_container)(void *m);
+static int (*p_sd_bus_send)(void *bus, void *m, uint64_t *cookie);
+static void *(*p_sd_bus_message_unref)(void *m);
+
+static void tray_redraw_bars(struct wm_server *server) {
+	struct wm_output *out;
+	wl_list_for_each(out, &server->outputs, link) {
+		if (out->bar_enabled) update_output_bar(server, out);
+	}
+}
+
+static struct wlr_buffer *tray_buffer_from_argb32(int w, int h, const uint8_t *argb_be, size_t len) {
+	if (w <= 0 || h <= 0 || len < (size_t)w * (size_t)h * 4) return NULL;
+	size_t stride = (size_t)w * 4;
+	uint8_t *raw = malloc(stride * (size_t)h);
+	if (!raw) return NULL;
+	for (int i = 0; i < w * h; i++) {
+		uint8_t a = argb_be[i * 4 + 0];
+		uint8_t r = argb_be[i * 4 + 1];
+		uint8_t g = argb_be[i * 4 + 2];
+		uint8_t b = argb_be[i * 4 + 3];
+		raw[i * 4 + 0] = (uint8_t)((b * a) / 255);
+		raw[i * 4 + 1] = (uint8_t)((g * a) / 255);
+		raw[i * 4 + 2] = (uint8_t)((r * a) / 255);
+		raw[i * 4 + 3] = a;
+	}
+	struct wm_pixel_buffer *buf = calloc(1, sizeof(*buf));
+	if (!buf) { free(raw); return NULL; }
+	wlr_buffer_init(&buf->base, &pixel_buffer_impl, w, h);
+	buf->data = raw;
+	buf->width = w;
+	buf->height = h;
+	buf->stride = stride;
+	return &buf->base;
+}
+
+static int sni_get_icon_pixmap_cb(void *m, void *userdata, void *ret_error) {
+	(void)ret_error;
+	struct wm_server *server = userdata;
+	const char *sender = p_sd_bus_message_get_sender(m);
+	int idx = -1;
+	for (int i = 0; i < server->tray_count; i++) {
+		if (sender && (strcmp(server->tray_items[i].unique_name, sender) == 0 ||
+		               strcmp(server->tray_items[i].service, sender) == 0)) { idx = i; break; }
+	}
+	if (idx < 0) return 0;
+	if (p_sd_bus_message_enter_container(m, 'v', "a(iiay)") < 0) return 0;
+	if (p_sd_bus_message_enter_container(m, 'a', "(iiay)") < 0) {
+		p_sd_bus_message_exit_container(m);
+		return 0;
+	}
+	int best_w = 0;
+	struct wlr_buffer *best_buf = NULL;
+	while (p_sd_bus_message_enter_container(m, 'r', "iiay") > 0) {
+		int32_t iw = 0, ih = 0;
+		p_sd_bus_message_read_basic(m, 'i', &iw);
+		p_sd_bus_message_read_basic(m, 'i', &ih);
+		const void *bytes = NULL;
+		size_t nbytes = 0;
+		p_sd_bus_message_read_array(m, 'y', &bytes, &nbytes);
+		if (bytes && iw > 0 && ih > 0 && iw >= best_w) {
+			struct wlr_buffer *nb = tray_buffer_from_argb32(iw, ih, (const uint8_t *)bytes, nbytes);
+			if (nb) {
+				if (best_buf) wlr_buffer_drop(best_buf);
+				best_buf = nb;
+				best_w = iw;
+			}
+		}
+		p_sd_bus_message_exit_container(m);
+	}
+	p_sd_bus_message_exit_container(m);
+	p_sd_bus_message_exit_container(m);
+	if (best_buf) {
+		if (server->tray_items[idx].icon_buf) wlr_buffer_drop(server->tray_items[idx].icon_buf);
+		server->tray_items[idx].icon_buf = best_buf;
+		tray_redraw_bars(server);
+	}
+	return 0;
+}
+
+static int sni_get_menu_path_cb(void *m, void *userdata, void *ret_error) {
+	(void)ret_error;
+	struct wm_server *server = userdata;
+	const char *sender = p_sd_bus_message_get_sender(m);
+	int idx = -1;
+	for (int i = 0; i < server->tray_count; i++) {
+		if (sender && (strcmp(server->tray_items[i].unique_name, sender) == 0 ||
+		               strcmp(server->tray_items[i].service, sender) == 0)) { idx = i; break; }
+	}
+	if (idx < 0) return 0;
+	if (p_sd_bus_message_enter_container(m, 'v', "o") >= 0) {
+		const char *mp = NULL;
+		if (p_sd_bus_message_read_basic(m, 'o', &mp) >= 0 && mp && mp[0]) {
+			snprintf(server->tray_items[idx].menu_path, sizeof(server->tray_items[idx].menu_path), "%s", mp);
+		}
+		p_sd_bus_message_exit_container(m);
+	}
+	return 0;
+}
+
+static void hide_tray_menu(struct wm_server *server) {
+	server->tray_menu_active = false;
+	server->tray_menu_toplevel = NULL;
+	if (server->tray_menu_tree) {
+		wlr_scene_node_destroy(&server->tray_menu_tree->node);
+		server->tray_menu_tree = NULL;
+	}
+}
+
+static void render_tray_menu_ui(struct wm_server *server) {
+	if (server->tray_menu_tree) {
+		wlr_scene_node_destroy(&server->tray_menu_tree->node);
+		server->tray_menu_tree = NULL;
+	}
+	if (server->tray_menu_count <= 0) {
+		server->tray_menu_active = false;
+		return;
+	}
+	int row_h = 28;
+	int pad = 6;
+	int w = 220;
+	int h = pad * 2 + server->tray_menu_count * row_h;
+	server->tray_menu_w = w;
+	server->tray_menu_h = h;
+
+	size_t stride = (size_t)w * 4;
+	uint8_t *raw = calloc((size_t)h, stride);
+	if (!raw) return;
+	uint32_t *px = (uint32_t *)raw;
+
+	int r = server->cfg.corner_radius > 0 ? server->cfg.corner_radius : 7;
+	if (r > 10) r = 10;
+	float bg[4] = {server->cfg.canvas_color[0], server->cfg.canvas_color[1], server->cfg.canvas_color[2], 0.96f};
+	float bdr[4] = {server->cfg.accent_color[0], server->cfg.accent_color[1], server->cfg.accent_color[2], 0.78f};
+	for (int y = 0; y < h; y++) {
+		for (int x = 0; x < w; x++) {
+			double dx = 0.0, dy = 0.0;
+			if (x < r) dx = (r - 0.5) - x;
+			else if (x >= w - r) dx = x - (w - r - 0.5);
+			if (y < r) dy = (r - 0.5) - y;
+			else if (y >= h - r) dy = y - (h - r - 0.5);
+			double outer_cov = 1.0, bdr_cov = 0.0;
+			if (dx > 0.0 && dy > 0.0) {
+				double dist = sqrt(dx * dx + dy * dy);
+				outer_cov = (double)r - dist + 0.5;
+				if (outer_cov < 0.0) outer_cov = 0.0;
+				if (outer_cov > 1.0) outer_cov = 1.0;
+				double inner_cov = dist - (double)(r - 1) + 0.5;
+				if (inner_cov < 0.0) inner_cov = 0.0;
+				if (inner_cov > 1.0) inner_cov = 1.0;
+				bdr_cov = outer_cov < inner_cov ? outer_cov : inner_cov;
+			} else if (x == 0 || x == w - 1 || y == 0 || y == h - 1) {
+				bdr_cov = 1.0;
+			}
+			if (outer_cov > 0.001) {
+				double bg_cov = outer_cov - bdr_cov;
+				if (bg_cov < 0.0) bg_cov = 0.0;
+				double rf = bg[0] * bg[3] * bg_cov + bdr[0] * bdr[3] * bdr_cov;
+				double gf = bg[1] * bg[3] * bg_cov + bdr[1] * bdr[3] * bdr_cov;
+				double bf = bg[2] * bg[3] * bg_cov + bdr[2] * bdr[3] * bdr_cov;
+				double af = bg[3] * bg_cov + bdr[3] * bdr_cov;
+				uint8_t A = (uint8_t)llround(fmin(1.0, af) * 255.0);
+				uint8_t R = (uint8_t)llround(fmin(1.0, rf) * 255.0);
+				uint8_t G = (uint8_t)llround(fmin(1.0, gf) * 255.0);
+				uint8_t B = (uint8_t)llround(fmin(1.0, bf) * 255.0);
+				px[y * w + x] = ((uint32_t)A << 24) | ((uint32_t)R << 16) | ((uint32_t)G << 8) | B;
+			}
+		}
+	}
+
+	for (int i = 0; i < server->tray_menu_count; i++) {
+		int ry = pad + i * row_h;
+		if (server->tray_menu_items[i].separator) {
+			bar_fill_rect(px, w, h, 10, ry + row_h / 2, w - 20, 1, 0x44FFFFFF);
+			continue;
+		}
+		if (i == server->tray_menu_sel && server->tray_menu_items[i].enabled) {
+			float ha = 0.42f;
+			float hr = bg[0] * (1.0f - ha) + server->cfg.accent_color[0] * ha;
+			float hg = bg[1] * (1.0f - ha) + server->cfg.accent_color[1] * ha;
+			float hb = bg[2] * (1.0f - ha) + server->cfg.accent_color[2] * ha;
+			uint32_t hl = (0xF5u << 24) |
+				((uint32_t)llround(hr * 245.0f) << 16) |
+				((uint32_t)llround(hg * 245.0f) << 8) |
+				(uint32_t)llround(hb * 245.0f);
+			bar_fill_rect(px, w, h, 6, ry + 2, w - 12, row_h - 4, hl);
+		}
+#ifndef HAVE_PANGO
+		uint32_t tcol = server->tray_menu_items[i].enabled ? 0xFFE6E4E0 : 0xFF777777;
+		char mshort[18];
+		snprintf(mshort, sizeof(mshort), "%.16s", server->tray_menu_items[i].label);
+		fb_draw_text(px, w, w, h, 14, ry + 7, 2, tcol, mshort);
+#endif
+	}
+
+#ifdef HAVE_PANGO
+	cairo_surface_t *surf = cairo_image_surface_create_for_data(raw, CAIRO_FORMAT_ARGB32, w, h, (int)stride);
+	cairo_t *cr = cairo_create(surf);
+	PangoLayout *layout = pango_cairo_create_layout(cr);
+	PangoFontDescription *desc = pango_font_description_from_string("Sans 10");
+	pango_layout_set_font_description(layout, desc);
+	pango_layout_set_width(layout, (w - 28) * PANGO_SCALE);
+	pango_layout_set_ellipsize(layout, PANGO_ELLIPSIZE_END);
+	for (int i = 0; i < server->tray_menu_count; i++) {
+		if (server->tray_menu_items[i].separator) continue;
+		int ry = pad + i * row_h;
+		if (server->tray_menu_items[i].enabled) cairo_set_source_rgba(cr, 0.90, 0.89, 0.88, 1.0);
+		else cairo_set_source_rgba(cr, 0.50, 0.50, 0.50, 1.0);
+		pango_layout_set_text(layout, server->tray_menu_items[i].label, -1);
+		cairo_move_to(cr, 14, ry + 6);
+		pango_cairo_show_layout(cr, layout);
+	}
+	pango_font_description_free(desc);
+	g_object_unref(layout);
+	cairo_destroy(cr);
+	cairo_surface_destroy(surf);
+#endif
+
+	struct wm_pixel_buffer *buf = calloc(1, sizeof(*buf));
+	wlr_buffer_init(&buf->base, &pixel_buffer_impl, w, h);
+	buf->data = raw;
+	buf->width = w;
+	buf->height = h;
+	buf->stride = stride;
+
+	server->tray_menu_tree = wlr_scene_tree_create(&server->scene->tree);
+	wlr_scene_buffer_create(server->tray_menu_tree, &buf->base);
+	wlr_buffer_drop(&buf->base);
+	wlr_scene_node_set_position(&server->tray_menu_tree->node, server->tray_menu_x, server->tray_menu_y);
+	wlr_scene_node_raise_to_top(&server->tray_menu_tree->node);
+	if (server->warmth_tree && server->warmth_tree->node.enabled) {
+		wlr_scene_node_raise_to_top(&server->warmth_tree->node);
+	}
+	server->tray_menu_active = true;
+}
+
+static void clean_menu_label(const char *in, char *out, size_t sz) {
+	size_t j = 0;
+	for (size_t i = 0; in[i] && j + 1 < sz; i++) {
+		if (in[i] == '_' || in[i] == '&') {
+			if (in[i + 1] == in[i]) { out[j++] = in[i++]; }
+			continue;
+		}
+		out[j++] = in[i];
+	}
+	out[j] = '\0';
+}
+
+static int sni_get_layout_cb(void *m, void *userdata, void *ret_error) {
+	(void)ret_error;
+	struct wm_server *server = userdata;
+	uint32_t rev = 0;
+	if (p_sd_bus_message_read_basic(m, 'u', &rev) < 0) return 0;
+	if (p_sd_bus_message_enter_container(m, 'r', "ia{sv}av") < 0) return 0;
+	int32_t root_id = 0;
+	p_sd_bus_message_read_basic(m, 'i', &root_id);
+	if (p_sd_bus_message_skip) p_sd_bus_message_skip(m, "a{sv}");
+	if (p_sd_bus_message_enter_container(m, 'a', "v") < 0) {
+		p_sd_bus_message_exit_container(m);
+		return 0;
+	}
+	server->tray_menu_count = 0;
+	while (p_sd_bus_message_enter_container(m, 'v', "(ia{sv}av)") > 0) {
+		if (p_sd_bus_message_enter_container(m, 'r', "ia{sv}av") >= 0) {
+			int32_t cid = 0;
+			p_sd_bus_message_read_basic(m, 'i', &cid);
+			char lbl[128] = "";
+			bool enabled = true, visible = true, sep = false;
+			if (p_sd_bus_message_enter_container(m, 'a', "{sv}") >= 0) {
+				while (p_sd_bus_message_enter_container(m, 'e', "sv") > 0) {
+					const char *k = NULL;
+					p_sd_bus_message_read_basic(m, 's', &k);
+					if (k && strcmp(k, "label") == 0) {
+						if (p_sd_bus_message_enter_container(m, 'v', "s") >= 0) {
+							const char *v = NULL;
+							if (p_sd_bus_message_read_basic(m, 's', &v) >= 0 && v) clean_menu_label(v, lbl, sizeof(lbl));
+							p_sd_bus_message_exit_container(m);
+						} else if (p_sd_bus_message_skip) p_sd_bus_message_skip(m, "v");
+					} else if (k && strcmp(k, "type") == 0) {
+						if (p_sd_bus_message_enter_container(m, 'v', "s") >= 0) {
+							const char *v = NULL;
+							if (p_sd_bus_message_read_basic(m, 's', &v) >= 0 && v && strcmp(v, "separator") == 0) sep = true;
+							p_sd_bus_message_exit_container(m);
+						} else if (p_sd_bus_message_skip) p_sd_bus_message_skip(m, "v");
+					} else if (k && strcmp(k, "enabled") == 0) {
+						if (p_sd_bus_message_enter_container(m, 'v', "b") >= 0) {
+							int b = 1;
+							p_sd_bus_message_read_basic(m, 'b', &b);
+							enabled = (b != 0);
+							p_sd_bus_message_exit_container(m);
+						} else if (p_sd_bus_message_skip) p_sd_bus_message_skip(m, "v");
+					} else if (k && strcmp(k, "visible") == 0) {
+						if (p_sd_bus_message_enter_container(m, 'v', "b") >= 0) {
+							int b = 1;
+							p_sd_bus_message_read_basic(m, 'b', &b);
+							visible = (b != 0);
+							p_sd_bus_message_exit_container(m);
+						} else if (p_sd_bus_message_skip) p_sd_bus_message_skip(m, "v");
+					} else if (p_sd_bus_message_skip) {
+						p_sd_bus_message_skip(m, "v");
+					}
+					p_sd_bus_message_exit_container(m);
+				}
+				p_sd_bus_message_exit_container(m);
+			}
+			if (p_sd_bus_message_skip) p_sd_bus_message_skip(m, "av");
+			if (visible && (sep || lbl[0]) && server->tray_menu_count < 24) {
+				int mi = server->tray_menu_count++;
+				server->tray_menu_items[mi].id = cid;
+				snprintf(server->tray_menu_items[mi].label, sizeof(server->tray_menu_items[mi].label), "%s", lbl);
+				server->tray_menu_items[mi].enabled = enabled;
+				server->tray_menu_items[mi].separator = sep;
+			}
+			p_sd_bus_message_exit_container(m);
+		}
+		p_sd_bus_message_exit_container(m);
+	}
+	p_sd_bus_message_exit_container(m);
+	p_sd_bus_message_exit_container(m);
+	if (server->tray_menu_count > 0) {
+		server->tray_menu_sel = -1;
+		server->tray_menu_is_min = false;
+		render_tray_menu_ui(server);
+	} else if (server->tray_menu_svc[0]) {
+		p_sd_bus_call_method_async(server->tray_bus, NULL,
+			server->tray_menu_svc, server->tray_menu_path,
+			"org.kde.StatusNotifierItem", "ContextMenu",
+			NULL, NULL, "ii", (int32_t)server->cursor->x, (int32_t)server->cursor->y);
+		if (p_sd_bus_flush) p_sd_bus_flush(server->tray_bus);
+	}
+	return 0;
+}
+
+static int sni_get_icon_name_cb(void *m, void *userdata, void *ret_error) {
+	(void)ret_error;
+	struct wm_server *server = userdata;
+	const char *sender = p_sd_bus_message_get_sender(m);
+	int idx = -1;
+	for (int i = 0; i < server->tray_count; i++) {
+		if (sender && (strcmp(server->tray_items[i].unique_name, sender) == 0 ||
+		               strcmp(server->tray_items[i].service, sender) == 0)) { idx = i; break; }
+	}
+	if (idx < 0) return 0;
+	if (p_sd_bus_message_enter_container(m, 'v', "s") >= 0) {
+		const char *iname = NULL;
+		if (p_sd_bus_message_read_basic(m, 's', &iname) >= 0 && iname && iname[0]) {
+			snprintf(server->tray_items[idx].icon_name, sizeof(server->tray_items[idx].icon_name), "%s", iname);
+			struct wlr_buffer *nb = load_icon_by_name(iname);
+			if (nb) {
+				if (server->tray_items[idx].icon_buf) wlr_buffer_drop(server->tray_items[idx].icon_buf);
+				server->tray_items[idx].icon_buf = nb;
+				tray_redraw_bars(server);
+			}
+		}
+		p_sd_bus_message_exit_container(m);
+	}
+	if (!server->tray_items[idx].icon_buf) {
+		p_sd_bus_call_method_async(server->tray_bus, NULL,
+			server->tray_items[idx].service, server->tray_items[idx].path,
+			"org.freedesktop.DBus.Properties", "Get",
+			sni_get_icon_pixmap_cb, server, "ss",
+			"org.kde.StatusNotifierItem", "IconPixmap");
+	}
+	return 0;
+}
+
+static void tray_add_item(
+	struct wm_server *server,
+	const char *svc,
+	const char *unique_name,
+	const char *path
+) {
+	if (!svc || !svc[0]) return;
+	if (!path || !path[0]) path = "/StatusNotifierItem";
+	int found = -1;
+	for (int i = 0; i < server->tray_count; i++) {
+		if (strcmp(server->tray_items[i].service, svc) == 0 &&
+		    strcmp(server->tray_items[i].path, path) == 0) {
+			found = i;
+			break;
+		}
+	}
+	if (found < 0) {
+		if (server->tray_count >= MAX_TRAY_ITEMS) return;
+		found = server->tray_count++;
+		memset(&server->tray_items[found], 0, sizeof(server->tray_items[found]));
+		snprintf(server->tray_items[found].service, sizeof(server->tray_items[found].service), "%s", svc);
+		snprintf(server->tray_items[found].unique_name, sizeof(server->tray_items[found].unique_name), "%s",
+		         (unique_name && unique_name[0]) ? unique_name : svc);
+		snprintf(server->tray_items[found].path, sizeof(server->tray_items[found].path), "%s", path);
+		wlr_log(WLR_INFO, "Tray item added: svc=%s unique=%s path=%s", svc, server->tray_items[found].unique_name, path);
+	}
+	p_sd_bus_call_method_async(server->tray_bus, NULL, svc, path,
+		"org.freedesktop.DBus.Properties", "Get",
+		sni_get_icon_name_cb, server, "ss",
+		"org.kde.StatusNotifierItem", "IconName");
+	p_sd_bus_call_method_async(server->tray_bus, NULL, svc, path,
+		"org.freedesktop.DBus.Properties", "Get",
+		sni_get_icon_pixmap_cb, server, "ss",
+		"org.kde.StatusNotifierItem", "IconPixmap");
+	p_sd_bus_call_method_async(server->tray_bus, NULL, svc, path,
+		"org.freedesktop.DBus.Properties", "Get",
+		sni_get_menu_path_cb, server, "ss",
+		"org.kde.StatusNotifierItem", "Menu");
+	if (p_sd_bus_flush) p_sd_bus_flush(server->tray_bus);
+	tray_redraw_bars(server);
+}
+
+static void tray_add_full_id(struct wm_server *server, const char *full) {
+	if (!full || !full[0]) return;
+	const char *slash = strchr(full, '/');
+	char svc[128] = "";
+	const char *path = "/StatusNotifierItem";
+	if (slash) {
+		size_t slen = (size_t)(slash - full);
+		if (slen >= sizeof(svc)) slen = sizeof(svc) - 1;
+		memcpy(svc, full, slen);
+		svc[slen] = '\0';
+		path = slash;
+	} else {
+		snprintf(svc, sizeof(svc), "%s", full);
+	}
+	tray_add_item(server, svc, svc, path);
+}
+
+static int64_t monotonic_ms(void) {
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+static void render_notif_toasts(struct wm_server *server) {
+	bool had_notif = (server->notif_tree != NULL && !server->notif_closing);
+	int prev_vc = 0;
+	int64_t now0 = monotonic_ms();
+	for (int i = 0; i < server->notif_count; i++) {
+		if (server->notifs[i].toast_visible && (server->notifs[i].expire_ms <= 0 || now0 < server->notifs[i].expire_ms)) prev_vc++;
+	}
+	if (had_notif && (server->dnd || prev_vc == 0)) {
+		server->notif_closing = true;
+		server->notif_target_x = 28.0;
+		server->notif_vel_x = 0.0;
+		server->notif_animating = true;
+		server->notif_vel_alpha = 0.0;
+		server->notif_animating_alpha = true;
+		start_anim_loop(server);
+		return;
+	}
+	if (server->notif_tree) {
+		wlr_scene_node_destroy(&server->notif_tree->node);
+		server->notif_tree = NULL;
+	}
+	if (server->dnd || wl_list_empty(&server->outputs)) return;
+	struct wm_output *out = current_cursor_output(server);
+	if (!out) return;
+	struct wlr_box ob;
+	wlr_output_layout_get_box(server->output_layout, out->wlr_output, &ob);
+	if (ob.width <= 0 || ob.height <= 0) return;
+
+	int vis_idx[8];
+	int vc = 0;
+	int64_t now = monotonic_ms();
+	for (int i = server->notif_count - 1; i >= 0 && vc < 4; i--) {
+		if (!server->notifs[i].toast_visible) continue;
+		if (server->notifs[i].expire_ms > 0 && now >= server->notifs[i].expire_ms) {
+			server->notifs[i].toast_visible = false;
+			continue;
+		}
+		vis_idx[vc++] = i;
+	}
+	if (vc == 0) return;
+
+	server->notif_closing = false;
+	server->notif_tree = wlr_scene_tree_create(&server->scene->tree);
+	int nw = 320, nh = 64, gap = 8;
+	int cur_y = ob.y + ob.height - 14;
+	for (int k = 0; k < vc; k++) {
+		int ni = vis_idx[k];
+		cur_y -= nh;
+		int nx = ob.x + ob.width - nw - 14;
+
+		size_t stride = (size_t)nw * 4;
+		uint8_t *raw = calloc((size_t)nh, stride);
+		if (!raw) break;
+		uint32_t *px = (uint32_t *)raw;
+		int rad = server->cfg.corner_radius > 0 ? server->cfg.corner_radius : 8;
+		if (rad > 10) rad = 10;
+		float bg[4] = {server->cfg.canvas_color[0], server->cfg.canvas_color[1], server->cfg.canvas_color[2], 0.94f};
+		float bdr[4] = {server->cfg.accent_color[0], server->cfg.accent_color[1], server->cfg.accent_color[2], 0.78f};
+		for (int y = 0; y < nh; y++) {
+			for (int x = 0; x < nw; x++) {
+				double dx = 0.0, dy = 0.0;
+				if (x < rad) dx = (rad - 0.5) - x;
+				else if (x >= nw - rad) dx = x - (nw - rad - 0.5);
+				if (y < rad) dy = (rad - 0.5) - y;
+				else if (y >= nh - rad) dy = y - (nh - rad - 0.5);
+				double outer_cov = 1.0, bdr_cov = 0.0;
+				if (dx > 0.0 && dy > 0.0) {
+					double dist = sqrt(dx * dx + dy * dy);
+					outer_cov = (double)rad - dist + 0.5;
+					if (outer_cov < 0.0) outer_cov = 0.0;
+					if (outer_cov > 1.0) outer_cov = 1.0;
+					double inner_cov = dist - (double)(rad - 1) + 0.5;
+					if (inner_cov < 0.0) inner_cov = 0.0;
+					if (inner_cov > 1.0) inner_cov = 1.0;
+					bdr_cov = outer_cov < inner_cov ? outer_cov : inner_cov;
+				} else if (x == 0 || x == nw - 1 || y == 0 || y == nh - 1) bdr_cov = 1.0;
+				if (outer_cov > 0.001) {
+					double bg_cov = outer_cov - bdr_cov;
+					if (bg_cov < 0.0) bg_cov = 0.0;
+					uint8_t A = (uint8_t)llround(fmin(1.0, bg[3]*bg_cov + bdr[3]*bdr_cov) * 255.0);
+					uint8_t R = (uint8_t)llround(fmin(1.0, bg[0]*bg[3]*bg_cov + bdr[0]*bdr[3]*bdr_cov) * 255.0);
+					uint8_t G = (uint8_t)llround(fmin(1.0, bg[1]*bg[3]*bg_cov + bdr[1]*bdr[3]*bdr_cov) * 255.0);
+					uint8_t B = (uint8_t)llround(fmin(1.0, bg[2]*bg[3]*bg_cov + bdr[2]*bdr[3]*bdr_cov) * 255.0);
+					px[y * nw + x] = ((uint32_t)A << 24) | ((uint32_t)R << 16) | ((uint32_t)G << 8) | B;
+				}
+			}
+		}
+#ifndef HAVE_PANGO
+		char sshort[26], bshort[26];
+		snprintf(sshort, sizeof(sshort), "%.24s", server->notifs[ni].summary[0] ? server->notifs[ni].summary : server->notifs[ni].app);
+		snprintf(bshort, sizeof(bshort), "%.24s", server->notifs[ni].body);
+		fb_draw_text(px, nw, nw, nh, 12, 12, 2, 0xFFF2F0EC, sshort);
+		if (bshort[0]) fb_draw_text(px, nw, nw, nh, 12, 34, 2, 0xFFB8B4AE, bshort);
+#else
+		cairo_surface_t *surf = cairo_image_surface_create_for_data(raw, CAIRO_FORMAT_ARGB32, nw, nh, (int)stride);
+		cairo_t *cr = cairo_create(surf);
+		PangoLayout *layout = pango_cairo_create_layout(cr);
+		PangoFontDescription *desc = pango_font_description_from_string("Sans Bold 10");
+		pango_layout_set_font_description(layout, desc);
+		pango_layout_set_width(layout, (nw - 24) * PANGO_SCALE);
+		pango_layout_set_ellipsize(layout, PANGO_ELLIPSIZE_END);
+		cairo_set_source_rgba(cr, 0.95, 0.94, 0.92, 1.0);
+		pango_layout_set_text(layout, server->notifs[ni].summary[0] ? server->notifs[ni].summary : server->notifs[ni].app, -1);
+		cairo_move_to(cr, 12, 10);
+		pango_cairo_show_layout(cr, layout);
+		pango_font_description_free(desc);
+		if (server->notifs[ni].body[0]) {
+			PangoFontDescription *bdesc = pango_font_description_from_string("Sans 9");
+			pango_layout_set_font_description(layout, bdesc);
+			cairo_set_source_rgba(cr, 0.74, 0.72, 0.70, 1.0);
+			pango_layout_set_text(layout, server->notifs[ni].body, -1);
+			cairo_move_to(cr, 12, 34);
+			pango_cairo_show_layout(cr, layout);
+			pango_font_description_free(bdesc);
+		}
+		g_object_unref(layout);
+		cairo_destroy(cr);
+		cairo_surface_destroy(surf);
+#endif
+		struct wm_pixel_buffer *buf = calloc(1, sizeof(*buf));
+		wlr_buffer_init(&buf->base, &pixel_buffer_impl, nw, nh);
+		buf->data = raw; buf->width = nw; buf->height = nh; buf->stride = stride;
+		struct wlr_scene_buffer *sb = wlr_scene_buffer_create(server->notif_tree, &buf->base);
+		wlr_buffer_drop(&buf->base);
+		wlr_scene_node_set_position(&sb->node, nx, cur_y);
+		cur_y -= gap;
+	}
+	if (!had_notif) {
+		server->notif_anim_x = 34.0;
+		server->notif_target_x = 0.0;
+		server->notif_vel_x = 0.0;
+		server->notif_animating = true;
+		server->notif_alpha = 0.0;
+		server->notif_vel_alpha = 0.0;
+		server->notif_animating_alpha = true;
+		wlr_scene_node_set_position(&server->notif_tree->node, (int)server->notif_anim_x, 0);
+		float a0 = 0.0f;
+		wlr_scene_node_for_each_buffer(&server->notif_tree->node, opacity_iter, &a0);
+		start_anim_loop(server);
+	}
+	wlr_scene_node_raise_to_top(&server->notif_tree->node);
+	if (server->warmth_tree && server->warmth_tree->node.enabled) {
+		wlr_scene_node_raise_to_top(&server->warmth_tree->node);
+	}
+}
+
+static int notif_timer_cb(void *data) {
+	struct wm_server *server = data;
+	bool expired_any = false;
+	bool any = false;
+	int64_t now = monotonic_ms();
+	for (int i = 0; i < server->notif_count; i++) {
+		if (!server->notifs[i].toast_visible) continue;
+		if (server->notifs[i].expire_ms > 0 && now >= server->notifs[i].expire_ms) {
+			expired_any = true;
+		} else {
+			any = true;
+		}
+	}
+	if (expired_any) render_notif_toasts(server);
+	if (any) wl_event_source_timer_update(server->notif_timer, 500);
+	return 0;
+}
+
+static int notif_dbus_cb(void *m, void *userdata, void *ret_error) {
+	(void)ret_error;
+	struct wm_server *server = userdata;
+	if (p_sd_bus_message_is_method_call(m, "org.freedesktop.DBus.Introspectable", "Introspect")) {
+		static const char *xml =
+			"<!DOCTYPE node PUBLIC \"-//freedesktop//DTD D-BUS Object Introspection 1.0//EN\" "
+			"\"http://www.freedesktop.org/standards/dbus/1.0/introspect.dtd\">"
+			"<node><interface name=\"org.freedesktop.Notifications\">"
+			"<method name=\"Notify\">"
+			"<arg type=\"s\" direction=\"in\"/><arg type=\"u\" direction=\"in\"/>"
+			"<arg type=\"s\" direction=\"in\"/><arg type=\"s\" direction=\"in\"/>"
+			"<arg type=\"s\" direction=\"in\"/><arg type=\"as\" direction=\"in\"/>"
+			"<arg type=\"a{sv}\" direction=\"in\"/><arg type=\"i\" direction=\"in\"/>"
+			"<arg type=\"u\" direction=\"out\"/>"
+			"</method>"
+			"<method name=\"CloseNotification\"><arg type=\"u\" direction=\"in\"/></method>"
+			"<method name=\"GetCapabilities\"><arg type=\"as\" direction=\"out\"/></method>"
+			"<method name=\"GetServerInformation\">"
+			"<arg type=\"s\" direction=\"out\"/><arg type=\"s\" direction=\"out\"/>"
+			"<arg type=\"s\" direction=\"out\"/><arg type=\"s\" direction=\"out\"/>"
+			"</method>"
+			"</interface></node>";
+		p_sd_bus_reply_method_return(m, "s", xml);
+		return 1;
+	}
+	if (p_sd_bus_message_is_method_call(m, "org.freedesktop.Notifications", "GetCapabilities")) {
+		void *reply = NULL;
+		p_sd_bus_message_new_method_return(m, &reply);
+		p_sd_bus_message_open_container(reply, 'a', "s");
+		p_sd_bus_message_append_basic(reply, 's', "body");
+		p_sd_bus_message_append_basic(reply, 's', "persistence");
+		p_sd_bus_message_close_container(reply);
+		p_sd_bus_send(server->tray_bus, reply, NULL);
+		p_sd_bus_message_unref(reply);
+		return 1;
+	}
+	if (p_sd_bus_message_is_method_call(m, "org.freedesktop.Notifications", "GetServerInformation")) {
+		p_sd_bus_reply_method_return(m, "ssss", "win", "win", "1.0", "1.2");
+		return 1;
+	}
+	if (p_sd_bus_message_is_method_call(m, "org.freedesktop.Notifications", "CloseNotification")) {
+		uint32_t cid = 0;
+		p_sd_bus_message_read_basic(m, 'u', &cid);
+		for (int i = 0; i < server->notif_count; i++) {
+			if (server->notifs[i].id == cid) server->notifs[i].toast_visible = false;
+		}
+		p_sd_bus_reply_method_return(m, "");
+		render_notif_toasts(server);
+		return 1;
+	}
+	if (p_sd_bus_message_is_method_call(m, "org.freedesktop.Notifications", "Notify")) {
+		const char *app = NULL, *icon = NULL, *sum = NULL, *body = NULL;
+		uint32_t rep_id = 0;
+		int32_t timeout = 5000;
+		p_sd_bus_message_read_basic(m, 's', &app);
+		p_sd_bus_message_read_basic(m, 'u', &rep_id);
+		p_sd_bus_message_read_basic(m, 's', &icon);
+		p_sd_bus_message_read_basic(m, 's', &sum);
+		p_sd_bus_message_read_basic(m, 's', &body);
+		if (p_sd_bus_message_skip) {
+			p_sd_bus_message_skip(m, "as");
+			p_sd_bus_message_skip(m, "a{sv}");
+		}
+		p_sd_bus_message_read_basic(m, 'i', &timeout);
+		(void)icon;
+		if (timeout <= 0 || timeout > 30000) timeout = server->cfg.cc_notif_timeout > 0 ? server->cfg.cc_notif_timeout : 5000;
+
+		uint32_t nid = rep_id > 0 ? rep_id : ++server->next_notif_id;
+		if (nid == 0) nid = ++server->next_notif_id;
+		int slot = -1;
+		if (rep_id > 0) {
+			for (int i = 0; i < server->notif_count; i++) {
+				if (server->notifs[i].id == rep_id) { slot = i; break; }
+			}
+		}
+		if (slot < 0) {
+			if (server->notif_count >= MAX_NOTIFS) {
+				memmove(&server->notifs[0], &server->notifs[1], (MAX_NOTIFS - 1) * sizeof(server->notifs[0]));
+				server->notif_count = MAX_NOTIFS - 1;
+			}
+			slot = server->notif_count++;
+		}
+		server->notifs[slot].id = nid;
+		snprintf(server->notifs[slot].app, 64, "%s", app ? app : "");
+		snprintf(server->notifs[slot].summary, 128, "%s", sum ? sum : "");
+		snprintf(server->notifs[slot].body, 256, "%s", body ? body : "");
+		server->notifs[slot].toast_visible = !server->dnd;
+		server->notifs[slot].expire_ms = monotonic_ms() + timeout;
+
+		wlr_log(WLR_INFO, "Notification: app=%s summary=%s", app ? app : "", sum ? sum : "");
+		p_sd_bus_reply_method_return(m, "u", nid);
+		render_notif_toasts(server);
+		if (server->notif_timer) wl_event_source_timer_update(server->notif_timer, 500);
+		if (server->cc_active) render_control_center_ui(server);
+		return 1;
+	}
+	return 0;
+}
+
+static void hide_control_center(struct wm_server *server) {
+	if (!server->cc_active && !server->cc_closing) return;
+	server->cc_active = false;
+	if (server->cc_tree && !server->cc_closing) {
+		server->cc_closing = true;
+		server->cc_target_y = server->cc_anim_y - 12.0;
+		server->cc_vel_y = 0.0;
+		server->cc_animating = true;
+		server->cc_vel_alpha = 0.0;
+		server->cc_animating_alpha = true;
+		start_anim_loop(server);
+	}
+}
+
+static void poll_cc_async(struct wm_server *server) {
+	struct wm_task *t = calloc(1, sizeof(*t));
+	if (!t) return;
+	t->type = TASK_POLL_CC;
+	pthread_mutex_lock(&server->queue_mutex);
+	if (server->task_tail) server->task_tail->next = t;
+	else server->task_head = t;
+	server->task_tail = t;
+	pthread_cond_signal(&server->queue_cond);
+	pthread_mutex_unlock(&server->queue_mutex);
+}
+
+static void render_control_center_ui(struct wm_server *server) {
+	if (server->cc_tree) {
+		wlr_scene_node_destroy(&server->cc_tree->node);
+		server->cc_tree = NULL;
+	}
+	struct wm_output *out = current_cursor_output(server);
+	if (!out) return;
+	struct wlr_box ob;
+	wlr_output_layout_get_box(server->output_layout, out->wlr_output, &ob);
+	if (ob.width <= 0 || ob.height <= 0) return;
+
+	pthread_mutex_lock(&server->cc_mutex);
+	bool wf_on = server->wifi_enabled;
+	char pm[32];
+	snprintf(pm, sizeof(pm), "%s", server->power_mode[0] ? server->power_mode : "balanced");
+	int wc = server->wifi_count;
+	char w_ssids[MAX_WIFI_NETS][64];
+	int w_sigs[MAX_WIFI_NETS];
+	bool w_acts[MAX_WIFI_NETS];
+	for (int i = 0; i < wc; i++) {
+		memcpy(w_ssids[i], server->wifi_nets[i].ssid, 64);
+		w_sigs[i] = server->wifi_nets[i].signal;
+		w_acts[i] = server->wifi_nets[i].active;
+	}
+	pthread_mutex_unlock(&server->cc_mutex);
+
+	int max_wf_scroll = wc > 4 ? wc - 4 : 0;
+	if (server->wifi_scroll < 0) server->wifi_scroll = 0;
+	if (server->wifi_scroll > max_wf_scroll) server->wifi_scroll = max_wf_scroll;
+	int wf_vis = wc - server->wifi_scroll;
+	if (wf_vis > 4) wf_vis = 4;
+
+	int w = server->cfg.cc_w >= 300 ? server->cfg.cc_w : 360;
+	int h = server->cfg.cc_h >= 320 ? server->cfg.cc_h : 420;
+	int half_w = (w - 36) / 2;
+	int bx = ob.x + ob.width - w - 12;
+	int by = ob.y + (out->bar_enabled ? BAR_H + 8 : 12);
+	server->cc_x = bx; server->cc_y = by; server->cc_w = w; server->cc_h = h;
+
+	size_t stride = (size_t)w * 4;
+	uint8_t *raw = calloc((size_t)h, stride);
+	if (!raw) return;
+	uint32_t *px = (uint32_t *)raw;
+
+	int r = server->cfg.corner_radius > 0 ? server->cfg.corner_radius : 8;
+	if (r > 12) r = 12;
+	float bg[4] = {server->cfg.canvas_color[0], server->cfg.canvas_color[1], server->cfg.canvas_color[2], 0.96f};
+	float bdr[4] = {server->cfg.accent_color[0], server->cfg.accent_color[1], server->cfg.accent_color[2], 0.78f};
+	for (int y = 0; y < h; y++) {
+		for (int x = 0; x < w; x++) {
+			double dx = 0.0, dy = 0.0;
+			if (x < r) dx = (r - 0.5) - x;
+			else if (x >= w - r) dx = x - (w - r - 0.5);
+			if (y < r) dy = (r - 0.5) - y;
+			else if (y >= h - r) dy = y - (h - r - 0.5);
+			double outer_cov = 1.0, bdr_cov = 0.0;
+			if (dx > 0.0 && dy > 0.0) {
+				double dist = sqrt(dx * dx + dy * dy);
+				outer_cov = (double)r - dist + 0.5;
+				if (outer_cov < 0.0) outer_cov = 0.0;
+				if (outer_cov > 1.0) outer_cov = 1.0;
+				double inner_cov = dist - (double)(r - 1) + 0.5;
+				if (inner_cov < 0.0) inner_cov = 0.0;
+				if (inner_cov > 1.0) inner_cov = 1.0;
+				bdr_cov = outer_cov < inner_cov ? outer_cov : inner_cov;
+			} else if (x == 0 || x == w - 1 || y == 0 || y == h - 1) bdr_cov = 1.0;
+			if (outer_cov > 0.001) {
+				double bg_cov = outer_cov - bdr_cov;
+				if (bg_cov < 0.0) bg_cov = 0.0;
+				uint8_t A = (uint8_t)llround(fmin(1.0, bg[3]*bg_cov + bdr[3]*bdr_cov) * 255.0);
+				uint8_t R = (uint8_t)llround(fmin(1.0, bg[0]*bg[3]*bg_cov + bdr[0]*bdr[3]*bdr_cov) * 255.0);
+				uint8_t G = (uint8_t)llround(fmin(1.0, bg[1]*bg[3]*bg_cov + bdr[1]*bdr[3]*bdr_cov) * 255.0);
+				uint8_t B = (uint8_t)llround(fmin(1.0, bg[2]*bg[3]*bg_cov + bdr[2]*bdr[3]*bdr_cov) * 255.0);
+				px[y * w + x] = ((uint32_t)A << 24) | ((uint32_t)R << 16) | ((uint32_t)G << 8) | B;
+			}
+		}
+	}
+
+	uint32_t card_off = 0xFF282522;
+	uint32_t card_on = ((uint32_t)0xF0u << 24) |
+		((uint32_t)llround((bg[0]*0.55f + server->cfg.accent_color[0]*0.45f) * 240.0f) << 16) |
+		((uint32_t)llround((bg[1]*0.55f + server->cfg.accent_color[1]*0.45f) * 240.0f) << 8) |
+		(uint32_t)llround((bg[2]*0.55f + server->cfg.accent_color[2]*0.45f) * 240.0f);
+
+	bool night_on = (server->cfg.color_temp > 0 && server->cfg.color_temp < 6500);
+	bool btn_on[4] = {wf_on, true, night_on, server->dnd};
+	int col2_x = 14 + half_w + 8;
+	int btn_x[4] = {14, col2_x, 14, col2_x};
+	int btn_y[4] = {40, 40, 76, 76};
+	for (int bi = 0; bi < 4; bi++) {
+		uint32_t base_c = btn_on[bi] ? card_on : card_off;
+		double hv = server->cc_btn_anim[bi];
+		double pr = server->cc_btn_press[bi];
+		int d = (int)llround(hv * 22.0 + pr * 28.0);
+		int r0 = ((base_c >> 16) & 0xFF) + d;
+		int g0 = ((base_c >> 8) & 0xFF) + d;
+		int b0 = (base_c & 0xFF) + d;
+		if (r0 > 255) r0 = 255;
+		if (g0 > 255) g0 = 255;
+		if (b0 > 255) b0 = 255;
+		uint32_t bc = (0xF5u << 24) | ((uint32_t)r0 << 16) | ((uint32_t)g0 << 8) | (uint32_t)b0;
+		int inset = (int)llround(pr * 2.0);
+		bar_fill_rect(px, w, h, btn_x[bi] + inset, btn_y[bi] + inset, half_w - inset * 2, 30 - inset * 2, bc);
+	}
+
+	for (int i = 0; i < wf_vis; i++) {
+		int wi = server->wifi_scroll + i;
+		int ry = 136 + i * 26;
+		uint32_t rc = w_acts[wi] ? card_on : card_off;
+		if (server->cc_hover_btn == 10 + i) {
+			int r0 = ((rc >> 16) & 0xFF) + 18, g0 = ((rc >> 8) & 0xFF) + 18, b0 = (rc & 0xFF) + 18;
+			rc = (0xF5u << 24) | ((uint32_t)(r0 > 255 ? 255 : r0) << 16) | ((uint32_t)(g0 > 255 ? 255 : g0) << 8) | (uint32_t)(b0 > 255 ? 255 : b0);
+		}
+		bar_fill_rect(px, w, h, 14, ry, w - 28, 22, rc);
+	}
+	if (wc > 4) {
+		int track_h = 100;
+		int thumb_h = (track_h * 4) / wc;
+		if (thumb_h < 14) thumb_h = 14;
+		int thumb_y = 136 + ((track_h - thumb_h) * server->wifi_scroll) / max_wf_scroll;
+		bar_fill_rect(px, w, h, w - 10, 136, 3, track_h, 0x33FFFFFF);
+		bar_fill_rect(px, w, h, w - 10, thumb_y, 3, thumb_h, 0xAAFFFFFF);
+	}
+
+	int n_show = server->notif_count < 3 ? server->notif_count : 3;
+	for (int i = 0; i < n_show; i++) {
+		int ry = 282 + i * 40;
+		uint32_t rc = (server->cc_hover_btn == 30 + i) ? 0xFF36322E : card_off;
+		bar_fill_rect(px, w, h, 14, ry, w - 28, 36, rc);
+	}
+
+	const char *pm_short = "Bal";
+	if (strcmp(pm, "performance") == 0) pm_short = "Perf";
+	else if (strcmp(pm, "power-saver") == 0) pm_short = "Save";
+	char wf_lbl[32], pm_lbl[32], nl_lbl[32], dnd_lbl[32];
+	snprintf(wf_lbl, sizeof(wf_lbl), "Wi-Fi: %s", wf_on ? "ON" : "OFF");
+	snprintf(pm_lbl, sizeof(pm_lbl), "Pwr: %s", pm_short);
+	snprintf(nl_lbl, sizeof(nl_lbl), "Warm: %s", night_on ? "ON" : "OFF");
+	snprintf(dnd_lbl, sizeof(dnd_lbl), "DND: %s", server->dnd ? "ON" : "OFF");
+
+#ifndef HAVE_PANGO
+	fb_draw_text(px, w, w, h, 14, 14, 2, 0xFFF2F0EC, "Control Center");
+	fb_draw_text(px, w, w, h, 24, 48, 2, 0xFFE6E4E0, wf_lbl);
+	fb_draw_text(px, w, w, h, col2_x + 10, 48, 2, 0xFFE6E4E0, pm_lbl);
+	fb_draw_text(px, w, w, h, 24, 84, 2, 0xFFE6E4E0, nl_lbl);
+	fb_draw_text(px, w, w, h, col2_x + 10, 84, 2, 0xFFE6E4E0, dnd_lbl);
+	fb_draw_text(px, w, w, h, 14, 116, 2, 0xFFB8B4AE, "Wi-Fi Networks");
+	for (int i = 0; i < wf_vis; i++) {
+		int wi = server->wifi_scroll + i;
+		char row[40];
+		snprintf(row, sizeof(row), "%s%.14s %d%%", w_acts[wi] ? "[ON] " : "     ", w_ssids[wi], w_sigs[wi]);
+		fb_draw_text(px, w, w, h, 20, 140 + i * 26, 2, 0xFFE6E4E0, row);
+	}
+	char nhdr[32];
+	snprintf(nhdr, sizeof(nhdr), "Notifications (%d)", server->notif_count);
+	fb_draw_text(px, w, w, h, 14, 260, 2, 0xFFB8B4AE, nhdr);
+	fb_draw_text(px, w, w, h, w - 74, 260, 2, 0xFFE66B80, "Clear");
+	for (int i = 0; i < n_show; i++) {
+		int ni = server->notif_count - 1 - i;
+		char sshort[26];
+		snprintf(sshort, sizeof(sshort), "%.24s", server->notifs[ni].summary[0] ? server->notifs[ni].summary : server->notifs[ni].app);
+		fb_draw_text(px, w, w, h, 22, 293 + i * 40, 2, 0xFFE6E4E0, sshort);
+	}
+#else
+	cairo_surface_t *surf = cairo_image_surface_create_for_data(raw, CAIRO_FORMAT_ARGB32, w, h, (int)stride);
+	cairo_t *cr = cairo_create(surf);
+	PangoLayout *layout = pango_cairo_create_layout(cr);
+	PangoFontDescription *desc = pango_font_description_from_string("Sans 10");
+	pango_layout_set_font_description(layout, desc);
+	cairo_set_source_rgba(cr, 0.94, 0.93, 0.91, 1.0);
+	pango_layout_set_text(layout, "Control Center", -1);
+	cairo_move_to(cr, 14, 12);
+	pango_cairo_show_layout(cr, layout);
+
+	pango_layout_set_ellipsize(layout, PANGO_ELLIPSIZE_END);
+	pango_layout_set_width(layout, (half_w - 16) * PANGO_SCALE);
+	pango_layout_set_text(layout, wf_lbl, -1); cairo_move_to(cr, 24, 47); pango_cairo_show_layout(cr, layout);
+	pango_layout_set_text(layout, pm_lbl, -1); cairo_move_to(cr, col2_x + 10, 47); pango_cairo_show_layout(cr, layout);
+	pango_layout_set_text(layout, nl_lbl, -1); cairo_move_to(cr, 24, 83); pango_cairo_show_layout(cr, layout);
+	pango_layout_set_text(layout, dnd_lbl, -1); cairo_move_to(cr, col2_x + 10, 83); pango_cairo_show_layout(cr, layout);
+	pango_layout_set_width(layout, (w - 40) * PANGO_SCALE);
+
+	cairo_set_source_rgba(cr, 0.72, 0.70, 0.68, 1.0);
+	pango_layout_set_text(layout, "Wi-Fi Networks", -1); cairo_move_to(cr, 14, 114); pango_cairo_show_layout(cr, layout);
+	cairo_set_source_rgba(cr, 0.90, 0.89, 0.88, 1.0);
+	for (int i = 0; i < wf_vis; i++) {
+		int wi = server->wifi_scroll + i;
+		char row[80];
+		snprintf(row, sizeof(row), "%s%s (%d%%)", w_acts[wi] ? "[Connected] " : "", w_ssids[wi], w_sigs[wi]);
+		pango_layout_set_text(layout, row, -1);
+		cairo_move_to(cr, 22, 138 + i * 26);
+		pango_cairo_show_layout(cr, layout);
+	}
+	char nhdr[32];
+	snprintf(nhdr, sizeof(nhdr), "Notifications (%d)", server->notif_count);
+	cairo_set_source_rgba(cr, 0.72, 0.70, 0.68, 1.0);
+	pango_layout_set_text(layout, nhdr, -1); cairo_move_to(cr, 14, 258); pango_cairo_show_layout(cr, layout);
+	cairo_set_source_rgba(cr, 0.90, 0.42, 0.50, 1.0);
+	pango_layout_set_text(layout, "Clear", -1); cairo_move_to(cr, w - 54, 258); pango_cairo_show_layout(cr, layout);
+	cairo_set_source_rgba(cr, 0.90, 0.89, 0.88, 1.0);
+	for (int i = 0; i < n_show; i++) {
+		int ni = server->notif_count - 1 - i;
+		pango_layout_set_text(layout, server->notifs[ni].summary[0] ? server->notifs[ni].summary : server->notifs[ni].app, -1);
+		cairo_move_to(cr, 22, 290 + i * 40);
+		pango_cairo_show_layout(cr, layout);
+	}
+	pango_font_description_free(desc);
+	g_object_unref(layout);
+	cairo_destroy(cr);
+	cairo_surface_destroy(surf);
+#endif
+
+	struct wm_pixel_buffer *buf = calloc(1, sizeof(*buf));
+	wlr_buffer_init(&buf->base, &pixel_buffer_impl, w, h);
+	buf->data = raw; buf->width = w; buf->height = h; buf->stride = stride;
+	bool first_open = !server->cc_active || server->cc_closing;
+	server->cc_closing = false;
+	server->cc_tree = wlr_scene_tree_create(&server->scene->tree);
+	wlr_scene_buffer_create(server->cc_tree, &buf->base);
+	wlr_buffer_drop(&buf->base);
+	if (first_open) {
+		server->cc_anim_y = by - 14.0;
+		server->cc_target_y = by;
+		server->cc_vel_y = 0.0;
+		server->cc_animating = true;
+		server->cc_alpha = 0.0;
+		server->cc_vel_alpha = 0.0;
+		server->cc_animating_alpha = true;
+		wlr_scene_node_set_position(&server->cc_tree->node, bx, (int)server->cc_anim_y);
+		float a0 = 0.0f;
+		wlr_scene_node_for_each_buffer(&server->cc_tree->node, opacity_iter, &a0);
+		start_anim_loop(server);
+	} else {
+		wlr_scene_node_set_position(&server->cc_tree->node, bx, (int)llround(server->cc_anim_y));
+		float a = (float)server->cc_alpha;
+		if (a < 0.0f) a = 0.0f;
+		if (a > 1.0f) a = 1.0f;
+		if (server->cc_animating_alpha) wlr_scene_node_for_each_buffer(&server->cc_tree->node, opacity_iter, &a);
+	}
+	wlr_scene_node_raise_to_top(&server->cc_tree->node);
+	if (server->warmth_tree && server->warmth_tree->node.enabled) {
+		wlr_scene_node_raise_to_top(&server->warmth_tree->node);
+	}
+	server->cc_active = true;
+}
+
+static void hide_wifi_pw_modal(struct wm_server *server) {
+	server->wifi_pw_active = false;
+	server->wifi_pw_buf[0] = '\0';
+	if (server->wifi_pw_tree) {
+		wlr_scene_node_destroy(&server->wifi_pw_tree->node);
+		server->wifi_pw_tree = NULL;
+	}
+}
+
+static void render_wifi_pw_modal(struct wm_server *server) {
+	if (server->wifi_pw_tree) {
+		wlr_scene_node_destroy(&server->wifi_pw_tree->node);
+		server->wifi_pw_tree = NULL;
+	}
+	struct wm_output *out = current_cursor_output(server);
+	if (!out) return;
+	struct wlr_box ob;
+	wlr_output_layout_get_box(server->output_layout, out->wlr_output, &ob);
+	if (ob.width <= 0 || ob.height <= 0) return;
+
+	int w = 360, h = 156;
+	int bx = ob.x + (ob.width - w) / 2;
+	int by = ob.y + (ob.height - h) / 2;
+	server->wifi_pw_x = bx; server->wifi_pw_y = by;
+	server->wifi_pw_w = w; server->wifi_pw_h = h;
+
+	size_t stride = (size_t)w * 4;
+	uint8_t *raw = calloc((size_t)h, stride);
+	if (!raw) return;
+	uint32_t *px = (uint32_t *)raw;
+
+	int r = server->cfg.corner_radius > 0 ? server->cfg.corner_radius : 8;
+	if (r > 12) r = 12;
+	float bg[4] = {server->cfg.canvas_color[0], server->cfg.canvas_color[1], server->cfg.canvas_color[2], 0.97f};
+	float bdr[4] = {server->cfg.accent_color[0], server->cfg.accent_color[1], server->cfg.accent_color[2], 0.85f};
+	for (int y = 0; y < h; y++) {
+		for (int x = 0; x < w; x++) {
+			double dx = 0.0, dy = 0.0;
+			if (x < r) dx = (r - 0.5) - x;
+			else if (x >= w - r) dx = x - (w - r - 0.5);
+			if (y < r) dy = (r - 0.5) - y;
+			else if (y >= h - r) dy = y - (h - r - 0.5);
+			double outer_cov = 1.0, bdr_cov = 0.0;
+			if (dx > 0.0 && dy > 0.0) {
+				double dist = sqrt(dx * dx + dy * dy);
+				outer_cov = (double)r - dist + 0.5;
+				if (outer_cov < 0.0) outer_cov = 0.0;
+				if (outer_cov > 1.0) outer_cov = 1.0;
+				double inner_cov = dist - (double)(r - 1) + 0.5;
+				if (inner_cov < 0.0) inner_cov = 0.0;
+				if (inner_cov > 1.0) inner_cov = 1.0;
+				bdr_cov = outer_cov < inner_cov ? outer_cov : inner_cov;
+			} else if (x == 0 || x == w - 1 || y == 0 || y == h - 1) bdr_cov = 1.0;
+			if (outer_cov > 0.001) {
+				double bg_cov = outer_cov - bdr_cov;
+				if (bg_cov < 0.0) bg_cov = 0.0;
+				uint8_t A = (uint8_t)llround(fmin(1.0, bg[3]*bg_cov + bdr[3]*bdr_cov) * 255.0);
+				uint8_t R = (uint8_t)llround(fmin(1.0, bg[0]*bg[3]*bg_cov + bdr[0]*bdr[3]*bdr_cov) * 255.0);
+				uint8_t G = (uint8_t)llround(fmin(1.0, bg[1]*bg[3]*bg_cov + bdr[1]*bdr[3]*bdr_cov) * 255.0);
+				uint8_t B = (uint8_t)llround(fmin(1.0, bg[2]*bg[3]*bg_cov + bdr[2]*bdr[3]*bdr_cov) * 255.0);
+				px[y * w + x] = ((uint32_t)A << 24) | ((uint32_t)R << 16) | ((uint32_t)G << 8) | B;
+			}
+		}
+	}
+
+	bar_fill_rect(px, w, h, 16, 48, w - 32, 34, 0xFF242220);
+	uint32_t btn_cancel = 0xFF2E2A27;
+	uint32_t btn_ok = ((uint32_t)0xF5u << 24) |
+		((uint32_t)llround((bg[0]*0.45f + server->cfg.accent_color[0]*0.55f) * 245.0f) << 16) |
+		((uint32_t)llround((bg[1]*0.45f + server->cfg.accent_color[1]*0.55f) * 245.0f) << 8) |
+		(uint32_t)llround((bg[2]*0.45f + server->cfg.accent_color[2]*0.55f) * 245.0f);
+	bar_fill_rect(px, w, h, 16, 102, 100, 32, btn_cancel);
+	bar_fill_rect(px, w, h, w - 126, 102, 110, 32, btn_ok);
+
+	char title[96];
+	snprintf(title, sizeof(title), "Wi-Fi: %.20s", server->wifi_pw_ssid);
+	char masked[136];
+	size_t plen = strlen(server->wifi_pw_buf);
+	if (plen == 0) {
+		snprintf(masked, sizeof(masked), "Password (empty if open)_");
+	} else if (server->wifi_pw_show) {
+		snprintf(masked, sizeof(masked), "%.24s_", server->wifi_pw_buf);
+	} else {
+		size_t show_n = plen > 24 ? 24 : plen;
+		memset(masked, '*', show_n);
+		masked[show_n] = '_';
+		masked[show_n + 1] = '\0';
+	}
+
+#ifndef HAVE_PANGO
+	fb_draw_text(px, w, w, h, 16, 16, 2, 0xFFF2F0EC, title);
+	fb_draw_text(px, w, w, h, 24, 58, 2, plen ? 0xFFE6E4E0 : 0xFF88847E, masked);
+	fb_draw_text(px, w, w, h, 30, 111, 2, 0xFFE6E4E0, "Cancel");
+	fb_draw_text(px, w, w, h, w - 114, 111, 2, 0xFFF2F0EC, "Connect");
+#else
+	cairo_surface_t *surf = cairo_image_surface_create_for_data(raw, CAIRO_FORMAT_ARGB32, w, h, (int)stride);
+	cairo_t *cr = cairo_create(surf);
+	PangoLayout *layout = pango_cairo_create_layout(cr);
+	PangoFontDescription *desc = pango_font_description_from_string("Sans 10");
+	pango_layout_set_font_description(layout, desc);
+	pango_layout_set_width(layout, (w - 32) * PANGO_SCALE);
+	pango_layout_set_ellipsize(layout, PANGO_ELLIPSIZE_END);
+	cairo_set_source_rgba(cr, 0.94, 0.93, 0.91, 1.0);
+	pango_layout_set_text(layout, title, -1); cairo_move_to(cr, 16, 14); pango_cairo_show_layout(cr, layout);
+	if (plen == 0) cairo_set_source_rgba(cr, 0.55, 0.53, 0.50, 1.0);
+	pango_layout_set_text(layout, masked, -1); cairo_move_to(cr, 24, 55); pango_cairo_show_layout(cr, layout);
+	cairo_set_source_rgba(cr, 0.92, 0.91, 0.89, 1.0);
+	pango_layout_set_text(layout, "Cancel", -1); cairo_move_to(cr, 42, 108); pango_cairo_show_layout(cr, layout);
+	pango_layout_set_text(layout, "Connect", -1); cairo_move_to(cr, w - 102, 108); pango_cairo_show_layout(cr, layout);
+	pango_font_description_free(desc);
+	g_object_unref(layout);
+	cairo_destroy(cr);
+	cairo_surface_destroy(surf);
+#endif
+
+	struct wm_pixel_buffer *buf = calloc(1, sizeof(*buf));
+	wlr_buffer_init(&buf->base, &pixel_buffer_impl, w, h);
+	buf->data = raw; buf->width = w; buf->height = h; buf->stride = stride;
+	server->wifi_pw_tree = wlr_scene_tree_create(&server->scene->tree);
+	wlr_scene_buffer_create(server->wifi_pw_tree, &buf->base);
+	wlr_buffer_drop(&buf->base);
+	wlr_scene_node_set_position(&server->wifi_pw_tree->node, bx, by);
+	wlr_scene_node_raise_to_top(&server->wifi_pw_tree->node);
+	if (server->warmth_tree && server->warmth_tree->node.enabled) {
+		wlr_scene_node_raise_to_top(&server->warmth_tree->node);
+	}
+	server->wifi_pw_active = true;
+}
+
+static void submit_wifi_pw(struct wm_server *server) {
+	if (!server->wifi_pw_ssid[0]) { hide_wifi_pw_modal(server); return; }
+	char cmd[512];
+	if (server->wifi_pw_buf[0]) {
+		snprintf(cmd, sizeof(cmd), "nmcli dev wifi connect \"%s\" password \"%s\" 2>/dev/null", server->wifi_pw_ssid, server->wifi_pw_buf);
+	} else {
+		snprintf(cmd, sizeof(cmd), "nmcli dev wifi connect \"%s\" 2>/dev/null", server->wifi_pw_ssid);
+	}
+	spawn_command_async(server, cmd);
+	hide_wifi_pw_modal(server);
+	poll_cc_async(server);
+}
+
+static void toggle_control_center(struct wm_server *server) {
+	if (server->cc_active) {
+		hide_control_center(server);
+		return;
+	}
+	render_control_center_ui(server);
+	poll_cc_async(server);
+}
+
+static int sni_watcher_cb(void *m, void *userdata, void *ret_error) {
+	(void)ret_error;
+	struct wm_server *server = userdata;
+	if (p_sd_bus_message_is_method_call(m, "org.freedesktop.DBus.Introspectable", "Introspect")) {
+		static const char *xml =
+			"<!DOCTYPE node PUBLIC \"-//freedesktop//DTD D-BUS Object Introspection 1.0//EN\" "
+			"\"http://www.freedesktop.org/standards/dbus/1.0/introspect.dtd\">"
+			"<node>"
+			"<interface name=\"org.kde.StatusNotifierWatcher\">"
+			"<method name=\"RegisterStatusNotifierItem\"><arg name=\"service\" type=\"s\" direction=\"in\"/></method>"
+			"<method name=\"RegisterStatusNotifierHost\"><arg name=\"service\" type=\"s\" direction=\"in\"/></method>"
+			"<property name=\"RegisteredStatusNotifierItems\" type=\"as\" access=\"read\"/>"
+			"<property name=\"IsStatusNotifierHostRegistered\" type=\"b\" access=\"read\"/>"
+			"<property name=\"ProtocolVersion\" type=\"i\" access=\"read\"/>"
+			"<signal name=\"StatusNotifierItemRegistered\"><arg type=\"s\"/></signal>"
+			"<signal name=\"StatusNotifierItemUnregistered\"><arg type=\"s\"/></signal>"
+			"</interface>"
+			"</node>";
+		p_sd_bus_reply_method_return(m, "s", xml);
+		return 1;
+	}
+	if (p_sd_bus_message_is_method_call(m, "org.kde.StatusNotifierWatcher", "RegisterStatusNotifierItem")) {
+		const char *arg = NULL;
+		if (p_sd_bus_message_read_basic(m, 's', &arg) < 0 || !arg) return 0;
+		const char *sender = p_sd_bus_message_get_sender(m);
+		char svc[128] = "", path[128] = "/StatusNotifierItem";
+		if (arg[0] == '/') {
+			snprintf(svc, sizeof(svc), "%s", sender ? sender : "");
+			snprintf(path, sizeof(path), "%s", arg);
+		} else {
+			snprintf(svc, sizeof(svc), "%s", arg);
+		}
+		p_sd_bus_reply_method_return(m, "");
+		if (svc[0]) {
+			tray_add_item(server, svc, sender, path);
+			char full[260];
+			snprintf(full, sizeof(full), "%s%s", svc, path);
+			p_sd_bus_emit_signal(server->tray_bus, "/StatusNotifierWatcher",
+				"org.kde.StatusNotifierWatcher", "StatusNotifierItemRegistered", "s", full);
+		}
+		return 1;
+	}
+	if (p_sd_bus_message_is_method_call(m, "org.kde.StatusNotifierWatcher", "RegisterStatusNotifierHost")) {
+		p_sd_bus_reply_method_return(m, "");
+		return 1;
+	}
+	if (p_sd_bus_message_is_method_call(m, "org.freedesktop.DBus.Properties", "Get")) {
+		const char *iface = NULL, *prop = NULL;
+		p_sd_bus_message_read_basic(m, 's', &iface);
+		p_sd_bus_message_read_basic(m, 's', &prop);
+		void *reply = NULL;
+		p_sd_bus_message_new_method_return(m, &reply);
+		if (prop && strcmp(prop, "IsStatusNotifierHostRegistered") == 0) {
+			int bval = 1;
+			p_sd_bus_message_open_container(reply, 'v', "b");
+			p_sd_bus_message_append_basic(reply, 'b', &bval);
+			p_sd_bus_message_close_container(reply);
+		} else if (prop && strcmp(prop, "ProtocolVersion") == 0) {
+			int32_t pv = 0;
+			p_sd_bus_message_open_container(reply, 'v', "i");
+			p_sd_bus_message_append_basic(reply, 'i', &pv);
+			p_sd_bus_message_close_container(reply);
+		} else {
+			p_sd_bus_message_open_container(reply, 'v', "as");
+			p_sd_bus_message_open_container(reply, 'a', "s");
+			for (int i = 0; i < server->tray_count; i++) {
+				char full[260];
+				snprintf(full, sizeof(full), "%s%s", server->tray_items[i].service, server->tray_items[i].path);
+				p_sd_bus_message_append_basic(reply, 's', full);
+			}
+			p_sd_bus_message_close_container(reply);
+			p_sd_bus_message_close_container(reply);
+		}
+		p_sd_bus_send(server->tray_bus, reply, NULL);
+		p_sd_bus_message_unref(reply);
+		return 1;
+	}
+	if (p_sd_bus_message_is_method_call(m, "org.freedesktop.DBus.Properties", "GetAll")) {
+		void *reply = NULL;
+		p_sd_bus_message_new_method_return(m, &reply);
+		p_sd_bus_message_open_container(reply, 'a', "{sv}");
+		p_sd_bus_message_open_container(reply, 'e', "sv");
+		p_sd_bus_message_append_basic(reply, 's', "IsStatusNotifierHostRegistered");
+		int bval = 1;
+		p_sd_bus_message_open_container(reply, 'v', "b");
+		p_sd_bus_message_append_basic(reply, 'b', &bval);
+		p_sd_bus_message_close_container(reply);
+		p_sd_bus_message_close_container(reply);
+		p_sd_bus_message_open_container(reply, 'e', "sv");
+		p_sd_bus_message_append_basic(reply, 's', "ProtocolVersion");
+		int32_t pv = 0;
+		p_sd_bus_message_open_container(reply, 'v', "i");
+		p_sd_bus_message_append_basic(reply, 'i', &pv);
+		p_sd_bus_message_close_container(reply);
+		p_sd_bus_message_close_container(reply);
+		p_sd_bus_message_open_container(reply, 'e', "sv");
+		p_sd_bus_message_append_basic(reply, 's', "RegisteredStatusNotifierItems");
+		p_sd_bus_message_open_container(reply, 'v', "as");
+		p_sd_bus_message_open_container(reply, 'a', "s");
+		for (int i = 0; i < server->tray_count; i++) {
+			char full[260];
+			snprintf(full, sizeof(full), "%s%s", server->tray_items[i].service, server->tray_items[i].path);
+			p_sd_bus_message_append_basic(reply, 's', full);
+		}
+		p_sd_bus_message_close_container(reply);
+		p_sd_bus_message_close_container(reply);
+		p_sd_bus_message_close_container(reply);
+		p_sd_bus_message_close_container(reply);
+		p_sd_bus_send(server->tray_bus, reply, NULL);
+		p_sd_bus_message_unref(reply);
+		return 1;
+	}
+	return 0;
+}
+
+static int sni_registered_items_cb(void *m, void *userdata, void *ret_error) {
+	(void)ret_error;
+	struct wm_server *server = userdata;
+	if (p_sd_bus_message_enter_container(m, 'v', "as") < 0) return 0;
+	if (p_sd_bus_message_enter_container(m, 'a', "s") < 0) {
+		p_sd_bus_message_exit_container(m);
+		return 0;
+	}
+	const char *item = NULL;
+	while (p_sd_bus_message_read_basic(m, 's', &item) > 0) {
+		if (item && item[0]) tray_add_full_id(server, item);
+	}
+	p_sd_bus_message_exit_container(m);
+	p_sd_bus_message_exit_container(m);
+	return 0;
+}
+
+static int sni_list_names_cb(void *m, void *userdata, void *ret_error) {
+	(void)ret_error;
+	struct wm_server *server = userdata;
+	if (p_sd_bus_message_enter_container(m, 'a', "s") < 0) return 0;
+	const char *name = NULL;
+	while (p_sd_bus_message_read_basic(m, 's', &name) > 0) {
+		if (!name) continue;
+		if (strstr(name, "StatusNotifierItem") != NULL ||
+		    strstr(name, "NotificationItem") != NULL) {
+			tray_add_item(server, name, name, "/StatusNotifierItem");
+		}
+	}
+	p_sd_bus_message_exit_container(m);
+	return 0;
+}
+
+static int sni_item_signal_cb(void *m, void *userdata, void *ret_error) {
+	(void)ret_error;
+	struct wm_server *server = userdata;
+	if (p_sd_bus_message_is_signal(m, "org.kde.StatusNotifierWatcher", "StatusNotifierItemRegistered")) {
+		const char *full = NULL;
+		if (p_sd_bus_message_read_basic(m, 's', &full) >= 0 && full) {
+			tray_add_full_id(server, full);
+		}
+	} else if (p_sd_bus_message_is_signal(m, "org.kde.StatusNotifierWatcher", "StatusNotifierItemUnregistered")) {
+		const char *full = NULL;
+		if (p_sd_bus_message_read_basic(m, 's', &full) >= 0 && full) {
+			bool removed = false;
+			for (int i = 0; i < server->tray_count; ) {
+				char cur[260];
+				snprintf(cur, sizeof(cur), "%s%s", server->tray_items[i].service, server->tray_items[i].path);
+				if (strcmp(cur, full) == 0 || strcmp(server->tray_items[i].service, full) == 0) {
+					if (server->tray_items[i].icon_buf) wlr_buffer_drop(server->tray_items[i].icon_buf);
+					memmove(&server->tray_items[i], &server->tray_items[i + 1],
+						(size_t)(server->tray_count - i - 1) * sizeof(server->tray_items[0]));
+					server->tray_count--;
+					removed = true;
+				} else i++;
+			}
+			if (removed) tray_redraw_bars(server);
+		}
+	}
+	return 0;
+}
+
+static int sni_name_owner_cb(void *m, void *userdata, void *ret_error) {
+	(void)ret_error;
+	struct wm_server *server = userdata;
+	if (!p_sd_bus_message_is_signal(m, "org.freedesktop.DBus", "NameOwnerChanged")) return 0;
+	const char *name = NULL, *old_o = NULL, *new_o = NULL;
+	p_sd_bus_message_read_basic(m, 's', &name);
+	p_sd_bus_message_read_basic(m, 's', &old_o);
+	p_sd_bus_message_read_basic(m, 's', &new_o);
+	if (name && (!new_o || !new_o[0])) {
+		bool removed = false;
+		for (int i = 0; i < server->tray_count; ) {
+			if (strcmp(server->tray_items[i].unique_name, name) == 0 || strcmp(server->tray_items[i].service, name) == 0) {
+				if (server->tray_items[i].icon_buf) wlr_buffer_drop(server->tray_items[i].icon_buf);
+				memmove(&server->tray_items[i], &server->tray_items[i + 1],
+					(size_t)(server->tray_count - i - 1) * sizeof(server->tray_items[0]));
+				server->tray_count--;
+				removed = true;
+			} else i++;
+		}
+		if (removed) tray_redraw_bars(server);
+	}
+	return 0;
+}
+
+static int handle_tray_dbus_fd(int fd, uint32_t mask, void *data) {
+	(void)fd; (void)mask;
+	struct wm_server *server = data;
+	if (!server->tray_bus) return 0;
+	while (p_sd_bus_process(server->tray_bus, NULL) > 0) {}
+	if (p_sd_bus_flush) p_sd_bus_flush(server->tray_bus);
+	return 0;
+}
+
+static void init_tray_watcher(struct wm_server *server) {
+	void *dl = dlopen("libelogind.so.0", RTLD_LAZY);
+	if (!dl) dl = dlopen("libsystemd.so.0", RTLD_LAZY);
+	if (!dl) {
+		wlr_log(WLR_ERROR, "Tray disabled: failed to dlopen libelogind/libsystemd (%s)", dlerror());
+		return;
+	}
+	p_sd_bus_open_user = dlsym(dl, "sd_bus_open_user");
+	p_sd_bus_unref = dlsym(dl, "sd_bus_unref");
+	p_sd_bus_request_name = dlsym(dl, "sd_bus_request_name");
+	p_sd_bus_add_object = dlsym(dl, "sd_bus_add_object");
+	p_sd_bus_add_match = dlsym(dl, "sd_bus_add_match");
+	p_sd_bus_get_fd = dlsym(dl, "sd_bus_get_fd");
+	p_sd_bus_process = dlsym(dl, "sd_bus_process");
+	p_sd_bus_flush = dlsym(dl, "sd_bus_flush");
+	p_sd_bus_call_method_async = dlsym(dl, "sd_bus_call_method_async");
+	p_sd_bus_reply_method_return = dlsym(dl, "sd_bus_reply_method_return");
+	p_sd_bus_emit_signal = dlsym(dl, "sd_bus_emit_signal");
+	p_sd_bus_message_is_method_call = dlsym(dl, "sd_bus_message_is_method_call");
+	p_sd_bus_message_is_signal = dlsym(dl, "sd_bus_message_is_signal");
+	p_sd_bus_message_get_sender = dlsym(dl, "sd_bus_message_get_sender");
+	p_sd_bus_message_read_basic = dlsym(dl, "sd_bus_message_read_basic");
+	p_sd_bus_message_enter_container = dlsym(dl, "sd_bus_message_enter_container");
+	p_sd_bus_message_exit_container = dlsym(dl, "sd_bus_message_exit_container");
+	p_sd_bus_message_read_array = dlsym(dl, "sd_bus_message_read_array");
+	p_sd_bus_message_skip = dlsym(dl, "sd_bus_message_skip");
+	p_sd_bus_message_new_method_return = dlsym(dl, "sd_bus_message_new_method_return");
+	p_sd_bus_message_append_basic = dlsym(dl, "sd_bus_message_append_basic");
+	p_sd_bus_message_open_container = dlsym(dl, "sd_bus_message_open_container");
+	p_sd_bus_message_close_container = dlsym(dl, "sd_bus_message_close_container");
+	p_sd_bus_send = dlsym(dl, "sd_bus_send");
+	p_sd_bus_message_unref = dlsym(dl, "sd_bus_message_unref");
+	if (!p_sd_bus_open_user || !p_sd_bus_request_name || !p_sd_bus_add_object ||
+	    !p_sd_bus_get_fd || !p_sd_bus_process || !p_sd_bus_call_method_async) {
+		dlclose(dl);
+		return;
+	}
+	void *bus = NULL;
+	int ob = p_sd_bus_open_user(&bus);
+	if (ob < 0 || !bus) {
+		wlr_log(WLR_ERROR, "Tray disabled: sd_bus_open_user failed (%d)", ob);
+		dlclose(dl);
+		return;
+	}
+	server->sdbus_dl = dl;
+	server->tray_bus = bus;
+	p_sd_bus_add_object(bus, NULL, "/StatusNotifierWatcher", sni_watcher_cb, server);
+	int rname = p_sd_bus_request_name(bus, "org.kde.StatusNotifierWatcher", 0);
+	wlr_log(WLR_INFO, "SNI StatusNotifierWatcher request_name=%d", rname);
+	char host_name[64];
+	snprintf(host_name, sizeof(host_name), "org.kde.StatusNotifierHost-%d", (int)getpid());
+	p_sd_bus_request_name(bus, host_name, 0);
+	if (p_sd_bus_add_match) {
+		p_sd_bus_add_match(bus, NULL,
+			"type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged'",
+			sni_name_owner_cb, server);
+		p_sd_bus_add_match(bus, NULL,
+			"type='signal',interface='org.kde.StatusNotifierWatcher'",
+			sni_item_signal_cb, server);
+	}
+	if (rname < 0) {
+		
+		p_sd_bus_call_method_async(bus, NULL,
+			"org.kde.StatusNotifierWatcher", "/StatusNotifierWatcher",
+			"org.kde.StatusNotifierWatcher", "RegisterStatusNotifierHost",
+			NULL, NULL, "s", host_name);
+		p_sd_bus_call_method_async(bus, NULL,
+			"org.kde.StatusNotifierWatcher", "/StatusNotifierWatcher",
+			"org.freedesktop.DBus.Properties", "Get",
+			sni_registered_items_cb, server, "ss",
+			"org.kde.StatusNotifierWatcher", "RegisteredStatusNotifierItems");
+	} else {
+		p_sd_bus_call_method_async(bus, NULL,
+			"org.freedesktop.DBus", "/org/freedesktop/DBus",
+			"org.freedesktop.DBus", "ListNames",
+			sni_list_names_cb, server, "");
+	}
+	p_sd_bus_add_object(bus, NULL, "/org/freedesktop/Notifications", notif_dbus_cb, server);
+	int nret = p_sd_bus_request_name(bus, "org.freedesktop.Notifications", 3);
+	wlr_log(WLR_INFO, "org.freedesktop.Notifications request_name=%d", nret);
+	int fd = p_sd_bus_get_fd(bus);
+	if (fd >= 0) {
+		server->tray_source = wl_event_loop_add_fd(
+			wl_display_get_event_loop(server->wl_display),
+			fd, WL_EVENT_READABLE, handle_tray_dbus_fd, server);
+	}
+	while (p_sd_bus_process(bus, NULL) > 0) {}
+	if (p_sd_bus_flush) p_sd_bus_flush(bus);
+}
+
+static void start_xwayland_satellite(struct wm_server *server) {
+	char disp[16] = "";
+	for (int n = 0; n < 32; n++) {
+		char xs[64], xl[64];
+		snprintf(xs, sizeof(xs), "/tmp/.X11-unix/X%d", n);
+		snprintf(xl, sizeof(xl), "/tmp/.X%d-lock", n);
+		if (access(xs, F_OK) != 0 && access(xl, F_OK) != 0) {
+			snprintf(disp, sizeof(disp), ":%d", n);
+			break;
+		}
+	}
+	if (!disp[0]) return;
+	pid_t pid = fork();
+	if (pid == 0) {
+		struct sigaction dfl = {0};
+		dfl.sa_handler = SIG_DFL;
+		sigaction(SIGCHLD, &dfl, NULL);
+		setsid();
+		execlp("xwayland-satellite", "xwayland-satellite", disp, (char *)NULL);
+		_exit(127);
+	}
+	if (pid > 0) {
+		server->xwayland_pid = pid;
+		setenv("DISPLAY", disp, 1);
+		char xs[64];
+		snprintf(xs, sizeof(xs), "/tmp/.X11-unix/X%s", disp + 1);
+		for (int w = 0; w < 20; w++) {
+			if (access(xs, F_OK) == 0) break;
+			usleep(20000);
+		}
+		wlr_log(WLR_INFO, "Started xwayland-satellite on DISPLAY=%s (pid=%d)", disp, (int)pid);
+	}
+}
+
 static void server_cursor_button(struct wl_listener *listener, void *data) {
 	struct wm_server *server = wl_container_of(listener, server, cursor_button);
 	struct wlr_pointer_button_event *event = data;
+	if (server->wifi_pw_active && event->state == WL_POINTER_BUTTON_STATE_PRESSED) {
+		int mx = (int)llround(server->cursor->x);
+		int my = (int)llround(server->cursor->y);
+		if (mx >= server->wifi_pw_x && mx < server->wifi_pw_x + server->wifi_pw_w &&
+		    my >= server->wifi_pw_y && my < server->wifi_pw_y + server->wifi_pw_h) {
+			int lx = mx - server->wifi_pw_x;
+			int ly = my - server->wifi_pw_y;
+			if (ly >= 102 && ly < 134) {
+				if (lx >= 16 && lx < 116) hide_wifi_pw_modal(server);
+				else if (lx >= server->wifi_pw_w - 126 && lx < server->wifi_pw_w - 16) submit_wifi_pw(server);
+			}
+			return;
+		}
+		hide_wifi_pw_modal(server);
+	}
+	if (server->cc_active && event->state == WL_POINTER_BUTTON_STATE_PRESSED) {
+		int mx = (int)llround(server->cursor->x);
+		int my = (int)llround(server->cursor->y);
+		if (mx >= server->cc_x && mx < server->cc_x + server->cc_w &&
+		    my >= server->cc_y && my < server->cc_y + server->cc_h) {
+			int lx = mx - server->cc_x;
+			int ly = my - server->cc_y;
+			int half_w = (server->cc_w - 36) / 2;
+			int col2_x = 14 + half_w + 8;
+			if (ly >= 40 && ly < 70) {
+				if (lx >= 14 && lx < 14 + half_w) {
+					server->cc_btn_press[0] = 1.0; start_anim_loop(server);
+					pthread_mutex_lock(&server->cc_mutex);
+					bool next = !server->wifi_enabled;
+					server->wifi_enabled = next;
+					if (!next) server->wifi_count = 0;
+					server->wifi_lock_ms = monotonic_ms() + 2500;
+					pthread_mutex_unlock(&server->cc_mutex);
+					spawn_command_async(server, next ? "nmcli radio wifi on" : "nmcli radio wifi off");
+					render_control_center_ui(server);
+				} else if (lx >= col2_x && lx < col2_x + half_w) {
+					server->cc_btn_press[1] = 1.0; start_anim_loop(server);
+					pthread_mutex_lock(&server->cc_mutex);
+					const char *next_pm = "balanced";
+					if (strcmp(server->power_mode, "balanced") == 0) next_pm = "performance";
+					else if (strcmp(server->power_mode, "performance") == 0) next_pm = "power-saver";
+					snprintf(server->power_mode, sizeof(server->power_mode), "%s", next_pm);
+					server->power_lock_ms = monotonic_ms() + 2000;
+					pthread_mutex_unlock(&server->cc_mutex);
+					char cmd[128];
+					snprintf(cmd, sizeof(cmd), "powerprofilesctl set %s 2>/dev/null", next_pm);
+					spawn_command_async(server, cmd);
+					render_control_center_ui(server);
+				}
+			} else if (ly >= 76 && ly < 106) {
+				if (lx >= 14 && lx < 14 + half_w) {
+					server->cc_btn_press[2] = 1.0; start_anim_loop(server);
+					int wt = (server->cfg.cc_warm_temp >= 2000 && server->cfg.cc_warm_temp < 6500) ? server->cfg.cc_warm_temp : 4500;
+					server->cfg.color_temp = (server->cfg.color_temp < 6500) ? 6500 : wt;
+					struct wm_output *o;
+					wl_list_for_each(o, &server->outputs, link) apply_output_warmth(server, o);
+					render_control_center_ui(server);
+				} else if (lx >= col2_x && lx < col2_x + half_w) {
+					server->cc_btn_press[3] = 1.0; start_anim_loop(server);
+					server->dnd = !server->dnd;
+					render_notif_toasts(server);
+					render_control_center_ui(server);
+				}
+			} else if (ly >= 136 && ly < 240) {
+				int row = (ly - 136) / 26;
+				int wi = server->wifi_scroll + row;
+				pthread_mutex_lock(&server->cc_mutex);
+				if (row >= 0 && row < 4 && wi >= 0 && wi < server->wifi_count) {
+					if (server->wifi_nets[wi].active) {
+						char cmd[256];
+						snprintf(cmd, sizeof(cmd), "nmcli con down \"%s\" 2>/dev/null || nmcli dev disconnect $(nmcli -t -f DEVICE,TYPE dev | awk -F: '$2==\"wifi\"{print $1;exit}') 2>/dev/null", server->wifi_nets[wi].ssid);
+						server->wifi_nets[wi].active = false;
+						server->wifi_lock_ms = monotonic_ms() + 2500;
+						pthread_mutex_unlock(&server->cc_mutex);
+						spawn_command_async(server, cmd);
+						render_control_center_ui(server);
+						return;
+					} else if (server->wifi_nets[wi].saved) {
+						char cmd[320];
+						snprintf(cmd, sizeof(cmd), "nmcli con up \"%s\" 2>/dev/null || nmcli dev wifi connect \"%s\" 2>/dev/null",
+							server->wifi_nets[wi].ssid, server->wifi_nets[wi].ssid);
+						for (int k = 0; k < server->wifi_count; k++) server->wifi_nets[k].active = (k == wi);
+						server->wifi_lock_ms = monotonic_ms() + 2500;
+						pthread_mutex_unlock(&server->cc_mutex);
+						spawn_command_async(server, cmd);
+						render_control_center_ui(server);
+						return;
+					} else {
+						memcpy(server->wifi_pw_ssid, server->wifi_nets[wi].ssid, 64);
+						server->wifi_pw_buf[0] = '\0';
+						server->wifi_pw_show = false;
+						pthread_mutex_unlock(&server->cc_mutex);
+						render_wifi_pw_modal(server);
+						return;
+					}
+				}
+				pthread_mutex_unlock(&server->cc_mutex);
+				poll_cc_async(server);
+			} else if (ly >= 254 && ly < 278 && lx >= server->cc_w - 80) {
+				server->notif_count = 0;
+				render_notif_toasts(server);
+				render_control_center_ui(server);
+			} else if (ly >= 282 && ly < 402) {
+				int row = (ly - 282) / 40;
+				int ni = server->notif_count - 1 - row;
+				if (ni >= 0 && ni < server->notif_count) {
+					memmove(&server->notifs[ni], &server->notifs[ni + 1],
+						(size_t)(server->notif_count - ni - 1) * sizeof(server->notifs[0]));
+					server->notif_count--;
+					render_notif_toasts(server);
+					render_control_center_ui(server);
+				}
+			}
+			return;
+		}
+		hide_control_center(server);
+	}
+	if (server->tray_menu_active && event->state == WL_POINTER_BUTTON_STATE_PRESSED) {
+		int mx = (int)llround(server->cursor->x);
+		int my = (int)llround(server->cursor->y);
+		if (mx >= server->tray_menu_x && mx < server->tray_menu_x + server->tray_menu_w &&
+		    my >= server->tray_menu_y && my < server->tray_menu_y + server->tray_menu_h) {
+			int row = (my - (server->tray_menu_y + 6)) / 28;
+			if (row >= 0 && row < server->tray_menu_count &&
+			    !server->tray_menu_items[row].separator &&
+			    server->tray_menu_items[row].enabled) {
+				if (server->tray_menu_is_min) {
+					struct wm_toplevel *target = server->tray_menu_toplevel;
+					hide_tray_menu(server);
+					if (target) {
+						if (row == 0) {
+							struct wm_output *tout = output_for_toplevel(target);
+							if (tout && target->workspace != tout->active_ws) switch_workspace(server, tout, target->workspace);
+							focus_toplevel(target);
+						} else {
+							close_toplevel_animated(target);
+						}
+					}
+				} else if (server->tray_bus) {
+					int32_t item_id = server->tray_menu_items[row].id;
+					p_sd_bus_call_method_async(server->tray_bus, NULL,
+						server->tray_menu_svc, server->tray_menu_path,
+						"com.canonical.dbusmenu", "Event",
+						NULL, NULL, "isvu", item_id, "clicked", "i", (int32_t)0, (uint32_t)time(NULL));
+					if (p_sd_bus_flush) p_sd_bus_flush(server->tray_bus);
+					hide_tray_menu(server);
+				}
+			}
+			return;
+		}
+		hide_tray_menu(server);
+	}
+	if (event->state == WL_POINTER_BUTTON_STATE_PRESSED) {
+		int min_count = 0;
+		struct wm_toplevel *mt;
+		wl_list_for_each(mt, &server->toplevels, link) { if (mt->minimized) min_count++; }
+		int total_tray = server->tray_count + min_count;
+		if (total_tray > 0) {
+			struct wm_output *out;
+			wl_list_for_each(out, &server->outputs, link) {
+				if (!out->bar_enabled || !out->bar_node) continue;
+				struct wlr_box ob;
+				wlr_output_layout_get_box(server->output_layout, out->wlr_output, &ob);
+				if (server->cursor->x >= ob.x && server->cursor->x < ob.x + ob.width &&
+				    server->cursor->y >= ob.y && server->cursor->y < ob.y + BAR_H) {
+					int lx = (int)llround(server->cursor->x) - ob.x;
+					int slot_i = 0;
+					for (int ti = 0; ti < server->tray_count; ti++, slot_i++) {
+						int ix0 = ob.width - 14 - (total_tray - slot_i) * 22 + 4;
+						if (lx >= ix0 && lx < ix0 + 20 && server->tray_bus) {
+							if (event->button == BTN_RIGHT && server->tray_items[ti].menu_path[0]) {
+								int mx0 = ob.x + ix0 - 200;
+								if (mx0 < ob.x + 4) mx0 = ob.x + 4;
+								if (mx0 + 220 > ob.x + ob.width - 4) mx0 = ob.x + ob.width - 224;
+								server->tray_menu_x = mx0;
+								server->tray_menu_y = ob.y + BAR_H + 4;
+								snprintf(server->tray_menu_svc, sizeof(server->tray_menu_svc), "%s", server->tray_items[ti].service);
+								snprintf(server->tray_menu_path, sizeof(server->tray_menu_path), "%s", server->tray_items[ti].menu_path);
+								p_sd_bus_call_method_async(server->tray_bus, NULL,
+									server->tray_items[ti].service, server->tray_items[ti].menu_path,
+									"com.canonical.dbusmenu", "GetLayout",
+									sni_get_layout_cb, server, "iias", (int32_t)0, (int32_t)-1, (const char *)NULL);
+								if (p_sd_bus_flush) p_sd_bus_flush(server->tray_bus);
+								return;
+							}
+							const char *meth = (event->button == BTN_RIGHT) ? "ContextMenu" : "Activate";
+							p_sd_bus_call_method_async(server->tray_bus, NULL,
+								server->tray_items[ti].service, server->tray_items[ti].path,
+								"org.kde.StatusNotifierItem", meth,
+								NULL, NULL, "ii", (int32_t)server->cursor->x, (int32_t)server->cursor->y);
+							if (p_sd_bus_flush) p_sd_bus_flush(server->tray_bus);
+							return;
+						}
+					}
+					wl_list_for_each(mt, &server->toplevels, link) {
+						if (!mt->minimized) continue;
+						int ix0 = ob.width - 14 - (total_tray - slot_i) * 22 + 4;
+						if (lx >= ix0 && lx < ix0 + 20) {
+							if (event->button == BTN_RIGHT) {
+								int mx0 = ob.x + ix0 - 200;
+								if (mx0 < ob.x + 4) mx0 = ob.x + 4;
+								if (mx0 + 220 > ob.x + ob.width - 4) mx0 = ob.x + ob.width - 224;
+								server->tray_menu_x = mx0;
+								server->tray_menu_y = ob.y + BAR_H + 4;
+								server->tray_menu_is_min = true;
+								server->tray_menu_toplevel = mt;
+								server->tray_menu_count = 2;
+								snprintf(server->tray_menu_items[0].label, 128, "Restore");
+								server->tray_menu_items[0].enabled = true;
+								server->tray_menu_items[0].separator = false;
+								snprintf(server->tray_menu_items[1].label, 128, "Close");
+								server->tray_menu_items[1].enabled = true;
+								server->tray_menu_items[1].separator = false;
+								server->tray_menu_sel = -1;
+								render_tray_menu_ui(server);
+							} else {
+								struct wm_output *tout = output_for_toplevel(mt);
+								if (tout && mt->workspace != tout->active_ws) switch_workspace(server, tout, mt->workspace);
+								focus_toplevel(mt);
+							}
+							return;
+						}
+						slot_i++;
+					}
+				}
+			}
+		}
+	}
+	if (server->switcher_active) return;
 	if (server->screenshot_mode) {
 		if (event->button == BTN_LEFT) {
 			if (event->state == WL_POINTER_BUTTON_STATE_PRESSED) {
@@ -5278,17 +7720,74 @@ static void server_cursor_button(struct wl_listener *listener, void *data) {
 	wlr_seat_pointer_notify_button(server->seat, event->time_msec, event->button, event->state);
 }
 
+static void adjust_bar_volume(struct wm_server *server, int delta_pct) {
+	int cur = __atomic_load_n(&server->bar_vol, __ATOMIC_ACQUIRE);
+	if (cur < 0) cur = 50;
+	cur += delta_pct;
+	if (cur < 0) cur = 0;
+	if (cur > 100) cur = 100;
+	__atomic_store_n(&server->bar_vol, cur, __ATOMIC_RELEASE);
+	if (delta_pct > 0) {
+		spawn_command_async(server, "wpctl set-volume -l 1.0 @DEFAULT_AUDIO_SINK@ 5%+ 2>/dev/null || pactl set-sink-volume @DEFAULT_SINK@ +5% 2>/dev/null");
+	} else {
+		spawn_command_async(server, "wpctl set-volume @DEFAULT_AUDIO_SINK@ 5%- 2>/dev/null || pactl set-sink-volume @DEFAULT_SINK@ -5% 2>/dev/null");
+	}
+	struct wm_output *out;
+	wl_list_for_each(out, &server->outputs, link) {
+		if (out->bar_enabled) update_output_bar(server, out);
+	}
+}
+
 static void server_cursor_axis(struct wl_listener *listener, void *data) {
 	struct wm_server *server = wl_container_of(listener, server, cursor_axis);
 	struct wlr_pointer_axis_event *event = data;
+	if (event->orientation == WL_POINTER_AXIS_VERTICAL_SCROLL && event->delta != 0.0) {
+		struct wm_output *out;
+		wl_list_for_each(out, &server->outputs, link) {
+			if (!out->bar_enabled || !out->bar_node) continue;
+			struct wlr_box ob;
+			wlr_output_layout_get_box(server->output_layout, out->wlr_output, &ob);
+			if (server->cursor->x >= ob.x && server->cursor->x < ob.x + ob.width &&
+			    server->cursor->y >= ob.y && server->cursor->y < ob.y + BAR_H) {
+				adjust_bar_volume(server, event->delta < 0 ? 5 : -5);
+				return;
+			}
+		}
+	}
+	if (server->cc_active && event->orientation == WL_POINTER_AXIS_VERTICAL_SCROLL) {
+		int mx = (int)llround(server->cursor->x);
+		int my = (int)llround(server->cursor->y);
+		if (mx >= server->cc_x && mx < server->cc_x + server->cc_w &&
+		    my >= server->cc_y && my < server->cc_y + server->cc_h) {
+			pthread_mutex_lock(&server->cc_mutex);
+			int wc = server->wifi_count;
+			pthread_mutex_unlock(&server->cc_mutex);
+			if (wc > 4 && event->delta != 0.0) {
+				int dir = (event->delta > 0) ? 1 : -1;
+				int max_scroll = wc - 4;
+				server->wifi_scroll += dir;
+				if (server->wifi_scroll < 0) server->wifi_scroll = 0;
+				if (server->wifi_scroll > max_scroll) server->wifi_scroll = max_scroll;
+				render_control_center_ui(server);
+			}
+			return;
+		}
+	}
 	if (server->launcher_active && event->orientation == WL_POINTER_AXIS_VERTICAL_SCROLL) {
 		int matches[MAX_LAUNCHER_APPS];
 		int count = filter_launcher_apps(server, matches, MAX_LAUNCHER_APPS);
-		if (count > 0) {
+		if (count > 0 && event->delta != 0.0) {
 			int dir = (event->delta > 0) ? 1 : -1;
-			server->launcher_sel += dir;
-			if (server->launcher_sel < 0) server->launcher_sel = 0;
-			if (server->launcher_sel >= count) server->launcher_sel = count - 1;
+			int max_scroll = count > LAUNCHER_MAX_VISIBLE ? count - LAUNCHER_MAX_VISIBLE : 0;
+			server->launcher_scroll += dir;
+			if (server->launcher_scroll < 0) server->launcher_scroll = 0;
+			if (server->launcher_scroll > max_scroll) server->launcher_scroll = max_scroll;
+			if (server->launcher_sel < server->launcher_scroll) {
+				server->launcher_sel = server->launcher_scroll;
+			}
+			if (server->launcher_sel >= server->launcher_scroll + LAUNCHER_MAX_VISIBLE) {
+				server->launcher_sel = server->launcher_scroll + LAUNCHER_MAX_VISIBLE - 1;
+			}
 			update_launcher_ui(server);
 		}
 		return;
@@ -5312,23 +7811,28 @@ static void server_cursor_frame(struct wl_listener *listener, void *data) {
 
 static void adjust_tile_width(struct wm_server *server, int delta_pct) {
 	struct wm_toplevel *t = focused_wm_toplevel(server);
-	if (!t || !server->tiling_mode) return;
+	if (!t || !toplevel_is_tiled(t)) return;
 	struct wm_output *out = output_for_toplevel(t);
 	if (!out) return;
 	struct wlr_box out_box;
 	wlr_output_layout_get_box(server->output_layout, out->wlr_output, &out_box);
-	int cur_w = t->xdg_toplevel->base->geometry.width;
-	if (cur_w <= 0) cur_w = out_box.width / 2;
+	int def_w = (int)llround((out_box.width - 2 * TILING_GAP) * 0.6) - 2 * TILING_ACTIVE_BORDER_PX;
+	if (def_w < 120) def_w = 120;
+	int base_w = t->animating_tile_w ? (int)llround(t->target_tile_w) : (t->tile_width > 0 ? t->tile_width : (t->xdg_toplevel->base->geometry.width > 0 ? t->xdg_toplevel->base->geometry.width : def_w));
 	int step = (out_box.width * delta_pct) / 100;
 	if (step == 0) step = (delta_pct > 0) ? 40 : -40;
-	int nw = cur_w + step;
+	int nw = base_w + step;
 	int max_w = out_box.width - 2 * TILING_GAP - 2 * TILING_ACTIVE_BORDER_PX;
 	if (nw < 120) nw = 120;
 	if (nw > max_w) nw = max_w;
-	t->tile_width = nw;
-	layout_tiling(server, t);
+	if (!t->animating_tile_w) {
+		t->anim_tile_w = (t->tile_width > 0) ? t->tile_width : (t->xdg_toplevel->base->geometry.width > 0 ? t->xdg_toplevel->base->geometry.width : def_w);
+	}
+	t->target_tile_w = nw;
+	t->vel_tile_w = 0.0;
+	t->animating_tile_w = true;
+	start_anim_loop(server);
 }
-
 
 static struct wm_output *find_adjacent_output(struct wm_server *server, struct wm_output *cur, int dir) {
 	if (!cur) return NULL;
@@ -5394,7 +7898,9 @@ static void move_focused_to_monitor(struct wm_server *server, int dir) {
 	t->workspace = target->active_ws;
 	int nx = tb.x + TILING_GAP;
 	int ny = tb.y + TILING_GAP;
-	if (!server->tiling_mode) {
+	wlr_scene_subsurface_tree_set_clip(&t->content_tree->node, NULL);
+	update_toplevel_decorations(t);
+	if (!target->tiling_mode) {
 		nx = tb.x + (tb.width - t->frame_w) / 2;
 		ny = tb.y + (tb.height - t->frame_h) / 2;
 	}
@@ -5407,13 +7913,13 @@ static void move_focused_to_monitor(struct wm_server *server, int dir) {
 	t->pre_tile_geo.y = ny;
 	wlr_cursor_warp(server->cursor, NULL, tb.x + tb.width / 2.0, tb.y + tb.height / 2.0);
 	focus_toplevel(t);
-	if (server->tiling_mode) layout_tiling(server, t);
+	layout_tiling(server, t);
 	if (server->overview_mode) layout_overview(server);
 }
 
 static void toggle_col_width_full(struct wm_server *server) {
 	struct wm_toplevel *t = focused_wm_toplevel(server);
-	if (!t || !server->tiling_mode) return;
+	if (!t || !toplevel_is_tiled(t)) return;
 	struct wm_output *out = output_for_toplevel(t);
 	if (!out) return;
 	struct wlr_box ob;
@@ -5422,13 +7928,14 @@ static void toggle_col_width_full(struct wm_server *server) {
 	if (full_w < 120) full_w = 120;
 	int def_w = (int)llround((ob.width - 2 * TILING_GAP) * 0.6) - 2 * TILING_ACTIVE_BORDER_PX;
 	if (def_w < 120) def_w = 120;
-	int cur_w = t->tile_width > 0 ? t->tile_width : def_w;
-	if (abs(cur_w - full_w) <= 8) {
-		t->tile_width = def_w;
-	} else {
-		t->tile_width = full_w;
+	int cur_w = t->animating_tile_w ? (int)llround(t->target_tile_w) : (t->tile_width > 0 ? t->tile_width : def_w);
+	if (!t->animating_tile_w) {
+		t->anim_tile_w = (t->tile_width > 0) ? t->tile_width : def_w;
 	}
-	layout_tiling(server, t);
+	t->target_tile_w = (abs(cur_w - full_w) <= 8) ? def_w : full_w;
+	t->vel_tile_w = 0.0;
+	t->animating_tile_w = true;
+	start_anim_loop(server);
 }
 
 static void center_focused_window(struct wm_server *server) {
@@ -5439,7 +7946,7 @@ static void center_focused_window(struct wm_server *server) {
 	struct wlr_box ob;
 	wlr_output_layout_get_box(server->output_layout, out->wlr_output, &ob);
 	if (ob.width <= 0 || ob.height <= 0) return;
-	if (server->tiling_mode && !server->overview_mode) {
+	if (toplevel_is_tiled(t) && !server->overview_mode) {
 		int def_w = (int)llround((ob.width - 2 * TILING_GAP) * 0.6) - 2 * TILING_ACTIVE_BORDER_PX;
 		if (def_w < 120) def_w = 120;
 		int max_w = ob.width - 2 * TILING_GAP - 2 * TILING_ACTIVE_BORDER_PX;
@@ -5480,6 +7987,26 @@ static void center_focused_window(struct wm_server *server) {
 		t->has_pre_tile_geo = true;
 		start_anim_loop(server);
 	}
+}
+
+static void set_keyboard_layout_group(
+	struct wm_server *server,
+	struct wlr_keyboard *wlr_kb,
+	xkb_layout_index_t grp
+) {
+	if (!wlr_kb || !wlr_kb->xkb_state) return;
+	xkb_state_update_mask(
+		wlr_kb->xkb_state,
+		wlr_kb->modifiers.depressed,
+		wlr_kb->modifiers.latched,
+		wlr_kb->modifiers.locked,
+		0,
+		0,
+		grp
+	);
+	wlr_kb->modifiers.group = grp;
+	wlr_seat_set_keyboard(server->seat, wlr_kb);
+	wlr_seat_keyboard_notify_modifiers(server->seat, &wlr_kb->modifiers);
 }
 
 static bool execute_wm_action(struct wm_server *server, enum bind_action action, const char *arg) {
@@ -5577,6 +8104,25 @@ static bool execute_wm_action(struct wm_server *server, enum bind_action action,
 			show_switcher(server);
 		}
 		return true;
+	case ACT_TOGGLE_CC:
+		toggle_control_center(server);
+		return true;
+	case ACT_SWITCH_LAYOUT: {
+		server->kb_layout = (server->kb_layout == 0) ? 1 : 0;
+		struct wm_keyboard *kb;
+		wl_list_for_each(kb, &server->keyboards, link) {
+			xkb_layout_index_t nlay = kb->wlr_keyboard->keymap
+				? xkb_keymap_num_layouts(kb->wlr_keyboard->keymap)
+				: 1;
+			xkb_layout_index_t grp = (nlay > 1) ? (server->kb_layout % nlay) : 0;
+			set_keyboard_layout_group(server, kb->wlr_keyboard, grp);
+		}
+		struct wm_output *out;
+		wl_list_for_each(out, &server->outputs, link) {
+			if (out->bar_enabled) update_output_bar(server, out);
+		}
+		return true;
+	}
 	case ACT_RELOAD:
 		reload_runtime_config(server);
 		return true;
@@ -5608,6 +8154,8 @@ static bool parse_ipc_command(const char *raw, enum bind_action *out_act, char *
 	if (strcasecmp(s, "toggle_overview") == 0 || strcasecmp(s, "toggle overview") == 0) { *out_act = ACT_TOGGLE_OVERVIEW; return true; }
 	if (strcasecmp(s, "toggle_launcher") == 0 || strcasecmp(s, "toggle launcher") == 0) { *out_act = ACT_TOGGLE_LAUNCHER; return true; }
 	if (strcasecmp(s, "screenshot") == 0) { *out_act = ACT_SCREENSHOT; return true; }
+	if (strcasecmp(s, "toggle_control_center") == 0 || strcasecmp(s, "control_center") == 0) { *out_act = ACT_TOGGLE_CC; return true; }
+	if (strcasecmp(s, "switch_layout") == 0 || strcasecmp(s, "next_layout") == 0) { *out_act = ACT_SWITCH_LAYOUT; return true; }
 	if (strcasecmp(s, "reload") == 0) { *out_act = ACT_RELOAD; return true; }
 	if (strcasecmp(s, "exit") == 0 || strcasecmp(s, "quit") == 0) { *out_act = ACT_EXIT; return true; }
 	if (strcasecmp(s, "center") == 0 || strcasecmp(s, "center_window") == 0 || strcasecmp(s, "center window") == 0) { *out_act = ACT_CENTER_WINDOW; return true; }
@@ -5707,6 +8255,22 @@ static void keyboard_handle_modifiers(struct wl_listener *listener, void *data) 
 	struct wm_keyboard *keyboard = wl_container_of(listener, keyboard, modifiers);
 	struct wm_server *server = keyboard->server;
 
+	if (keyboard->wlr_keyboard->keymap) {
+		xkb_layout_index_t nlay = xkb_keymap_num_layouts(keyboard->wlr_keyboard->keymap);
+		if (nlay > 1) {
+			xkb_layout_index_t target_grp = server->kb_layout % nlay;
+			if (keyboard->wlr_keyboard->modifiers.group != target_grp) {
+				xkb_state_update_mask(
+					keyboard->wlr_keyboard->xkb_state,
+					keyboard->wlr_keyboard->modifiers.depressed,
+					keyboard->wlr_keyboard->modifiers.latched,
+					keyboard->wlr_keyboard->modifiers.locked,
+					0, 0, target_grp
+				);
+				keyboard->wlr_keyboard->modifiers.group = target_grp;
+			}
+		}
+	}
 	uint32_t mods = wlr_keyboard_get_modifiers(keyboard->wlr_keyboard);
 	if (server->switcher_active && !(mods & server->mod_mask)) {
 		int idx = 0;
@@ -5816,6 +8380,50 @@ static void keyboard_handle_key(struct wl_listener *listener, void *data) {
 		}
 	}
 
+	if (server->wifi_pw_active && event->state == WL_KEYBOARD_KEY_STATE_PRESSED) {
+		xkb_keysym_t sym = xkb_state_key_get_one_sym(keyboard->wlr_keyboard->xkb_state, keycode);
+		if (sym == XKB_KEY_Escape) {
+			hide_wifi_pw_modal(server);
+			return;
+		} else if (sym == XKB_KEY_Return) {
+			submit_wifi_pw(server);
+			return;
+		} else if (sym == XKB_KEY_Tab) {
+			server->wifi_pw_show = !server->wifi_pw_show;
+			render_wifi_pw_modal(server);
+			return;
+		} else if (sym == XKB_KEY_BackSpace) {
+			size_t plen = strlen(server->wifi_pw_buf);
+			if (modifiers & WLR_MODIFIER_CTRL) server->wifi_pw_buf[0] = '\0';
+			else if (plen > 0) server->wifi_pw_buf[plen - 1] = '\0';
+			render_wifi_pw_modal(server);
+			return;
+		}
+		char utf8[16];
+		int n = xkb_state_key_get_utf8(keyboard->wlr_keyboard->xkb_state, keycode, utf8, sizeof(utf8));
+		if (n > 0 && (unsigned char)utf8[0] >= 0x20) {
+			size_t plen = strlen(server->wifi_pw_buf);
+			if (plen + (size_t)n < sizeof(server->wifi_pw_buf)) {
+				strcat(server->wifi_pw_buf, utf8);
+				render_wifi_pw_modal(server);
+			}
+		}
+		return;
+	}
+	if (server->cc_active && event->state == WL_KEYBOARD_KEY_STATE_PRESSED) {
+		xkb_keysym_t sym = xkb_state_key_get_one_sym(keyboard->wlr_keyboard->xkb_state, keycode);
+		if (sym == XKB_KEY_Escape) {
+			hide_control_center(server);
+			return;
+		}
+	}
+	if (server->tray_menu_active && event->state == WL_KEYBOARD_KEY_STATE_PRESSED) {
+		xkb_keysym_t sym = xkb_state_key_get_one_sym(keyboard->wlr_keyboard->xkb_state, keycode);
+		if (sym == XKB_KEY_Escape) {
+			hide_tray_menu(server);
+			return;
+		}
+	}
 	if (server->screenshot_mode && event->state == WL_KEYBOARD_KEY_STATE_PRESSED) {
 		xkb_keysym_t sym = xkb_state_key_get_one_sym(keyboard->wlr_keyboard->xkb_state, keycode);
 		uint32_t mods = wlr_keyboard_get_modifiers(keyboard->wlr_keyboard);
@@ -5847,9 +8455,26 @@ static void keyboard_handle_key(struct wl_listener *listener, void *data) {
 			handled = handle_keybinding(server, modifiers, syms[i]);
 			if (handled) break;
 		}
+		if (!handled && keyboard->wlr_keyboard->keymap) {
+			const xkb_keysym_t *base_syms;
+			int nbase = xkb_keymap_key_get_syms_by_level(
+				keyboard->wlr_keyboard->keymap, keycode, 0, 0, &base_syms);
+			for (int i = 0; i < nbase; i++) {
+				handled = handle_keybinding(server, modifiers, base_syms[i]);
+				if (handled) break;
+			}
+		}
 	}
 
 	if (!handled) {
+		if (keyboard->wlr_keyboard->repeat_info.rate != server->cfg.repeat_rate ||
+		    keyboard->wlr_keyboard->repeat_info.delay != server->cfg.repeat_delay) {
+			wlr_keyboard_set_repeat_info(
+				keyboard->wlr_keyboard,
+				server->cfg.repeat_rate,
+				server->cfg.repeat_delay
+			);
+		}
 		wlr_seat_set_keyboard(seat, keyboard->wlr_keyboard);
 		wlr_seat_keyboard_notify_key(seat, event->time_msec, event->keycode, event->state);
 	}
@@ -5879,12 +8504,21 @@ static void server_new_keyboard(
 	keyboard->wlr_keyboard = wlr_keyboard;
 
 	struct xkb_context *context = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
+	struct xkb_rule_names rules = {
+		.layout = "us,ru",
+	};
 	struct xkb_keymap *keymap =
-		xkb_keymap_new_from_names(context, NULL, XKB_KEYMAP_COMPILE_NO_FLAGS);
+		xkb_keymap_new_from_names(context, &rules, XKB_KEYMAP_COMPILE_NO_FLAGS);
+	if (!keymap) {
+		keymap = xkb_keymap_new_from_names(context, NULL, XKB_KEYMAP_COMPILE_NO_FLAGS);
+	}
 	wlr_keyboard_set_keymap(wlr_keyboard, keymap);
 	xkb_keymap_unref(keymap);
 	xkb_context_unref(context);
 	wlr_keyboard_set_repeat_info(wlr_keyboard, server->cfg.repeat_rate, server->cfg.repeat_delay);
+	if (server->kb_layout != 0 && wlr_keyboard->keymap && xkb_keymap_num_layouts(wlr_keyboard->keymap) > 1) {
+		set_keyboard_layout_group(server, wlr_keyboard, server->kb_layout % xkb_keymap_num_layouts(wlr_keyboard->keymap));
+	}
 
 	keyboard->modifiers.notify = keyboard_handle_modifiers;
 	wl_signal_add(&wlr_keyboard->events.modifiers, &keyboard->modifiers);
@@ -5945,17 +8579,29 @@ static void output_frame(struct wl_listener *listener, void *data) {
 	struct wlr_scene_output *scene_output =
 		wlr_scene_get_scene_output(server->scene, output->wlr_output);
 
-	if (server->overview_mode && server->ov_scale > 0.05) {
+	if (server->overview_mode) {
 		struct wm_toplevel *t;
 		wl_list_for_each(t, &server->toplevels, link) {
-			if (!t->minimized && (!server->ov_output || output_for_toplevel(t) == server->ov_output)) {
-				apply_overview_scale(t, server->ov_scale);
+			struct wm_output *tout = output_for_toplevel(t);
+			double sc = (t->ov_win_scale > 0.05) ? t->ov_win_scale : (tout ? tout->ov_scale : 0.0);
+			if (!t->minimized && sc > 0.05) {
+				apply_overview_scale(t, sc);
 			}
 		}
 	}
 
-	if (output->warmth_rect && output->warmth_rect->node.enabled) {
-		wlr_scene_node_raise_to_top(&output->warmth_rect->node);
+	if (server->warmth_tree && output->warmth_rect && output->warmth_rect->node.enabled) {
+		wlr_scene_node_raise_to_top(&server->warmth_tree->node);
+	}
+
+	if (server->anim_running) {
+		struct timespec ts_now;
+		clock_gettime(CLOCK_MONOTONIC, &ts_now);
+		double elapsed = (ts_now.tv_sec - server->last_anim_time.tv_sec) +
+			(ts_now.tv_nsec - server->last_anim_time.tv_nsec) / 1e9;
+		if (elapsed >= 0.004) {
+			anim_timer_cb(server);
+		}
 	}
 
 	wlr_scene_output_commit(scene_output, NULL);
@@ -5964,7 +8610,6 @@ static void output_frame(struct wl_listener *listener, void *data) {
 	clock_gettime(CLOCK_MONOTONIC, &now);
 	wlr_scene_output_send_frame_done(scene_output, &now);
 }
-
 
 static void apply_output_warmth(struct wm_server *server, struct wm_output *out) {
 	int ct = server->cfg.color_temp > 0 ? server->cfg.color_temp : 6500;
@@ -5982,15 +8627,18 @@ static void apply_output_warmth(struct wm_server *server, struct wm_output *out)
 	if (strength > 1.0f) strength = 1.0f;
 	float col[4] = {1.0f, 0.58f, 0.16f, strength * 0.22f};
 	float premul[4] = {col[0] * col[3], col[1] * col[3], col[2] * col[3], col[3]};
+	if (!server->warmth_tree) {
+		server->warmth_tree = wlr_scene_tree_create(&server->scene->tree);
+	}
 	if (!out->warmth_rect) {
-		out->warmth_rect = wlr_scene_rect_create(&server->scene->tree, ob.width, ob.height, premul);
+		out->warmth_rect = wlr_scene_rect_create(server->warmth_tree, ob.width, ob.height, premul);
 	} else {
 		wlr_scene_rect_set_size(out->warmth_rect, ob.width, ob.height);
 		wlr_scene_rect_set_color(out->warmth_rect, premul);
 	}
 	wlr_scene_node_set_position(&out->warmth_rect->node, ob.x, ob.y);
 	wlr_scene_node_set_enabled(&out->warmth_rect->node, true);
-	wlr_scene_node_raise_to_top(&out->warmth_rect->node);
+	wlr_scene_node_raise_to_top(&server->warmth_tree->node);
 }
 
 static void update_output_manager_config(struct wm_server *server) {
@@ -6053,7 +8701,7 @@ static void handle_output_mgr_apply_or_test(struct wm_server *server, struct wlr
 			update_output_bar(server, out);
 			apply_output_warmth(server, out);
 		}
-		if (server->tiling_mode) layout_tiling(server, focused_wm_toplevel(server));
+		layout_tiling(server, focused_wm_toplevel(server));
 		update_output_manager_config(server);
 	}
 }
@@ -6076,9 +8724,7 @@ static void output_request_state(struct wl_listener *listener, void *data) {
 	update_output_bar(output->server, output);
 	apply_output_warmth(output->server, output);
 	update_output_manager_config(output->server);
-	if (output->server->tiling_mode) {
-		layout_tiling(output->server, focused_wm_toplevel(output->server));
-	}
+	layout_tiling(output->server, focused_wm_toplevel(output->server));
 }
 
 static void output_destroy(struct wl_listener *listener, void *data) {
@@ -6101,16 +8747,11 @@ static void output_destroy(struct wl_listener *listener, void *data) {
 	}
 	free(output);
 	update_output_manager_config(server);
-	if (server->tiling_mode) layout_tiling(server, focused_wm_toplevel(server));
+	layout_tiling(server, focused_wm_toplevel(server));
 	dump_windows_state(server);
 }
 
-static void server_new_output(struct wl_listener *listener, void *data) {
-	struct wm_server *server = wl_container_of(listener, server, new_output);
-	struct wlr_output *wlr_output = data;
-
-	wlr_output_init_render(wlr_output, server->allocator, server->renderer);
-
+static void apply_output_config_mode(struct wm_server *server, struct wlr_output *wlr_output) {
 	int target_w = server->cfg.output_w;
 	int target_h = server->cfg.output_h;
 	int target_hz = server->cfg.output_refresh_mhz;
@@ -6119,9 +8760,11 @@ static void server_new_output(struct wl_listener *listener, void *data) {
 
 	for (int i = 0; i < server->cfg.output_cfg_count; i++) {
 		if (strcmp(server->cfg.output_cfgs[i].name, wlr_output->name) == 0) {
-			target_w = server->cfg.output_cfgs[i].w;
-			target_h = server->cfg.output_cfgs[i].h;
-			target_hz = server->cfg.output_cfgs[i].refresh_mhz;
+			if (server->cfg.output_cfgs[i].w > 0 && server->cfg.output_cfgs[i].h > 0) {
+				target_w = server->cfg.output_cfgs[i].w;
+				target_h = server->cfg.output_cfgs[i].h;
+				target_hz = server->cfg.output_cfgs[i].refresh_mhz;
+			}
 			scale = server->cfg.output_cfgs[i].scale;
 			tr = server->cfg.output_cfgs[i].transform;
 			break;
@@ -6135,13 +8778,35 @@ static void server_new_output(struct wl_listener *listener, void *data) {
 	wlr_output_state_set_transform(&state, tr);
 
 	if (target_w > 0 && target_h > 0) {
-		wlr_output_state_set_custom_mode(&state, target_w, target_h, target_hz);
+		struct wlr_output_mode *best = NULL, *m;
+		int best_diff = 0x7fffffff;
+		wl_list_for_each(m, &wlr_output->modes, link) {
+			if (m->width != target_w || m->height != target_h) continue;
+			int diff = (target_hz > 0) ? abs(m->refresh - target_hz) : -m->refresh;
+			if (!best || (target_hz > 0 ? diff < best_diff : m->refresh > best->refresh)) {
+				best = m;
+				best_diff = diff;
+			}
+		}
+		if (best != NULL) {
+			wlr_output_state_set_mode(&state, best);
+		} else {
+			wlr_output_state_set_custom_mode(&state, target_w, target_h, target_hz);
+		}
 	} else {
 		struct wlr_output_mode *mode = wlr_output_preferred_mode(wlr_output);
 		if (mode != NULL) wlr_output_state_set_mode(&state, mode);
 	}
 	wlr_output_commit_state(wlr_output, &state);
 	wlr_output_state_finish(&state);
+}
+
+static void server_new_output(struct wl_listener *listener, void *data) {
+	struct wm_server *server = wl_container_of(listener, server, new_output);
+	struct wlr_output *wlr_output = data;
+
+	wlr_output_init_render(wlr_output, server->allocator, server->renderer);
+	apply_output_config_mode(server, wlr_output);
 
 	struct wm_output *output = calloc(1, sizeof(*output));
 	output->wlr_output = wlr_output;
@@ -6175,7 +8840,7 @@ static void server_new_output(struct wl_listener *listener, void *data) {
 	apply_output_warmth(server, output);
 	update_output_manager_config(server);
 
-	if (server->tiling_mode) layout_tiling(server, focused_wm_toplevel(server));
+	layout_tiling(server, focused_wm_toplevel(server));
 }
 
 static void xdg_toplevel_map(struct wl_listener *listener, void *data) {
@@ -6193,19 +8858,35 @@ static void xdg_toplevel_map(struct wl_listener *listener, void *data) {
 		server->cursor->x,
 		server->cursor->y
 	);
-	struct wlr_box out_box;
-	wlr_output_layout_get_box(server->output_layout, cur_out, &out_box);
+	struct wlr_box out_box = {0};
+	if (cur_out) {
+		wlr_output_layout_get_box(server->output_layout, cur_out, &out_box);
+	}
 	struct wm_output *o;
 	wl_list_for_each(o, &server->outputs, link) {
-		if (o->wlr_output == cur_out) { toplevel->output = o; toplevel->workspace = o->active_ws; break; }
+		if (o->wlr_output == cur_out) {
+			toplevel->output = o;
+			toplevel->workspace = o->active_ws;
+			effective_output_box(server, o, &out_box);
+			break;
+		}
+	}
+	if (!toplevel->output && !wl_list_empty(&server->outputs)) {
+		struct wm_output *first = wl_container_of(server->outputs.next, first, link);
+		toplevel->output = first;
+		toplevel->workspace = first->active_ws;
+		effective_output_box(server, first, &out_box);
 	}
 
 	toplevel->rule_opacity = -1.0f;
 	apply_window_rules(toplevel);
+	if (toplevel->xdg_toplevel->parent != NULL) {
+		toplevel->force_floating = true;
+	}
 	struct wlr_box init_geo = toplevel->xdg_toplevel->base->geometry;
 	int init_w = init_geo.width > 0 ? init_geo.width : 640;
 	int init_h = init_geo.height > 0 ? init_geo.height : 400;
-	if (!server->tiling_mode && !toplevel->maximized && !toplevel->xdg_toplevel->current.fullscreen) {
+	if (!toplevel_is_tiled(toplevel) && !toplevel->maximized && !toplevel->xdg_toplevel->current.fullscreen) {
 		int target_w = (int)llround(init_w * 1.5);
 		int target_h = (int)llround(init_h * 1.5);
 		int max_w = out_box.width - 24;
@@ -6218,6 +8899,23 @@ static void xdg_toplevel_map(struct wl_listener *listener, void *data) {
 	}
 	int start_x = (int)llround(server->cursor->x) - init_w / 2;
 	int start_y = (int)llround(server->cursor->y) - init_h / 2;
+	if (toplevel->xdg_toplevel->parent != NULL) {
+		struct wm_toplevel *pt = NULL;
+		struct wm_toplevel *cand;
+		wl_list_for_each(cand, &server->toplevels, link) {
+			if (cand->xdg_toplevel == toplevel->xdg_toplevel->parent) {
+				pt = cand;
+				break;
+			}
+		}
+		if (pt) {
+			start_x = pt->scene_tree->node.x + (pt->frame_w - init_w) / 2;
+			start_y = pt->scene_tree->node.y + (pt->frame_h - init_h) / 2;
+		} else {
+			start_x = out_box.x + (out_box.width - init_w) / 2;
+			start_y = out_box.y + (out_box.height - init_h) / 2;
+		}
+	}
 	if (start_x + init_w > out_box.x + out_box.width - 12) start_x = out_box.x + out_box.width - init_w - 12;
 	if (start_y + init_h > out_box.y + out_box.height - 12) start_y = out_box.y + out_box.height - init_h - 12;
 	if (start_x < out_box.x + 12) start_x = out_box.x + 12;
@@ -6228,6 +8926,7 @@ static void xdg_toplevel_map(struct wl_listener *listener, void *data) {
 	toplevel->pre_tile_geo.height = init_h;
 	toplevel->has_pre_tile_geo = true;
 	wlr_scene_node_set_position(&toplevel->scene_tree->node, start_x, start_y - 14);
+	wlr_scene_node_set_enabled(&toplevel->scene_tree->node, true);
 	toplevel->anim_x = start_x;
 	toplevel->anim_y = start_y - 14;
 	toplevel->target_x = start_x;
@@ -6240,7 +8939,7 @@ static void xdg_toplevel_map(struct wl_listener *listener, void *data) {
 	toplevel->animating_alpha = true;
 
 	if (server->overview_mode) {
-		if (server->tiling_mode) {
+		if (toplevel_is_tiled(toplevel)) {
 			int count = 0;
 			struct wm_toplevel *it;
 			wl_list_for_each(it, &server->tile_order, tile_link) {
@@ -6261,17 +8960,61 @@ static void xdg_toplevel_map(struct wl_listener *listener, void *data) {
 		wlr_scene_node_set_position(&toplevel->scene_tree->node, (int)toplevel->anim_x, (int)toplevel->anim_y);
 		toplevel->animating_pos = true;
 	} else {
-		if (server->tiling_mode && !toplevel->force_floating && out_box.width > 0 && out_box.height > 0) {
-			int cw_t = (int)llround((out_box.width - 2 * TILING_GAP) * 0.6) - 2 * TILING_ACTIVE_BORDER_PX;
+		if (toplevel_is_tiled(toplevel) && !toplevel->force_floating && !toplevel->pending_fullscreen && !toplevel->maximized && out_box.width > 0 && out_box.height > 0) {
+			int def_w = (int)llround((out_box.width - 2 * TILING_GAP) * 0.6) - 2 * TILING_ACTIVE_BORDER_PX;
+			int cw_t = (toplevel->tile_width > 0) ? toplevel->tile_width : def_w;
+			int max_w = out_box.width - 2 * TILING_GAP - 2 * TILING_ACTIVE_BORDER_PX;
 			int ch_t = out_box.height - 2 * TILING_GAP - 2 * TILING_ACTIVE_BORDER_PX;
 			if (cw_t < 120) cw_t = 120;
+			if (max_w > 120 && cw_t > max_w) cw_t = max_w;
 			if (ch_t < 120) ch_t = 120;
 			wlr_xdg_toplevel_set_size(toplevel->xdg_toplevel, cw_t, ch_t);
+			toplevel->animating_pos = false;
 		}
 		update_toplevel_decorations(toplevel);
 	}
+	toplevel->cur_opacity = toplevel_desired_opacity(toplevel);
+	toplevel->target_opacity = toplevel->cur_opacity;
+	toplevel->animating_opacity = false;
 	apply_toplevel_opacity(toplevel);
 	focus_toplevel(toplevel);
+	if (toplevel_is_tiled(toplevel) && !server->overview_mode) {
+		wlr_scene_node_set_position(&toplevel->scene_tree->node, (int)llround(toplevel->target_x), (int)llround(toplevel->target_y));
+		toplevel->anim_x = toplevel->target_x;
+		toplevel->anim_y = toplevel->target_y;
+		toplevel->animating_pos = false;
+	}
+	server->last_hover_toplevel = toplevel;
+	if (toplevel->pending_fullscreen || toplevel->xdg_toplevel->requested.fullscreen) {
+		toplevel->pending_fullscreen = false;
+		struct wm_output *fs_out = output_for_toplevel(toplevel);
+		if (fs_out) {
+			struct wlr_box fs_box = {0};
+			wlr_output_layout_get_box(server->output_layout, fs_out->wlr_output, &fs_box);
+			if (fs_box.width > 0 && fs_box.height > 0) {
+				toplevel->is_fullscreen = true;
+				toplevel->maximized = true;
+				wlr_xdg_toplevel_set_fullscreen(toplevel->xdg_toplevel, true);
+				wlr_scene_subsurface_tree_set_clip(&toplevel->content_tree->node, NULL);
+				wlr_scene_node_set_enabled(&toplevel->content_tree->node, true);
+				wlr_scene_node_set_enabled(&toplevel->scene_tree->node, true);
+				wlr_scene_node_raise_to_top(&toplevel->scene_tree->node);
+				wlr_xdg_toplevel_set_size(toplevel->xdg_toplevel, fs_box.width, fs_box.height);
+				wlr_scene_node_set_position(&toplevel->scene_tree->node, fs_box.x, fs_box.y);
+				toplevel->anim_x = fs_box.x;
+				toplevel->anim_y = fs_box.y;
+				toplevel->target_x = fs_box.x;
+				toplevel->target_y = fs_box.y;
+				toplevel->animating_pos = false;
+				update_toplevel_decorations(toplevel);
+				apply_toplevel_opacity(toplevel);
+				layout_tiling(server, NULL);
+			}
+		}
+	} else if (toplevel->pending_maximize) {
+		toplevel->pending_maximize = false;
+		toggle_maximize_toplevel(toplevel);
+	}
 	start_anim_loop(server);
 	dump_windows_state(server);
 }
@@ -6282,6 +9025,7 @@ static void xdg_toplevel_unmap(struct wl_listener *listener, void *data) {
 	struct wm_server *server = toplevel->server;
 
 	if (toplevel == server->grabbed_toplevel) reset_cursor_mode(server);
+	if (toplevel == server->last_hover_toplevel) server->last_hover_toplevel = NULL;
 
 	wl_list_remove(&toplevel->link);
 	wl_list_init(&toplevel->link);
@@ -6299,12 +9043,13 @@ static void xdg_toplevel_unmap(struct wl_listener *listener, void *data) {
 			}
 		}
 	}
-	if (server->tiling_mode) layout_tiling(server, focused_wm_toplevel(server));
+	layout_tiling(server, focused_wm_toplevel(server));
 }
 
 static void xdg_toplevel_commit(struct wl_listener *listener, void *data) {
 	(void)data;
 	struct wm_toplevel *toplevel = wl_container_of(listener, toplevel, commit);
+	if (!toplevel || !toplevel->xdg_toplevel || !toplevel->xdg_toplevel->base || !toplevel->content_tree || !toplevel->scene_tree) return;
 	struct wm_server *server = toplevel->server;
 
 	if (toplevel->xdg_toplevel->base->initial_commit) {
@@ -6312,7 +9057,8 @@ static void xdg_toplevel_commit(struct wl_listener *listener, void *data) {
 		return;
 	}
 	if (server->overview_mode) {
-		double sc = (server->ov_scale > 0.05) ? server->ov_scale : 0.44;
+		struct wm_output *tout = output_for_toplevel(toplevel);
+		double sc = (toplevel->ov_win_scale > 0.05) ? toplevel->ov_win_scale : ((tout && tout->ov_scale > 0.05) ? tout->ov_scale : 0.44);
 		struct wlr_box geo = toplevel->xdg_toplevel->base->geometry;
 		int prev_fw = toplevel->frame_w;
 		int prev_fh = toplevel->frame_h;
@@ -6351,14 +9097,14 @@ static void xdg_toplevel_commit(struct wl_listener *listener, void *data) {
 	    server->cursor_mode == CURSOR_RESIZE) {
 		struct wlr_box geo = toplevel->xdg_toplevel->base->geometry;
 		int bpx, tbh;
-		effective_deco_insets(server, NULL, &bpx, &tbh);
+		effective_deco_insets(server, toplevel, &bpx, &tbh);
 		int new_x = toplevel->scene_tree->node.x;
 		int new_y = toplevel->scene_tree->node.y;
 
 		if (server->resize_edges & WLR_EDGE_LEFT) {
 			new_x = server->resize_anchor_right - geo.width - bpx;
 		}
-		if (!server->tiling_mode && (server->resize_edges & WLR_EDGE_TOP)) {
+		if (!toplevel_is_tiled(toplevel) && (server->resize_edges & WLR_EDGE_TOP)) {
 			new_y = server->resize_anchor_bottom - geo.height - tbh;
 		}
 		wlr_scene_node_set_position(&toplevel->scene_tree->node, new_x, new_y);
@@ -6366,7 +9112,7 @@ static void xdg_toplevel_commit(struct wl_listener *listener, void *data) {
 
 	struct wlr_box geo = toplevel->xdg_toplevel->base->geometry;
 	int bpx, tbh;
-	effective_deco_insets(server, NULL, &bpx, &tbh);
+	effective_deco_insets(server, toplevel, &bpx, &tbh);
 	int expected_fw = (geo.width > 0 ? geo.width : 640) + 2 * bpx;
 	int expected_fh = (geo.height > 0 ? geo.height : 400) + tbh + bpx;
 	if (toplevel->frame_w != expected_fw || toplevel->frame_h != expected_fh) {
@@ -6385,6 +9131,7 @@ static void xdg_toplevel_destroy(struct wl_listener *listener, void *data) {
 	struct wm_server *server = toplevel->server;
 
 	if (toplevel == server->grabbed_toplevel) reset_cursor_mode(server);
+	if (toplevel == server->last_hover_toplevel) server->last_hover_toplevel = NULL;
 
 	wl_list_remove(&toplevel->link);
 	wl_list_remove(&toplevel->tile_link);
@@ -6407,7 +9154,9 @@ static void xdg_toplevel_destroy(struct wl_listener *listener, void *data) {
 		toplevel->scene_tree = NULL;
 	}
 
+	bool was_min = toplevel->minimized;
 	free(toplevel);
+	if (was_min) tray_redraw_bars(server);
 }
 
 static void xdg_toplevel_request_move(
@@ -6438,6 +9187,11 @@ static void xdg_toplevel_request_maximize(
 ) {
 	(void)data;
 	struct wm_toplevel *toplevel = wl_container_of(listener, toplevel, request_maximize);
+	if (!toplevel || !toplevel->xdg_toplevel || !toplevel->xdg_toplevel->base) return;
+	if (!toplevel->xdg_toplevel->base->initialized) {
+		toplevel->pending_maximize = toplevel->xdg_toplevel->requested.maximized;
+		return;
+	}
 	toggle_maximize_toplevel(toplevel);
 }
 
@@ -6447,7 +9201,73 @@ static void xdg_toplevel_request_fullscreen(
 ) {
 	(void)data;
 	struct wm_toplevel *toplevel = wl_container_of(listener, toplevel, request_fullscreen);
-	toggle_maximize_toplevel(toplevel);
+	if (!toplevel || !toplevel->xdg_toplevel || !toplevel->xdg_toplevel->base) return;
+	if (!toplevel->xdg_toplevel->base->initialized) {
+		toplevel->pending_fullscreen = toplevel->xdg_toplevel->requested.fullscreen;
+		return;
+	}
+	bool want_fs = toplevel->xdg_toplevel->requested.fullscreen;
+	struct wm_server *server = toplevel->server;
+	struct wm_output *out = output_for_toplevel(toplevel);
+	if (want_fs) {
+		if (!out) return;
+		struct wlr_box out_box = {0};
+		wlr_output_layout_get_box(server->output_layout, out->wlr_output, &out_box);
+		if (out_box.width <= 0 || out_box.height <= 0) return;
+		if (!toplevel->maximized) {
+			struct wlr_box geo = toplevel->xdg_toplevel->base->geometry;
+			toplevel->saved_geo.x = toplevel->scene_tree->node.x;
+			toplevel->saved_geo.y = toplevel->scene_tree->node.y;
+			toplevel->saved_geo.width = toplevel_is_tiled(toplevel) ? toplevel->tile_width : (geo.width > 0 ? geo.width : 640);
+			toplevel->saved_geo.height = geo.height > 0 ? geo.height : 400;
+		}
+		toplevel->is_fullscreen = true;
+		toplevel->maximized = true;
+		wlr_xdg_toplevel_set_fullscreen(toplevel->xdg_toplevel, true);
+		wlr_scene_subsurface_tree_set_clip(&toplevel->content_tree->node, NULL);
+		wlr_scene_node_set_enabled(&toplevel->content_tree->node, true);
+		wlr_scene_node_set_enabled(&toplevel->scene_tree->node, true);
+		wlr_scene_node_raise_to_top(&toplevel->scene_tree->node);
+		raise_overlays(server);
+		toplevel->anim_x = toplevel->scene_tree->node.x;
+		toplevel->anim_y = toplevel->scene_tree->node.y;
+		toplevel->target_x = out_box.x;
+		toplevel->target_y = out_box.y;
+		toplevel->pos_anim_spec = server->cfg.anims.window_movement;
+		toplevel->animating_pos = true;
+		wlr_xdg_toplevel_set_size(toplevel->xdg_toplevel, out_box.width, out_box.height);
+		update_toplevel_decorations(toplevel);
+		apply_toplevel_opacity(toplevel);
+		layout_tiling(server, NULL);
+		start_anim_loop(server);
+		wl_display_flush_clients(server->wl_display);
+	} else {
+		toplevel->is_fullscreen = false;
+		wlr_xdg_toplevel_set_fullscreen(toplevel->xdg_toplevel, false);
+		if (toplevel->maximized) {
+			toplevel->maximized = false;
+			if (out && out->tiling_mode && !toplevel->force_floating) {
+				toplevel->tile_width = toplevel->saved_geo.width;
+				layout_tiling(server, toplevel);
+			} else {
+				toplevel->anim_x = toplevel->scene_tree->node.x;
+				toplevel->anim_y = toplevel->scene_tree->node.y;
+				toplevel->target_x = toplevel->saved_geo.x;
+				toplevel->target_y = toplevel->saved_geo.y;
+				toplevel->pos_anim_spec = server->cfg.anims.window_movement;
+				toplevel->animating_pos = true;
+				wlr_xdg_toplevel_set_size(
+					toplevel->xdg_toplevel,
+					toplevel->saved_geo.width > 0 ? toplevel->saved_geo.width : 640,
+					toplevel->saved_geo.height > 0 ? toplevel->saved_geo.height : 400
+				);
+				start_anim_loop(server);
+			}
+			update_toplevel_decorations(toplevel);
+			apply_toplevel_opacity(toplevel);
+			wl_display_flush_clients(server->wl_display);
+		}
+	}
 }
 
 static void server_new_xdg_toplevel(struct wl_listener *listener, void *data) {
@@ -6463,6 +9283,7 @@ static void server_new_xdg_toplevel(struct wl_listener *listener, void *data) {
 
 	toplevel->scene_tree = wlr_scene_tree_create(&server->scene->tree);
 	toplevel->scene_tree->node.data = toplevel;
+	wlr_scene_node_set_enabled(&toplevel->scene_tree->node, false);
 
 	toplevel->content_tree = wlr_scene_xdg_surface_create(
 		toplevel->scene_tree,
@@ -6554,14 +9375,17 @@ static void xdg_popup_destroy(struct wl_listener *listener, void *data) {
 static void server_new_xdg_popup(struct wl_listener *listener, void *data) {
 	(void)listener;
 	struct wlr_xdg_popup *xdg_popup = data;
+	if (!xdg_popup || !xdg_popup->parent || !xdg_popup->base) return;
 	struct wlr_xdg_surface *parent =
 		wlr_xdg_surface_try_from_wlr_surface(xdg_popup->parent);
 	if (parent == NULL) return;
 
+	struct wlr_scene_tree *parent_tree = parent->data;
+	if (parent_tree == NULL) return;
+
 	struct wm_popup *popup = calloc(1, sizeof(*popup));
 	popup->xdg_popup = xdg_popup;
 
-	struct wlr_scene_tree *parent_tree = parent->data;
 	xdg_popup->base->data =
 		wlr_scene_xdg_surface_create(parent_tree, xdg_popup->base);
 
@@ -6726,6 +9550,7 @@ int main(int argc, char *argv[]) {
 		wlr_scene_attach_output_layout(server.scene, server.output_layout);
 	server.bg_tree = wlr_scene_tree_create(&server.scene->tree);
 	wlr_scene_node_lower_to_bottom(&server.bg_tree->node);
+	server.warmth_tree = wlr_scene_tree_create(&server.scene->tree);
 
 	server.resize_outline = wlr_scene_tree_create(&server.scene->tree);
 	for (int i = 0; i < 4; i++) {
@@ -6751,6 +9576,13 @@ int main(int argc, char *argv[]) {
 	server.ln_repeat_timer = wl_event_loop_add_timer(
 		wl_display_get_event_loop(server.wl_display),
 		ln_repeat_timer_cb,
+		&server
+	);
+	pthread_mutex_init(&server.cc_mutex, NULL);
+	snprintf(server.power_mode, sizeof(server.power_mode), "balanced");
+	server.notif_timer = wl_event_loop_add_timer(
+		wl_display_get_event_loop(server.wl_display),
+		notif_timer_cb,
 		&server
 	);
 	server.bar_timer = wl_event_loop_add_timer(
@@ -6820,6 +9652,10 @@ int main(int argc, char *argv[]) {
 	}
 
 	setenv("WAYLAND_DISPLAY", socket, 1);
+	setenv("XDG_SESSION_TYPE", "wayland", 1);
+	setenv("XDG_CURRENT_DESKTOP", "win", 0);
+	start_xwayland_satellite(&server);
+	init_tray_watcher(&server);
 	for (int i = 0; i < server.cfg.autostart_count; i++) {
 		spawn_command_async(&server, server.cfg.autostart[i]);
 	}
@@ -6847,11 +9683,20 @@ int main(int argc, char *argv[]) {
 	for (int i = 0; i < server.app_count; i++) {
 		if (server.apps[i].icon_buf) wlr_buffer_drop(server.apps[i].icon_buf);
 	}
+	if (server.xwayland_pid > 0) kill(server.xwayland_pid, SIGTERM);
+	if (server.tray_source) wl_event_source_remove(server.tray_source);
+	for (int i = 0; i < server.tray_count; i++) {
+		if (server.tray_items[i].icon_buf) wlr_buffer_drop(server.tray_items[i].icon_buf);
+	}
+	if (server.tray_bus && p_sd_bus_unref) p_sd_bus_unref(server.tray_bus);
+	if (server.sdbus_dl) dlclose(server.sdbus_dl);
 	if (server.ipc_source) wl_event_source_remove(server.ipc_source);
 	if (server.ipc_fd >= 0) { close(server.ipc_fd); unlink(server.ipc_path); }
 	if (server.inotify_source) wl_event_source_remove(server.inotify_source);
 	if (server.inotify_fd >= 0) close(server.inotify_fd);
+	if (server.notif_timer) wl_event_source_remove(server.notif_timer);
 	if (server.bar_timer) wl_event_source_remove(server.bar_timer);
+	pthread_mutex_destroy(&server.cc_mutex);
 	if (server.ln_repeat_timer) wl_event_source_remove(server.ln_repeat_timer);
 	if (server.anim_timer) wl_event_source_remove(server.anim_timer);
 	if (server.resize_timer) wl_event_source_remove(server.resize_timer);
