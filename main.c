@@ -31,6 +31,7 @@
 #include <wlr/interfaces/wlr_buffer.h>
 #include <wlr/render/allocator.h>
 #include <wlr/render/wlr_renderer.h>
+#include <wlr/render/wlr_texture.h>
 #include <wlr/types/wlr_compositor.h>
 #include <wlr/types/wlr_cursor.h>
 #include <wlr/types/wlr_data_device.h>
@@ -46,6 +47,7 @@
 #include <wlr/types/wlr_xcursor_manager.h>
 #include <wlr/types/wlr_xdg_decoration_v1.h>
 #include <wlr/types/wlr_linux_dmabuf_v1.h>
+#include <wlr/types/wlr_linux_drm_syncobj_v1.h>
 #include <wlr/types/wlr_screencopy_v1.h>
 #include <wlr/types/wlr_data_control_v1.h>
 #include <wlr/types/wlr_viewporter.h>
@@ -483,6 +485,25 @@ struct wm_server {
 	char wifi_pw_buf[128];
 	bool wifi_pw_show;
 	int wifi_pw_x, wifi_pw_y, wifi_pw_w, wifi_pw_h;
+
+	void *pw_dl;
+	void *pw_loop;
+	int sc_notify_fd;
+	struct wl_event_source *sc_notify_source;
+	uint32_t sc_next_id;
+	struct {
+		bool active;
+		bool started;
+		bool stream_added_emitted;
+		uint32_t id;
+		char session_path[96];
+		char stream_path[96];
+		char connector[64];
+		struct wm_output *output;
+		void *pw_stream;
+		uint32_t pw_node_id;
+		int w, h;
+	} sc_sessions[8];
 };
 
 struct wm_output {
@@ -490,6 +511,7 @@ struct wm_output {
 	struct wm_server *server;
 	struct wlr_output *wlr_output;
 	struct wl_listener frame;
+	struct wl_listener commit;
 	struct wl_listener request_state;
 	struct wl_listener destroy;
 
@@ -1889,13 +1911,20 @@ static bool toplevel_is_tiled(struct wm_toplevel *t) {
 	return out ? out->tiling_mode : t->server->tiling_mode;
 }
 
+static void apply_toplevel_opacity(struct wm_toplevel *t);
+
 static void clip_toplevel_to_output(struct wm_toplevel *t, struct wm_output *out, const struct wlr_box *out_box) {
 	if (!t || !t->content_tree) return;
 	if (!out || !out->tiling_mode || t->server->overview_mode || t->is_fullscreen || t->maximized) {
 		wlr_scene_subsurface_tree_set_clip(&t->content_tree->node, NULL);
+		if (!wl_list_empty(&t->content_tree->children)) {
+			struct wlr_scene_node *sub_node = wl_container_of(t->content_tree->children.next, sub_node, link);
+			wlr_scene_subsurface_tree_set_clip(sub_node, NULL);
+		}
 		return;
 	}
 	int tx = t->scene_tree->node.x;
+	int ty = t->scene_tree->node.y;
 	int bpx = TILING_ACTIVE_BORDER_PX;
 	struct wlr_box geo = t->xdg_toplevel->base->geometry;
 	int cw = geo.width > 0 ? geo.width : (t->frame_w - 2 * bpx);
@@ -1906,57 +1935,101 @@ static void clip_toplevel_to_output(struct wm_toplevel *t, struct wm_output *out
 	if (c_l < 0) c_l = 0;
 	int c_r = (out_box->x + out_box->width) - (tx + bpx);
 	if (c_r > cw) c_r = cw;
-	if (c_r <= c_l) {
+	int c_t = out_box->y - (ty + bpx);
+	if (c_t < 0) c_t = 0;
+	int c_b = (out_box->y + out_box->height) - (ty + bpx);
+	if (c_b > ch) c_b = ch;
+	struct wlr_scene_node *sub_node = NULL;
+	if (!wl_list_empty(&t->content_tree->children)) {
+		sub_node = wl_container_of(t->content_tree->children.next, sub_node, link);
+	}
+	if (c_r <= c_l || c_b <= c_t) {
 		wlr_scene_node_set_enabled(&t->content_tree->node, false);
 		wlr_scene_subsurface_tree_set_clip(&t->content_tree->node, NULL);
+		if (!wl_list_empty(&t->content_tree->children)) {
+			struct wlr_scene_node *sn = wl_container_of(t->content_tree->children.next, sn, link);
+			wlr_scene_subsurface_tree_set_clip(sn, NULL);
+		}
+		if (sub_node) wlr_scene_subsurface_tree_set_clip(sub_node, NULL);
 	} else {
+		bool was_disabled = !t->content_tree->node.enabled;
 		wlr_scene_node_set_enabled(&t->content_tree->node, true);
-		if (c_l > 0 || c_r < cw) {
-			struct wlr_box clip = { .x = c_l, .y = 0, .width = c_r - c_l, .height = ch };
+		if (c_l > 0 || c_r < cw || c_t > 0 || c_b < ch) {
+			struct wlr_box clip = { .x = c_l, .y = c_t, .width = c_r - c_l, .height = c_b - c_t };
 			wlr_scene_subsurface_tree_set_clip(&t->content_tree->node, &clip);
+			if (sub_node) {
+				struct wlr_box sub_clip = { .x = geo.x + c_l, .y = geo.y + c_t, .width = c_r - c_l, .height = c_b - c_t };
+				wlr_scene_subsurface_tree_set_clip(sub_node, &sub_clip);
+			}
 		} else {
 			wlr_scene_subsurface_tree_set_clip(&t->content_tree->node, NULL);
+			if (!wl_list_empty(&t->content_tree->children)) {
+				struct wlr_scene_node *sn = wl_container_of(t->content_tree->children.next, sn, link);
+				wlr_scene_subsurface_tree_set_clip(sn, NULL);
+			}
+			if (sub_node) wlr_scene_subsurface_tree_set_clip(sub_node, NULL);
 		}
+		if (was_disabled) apply_toplevel_opacity(t);
 	}
-	int fw = t->frame_w;
-	int fh = t->frame_h;
+	int fw = cw + 2 * bpx;
+	int fh = ch + 2 * bpx;
+	t->frame_w = fw;
+	t->frame_h = fh;
 	int vis_l = out_box->x - tx;
 	if (vis_l < 0) vis_l = 0;
 	int vis_r = (out_box->x + out_box->width) - tx;
 	if (vis_r > fw) vis_r = fw;
-	int vis_w = vis_r > vis_l ? vis_r - vis_l : 1;
+	int vis_t = out_box->y - ty;
+	if (vis_t < 0) vis_t = 0;
+	int vis_b = (out_box->y + out_box->height) - ty;
+	if (vis_b > fh) vis_b = fh;
 	int r = t->server->cfg.corner_radius;
 	if (r < 0) r = 0;
 	if (r > 16) r = 16;
 	if (r > fw / 2) r = fw / 2;
 	if (r > fh / 2) r = fh / 2;
 	if (t->border_top && t->border_bottom && t->border_left && t->border_right) {
-		bool left_ok = (tx >= out_box->x);
-		bool right_ok = (tx + fw <= out_box->x + out_box->width);
-		wlr_scene_node_set_enabled(&t->border_left->node, left_ok && (fh > 2 * r));
-		wlr_scene_node_set_enabled(&t->border_right->node, right_ok && (fh > 2 * r));
-		if (vis_l > 0 || vis_r < fw) {
-			wlr_scene_node_set_enabled(&t->border_top->node, vis_r > vis_l);
-			wlr_scene_node_set_enabled(&t->border_bottom->node, vis_r > vis_l);
-			wlr_scene_node_set_position(&t->border_top->node, vis_l, 0);
-			wlr_scene_rect_set_size(t->border_top, vis_w, bpx);
-			wlr_scene_node_set_position(&t->border_bottom->node, vis_l, fh - bpx);
-			wlr_scene_rect_set_size(t->border_bottom, vis_w, bpx);
-			for (int i = 0; i < 4; i++) {
-				if (t->border_corners[i]) {
-					bool c_ok = (i == 0 || i == 2) ? (tx >= out_box->x) : (tx + fw <= out_box->x + out_box->width);
-					wlr_scene_node_set_enabled(&t->border_corners[i]->node, c_ok && r > 0 && t->server->corner_arc_active != NULL);
-				}
-			}
-		} else {
-			wlr_scene_node_set_enabled(&t->border_top->node, fw > 2 * r);
-			wlr_scene_node_set_enabled(&t->border_bottom->node, fw > 2 * r);
-			wlr_scene_node_set_position(&t->border_top->node, r, 0);
-			wlr_scene_rect_set_size(t->border_top, fw > 2 * r ? fw - 2 * r : 1, bpx);
-			wlr_scene_node_set_position(&t->border_bottom->node, r, fh - bpx);
-			wlr_scene_rect_set_size(t->border_bottom, fw > 2 * r ? fw - 2 * r : 1, bpx);
-			for (int i = 0; i < 4; i++) {
-				if (t->border_corners[i]) wlr_scene_node_set_enabled(&t->border_corners[i]->node, r > 0 && t->server->corner_arc_active != NULL);
+		bool left_ok = (tx >= out_box->x) && (tx + bpx <= out_box->x + out_box->width);
+		bool right_ok = (tx + fw <= out_box->x + out_box->width) && (tx + fw - bpx >= out_box->x);
+		bool top_ok = (ty >= out_box->y) && (ty + bpx <= out_box->y + out_box->height);
+		bool bot_ok = (ty + fh <= out_box->y + out_box->height) && (ty + fh - bpx >= out_box->y);
+
+		int side_t = top_ok ? r : vis_t;
+		int side_b = bot_ok ? (fh - r) : vis_b;
+		wlr_scene_node_set_enabled(&t->border_left->node, left_ok && (side_b > side_t));
+		if (side_b > side_t) {
+			wlr_scene_node_set_position(&t->border_left->node, 0, side_t);
+			wlr_scene_rect_set_size(t->border_left, bpx, side_b - side_t);
+		}
+		wlr_scene_node_set_enabled(&t->border_right->node, right_ok && (side_b > side_t));
+		if (side_b > side_t) {
+			wlr_scene_node_set_position(&t->border_right->node, fw - bpx, side_t);
+			wlr_scene_rect_set_size(t->border_right, bpx, side_b - side_t);
+		}
+
+		int top_l = left_ok ? r : vis_l;
+		int top_r = right_ok ? (fw - r) : vis_r;
+		wlr_scene_node_set_enabled(&t->border_top->node, top_ok && (top_r > top_l));
+		if (top_r > top_l) {
+			wlr_scene_node_set_position(&t->border_top->node, top_l, 0);
+			wlr_scene_rect_set_size(t->border_top, top_r - top_l, bpx);
+		}
+		wlr_scene_node_set_enabled(&t->border_bottom->node, bot_ok && (top_r > top_l));
+		if (top_r > top_l) {
+			wlr_scene_node_set_position(&t->border_bottom->node, top_l, fh - bpx);
+			wlr_scene_rect_set_size(t->border_bottom, top_r - top_l, bpx);
+		}
+
+		for (int i = 0; i < 4; i++) {
+			if (t->border_corners[i]) {
+				bool cx_ok = (i == 0 || i == 2)
+					? (tx >= out_box->x && tx + r <= out_box->x + out_box->width)
+					: (tx + fw <= out_box->x + out_box->width && tx + fw - r >= out_box->x);
+				bool cy_ok = (i == 0 || i == 1)
+					? (ty >= out_box->y && ty + r <= out_box->y + out_box->height)
+					: (ty + fh <= out_box->y + out_box->height && ty + fh - r >= out_box->y);
+				wlr_scene_node_set_enabled(&t->border_corners[i]->node,
+					cx_ok && cy_ok && r > 0 && t->server->corner_arc_active != NULL);
 			}
 		}
 	}
@@ -2054,10 +2127,12 @@ static void layout_tiling(struct wm_server *server, struct wm_toplevel *focused_
 				t->anim_x = t->scene_tree->node.x;
 				t->anim_y = t->scene_tree->node.y;
 			}
-			bool in_view = !(tx + fw <= out_box.x || tx >= out_box.x + out_box.width);
+			int actual_fw = (t->frame_w > fw) ? t->frame_w : fw;
+			bool in_view = !(tx + actual_fw <= out_box.x || tx >= out_box.x + out_box.width);
 			if (!t->hiding_after_anim) {
 				wlr_scene_node_set_enabled(&t->scene_tree->node, in_view);
 			}
+			if (in_view) apply_toplevel_opacity(t);
 			if (fabs(t->anim_x - tx) > 0.5 || fabs(t->anim_y - ty) > 0.5) {
 				t->animating_pos = true;
 				clip_toplevel_to_output(t, out, &out_box);
@@ -2508,14 +2583,16 @@ static int anim_timer_cb(void *data) {
 				int fw = w + 2 * TILING_ACTIVE_BORDER_PX;
 				t->target_x = out_box.x + TILING_GAP + cur_x - out->scroll_x;
 				t->target_y = out_box.y + TILING_GAP;
-				if (out->scroll_animating && !t->animating_pos && !(t == server->grabbed_toplevel && server->cursor_mode == CURSOR_MOVE)) {
+				if ((out->scroll_animating || abs(t->scene_tree->node.x - (int)llround(t->target_x)) >= 1) && !t->animating_pos && !(t == server->grabbed_toplevel && server->cursor_mode == CURSOR_MOVE)) {
 					t->anim_x = t->target_x;
 					t->anim_y = t->target_y;
 					t->animating_pos = false;
-					bool in_view = !(t->anim_x + fw <= out_box.x || t->anim_x >= out_box.x + out_box.width);
+					int actual_fw = (t->frame_w > fw) ? t->frame_w : fw;
+					bool in_view = !(t->anim_x + actual_fw <= out_box.x || t->anim_x >= out_box.x + out_box.width);
 					if (!t->hiding_after_anim) wlr_scene_node_set_enabled(&t->scene_tree->node, in_view);
 					wlr_scene_node_set_position(&t->scene_tree->node, (int)llround(t->anim_x), (int)llround(t->anim_y));
 					clip_toplevel_to_output(t, out, &out_box);
+					if (in_view) apply_toplevel_opacity(t);
 				}
 				cur_x += fw + TILING_GAP;
 			}
@@ -2528,6 +2605,12 @@ static int anim_timer_cb(void *data) {
 	}
 	struct wm_toplevel *t;
 	wl_list_for_each(t, &server->toplevels, link) {
+		if (t->animating_opacity) {
+			struct wm_anim_spec op_spec = { .stiffness = 2080.0, .damping_ratio = 1.0, .epsilon = 0.002 };
+			t->animating_opacity = step_spring(&t->cur_opacity, t->target_opacity, &t->vel_opacity, &op_spec, dt);
+			apply_toplevel_opacity(t);
+			if (t->animating_opacity) any_active = true;
+		}
 		if (t->animating_alpha) {
 			struct wm_anim_spec fade_spec = { .stiffness = 2080.0, .damping_ratio = 1.0, .epsilon = 0.02 };
 			t->animating_alpha = step_spring(&t->anim_alpha, t->target_alpha, &t->vel_alpha, &fade_spec, dt);
@@ -3599,9 +3682,18 @@ static void scale_buffer_iter(
 		}
 	} else {
 		struct wlr_scene_surface *ss = wlr_scene_surface_try_from_buffer(buffer);
-		int bw = ss ? ss->surface->current.width : (buffer->buffer ? buffer->buffer->width : 0);
-		int bh = ss ? ss->surface->current.height : (buffer->buffer ? buffer->buffer->height : 0);
-		if (bw > 0 && bh > 0) {
+		double bw = 0.0, bh = 0.0;
+		if (buffer->src_box.width > 0 && buffer->src_box.height > 0) {
+			bw = buffer->src_box.width;
+			bh = buffer->src_box.height;
+		} else if (ss) {
+			bw = ss->surface->current.width;
+			bh = ss->surface->current.height;
+		} else if (buffer->buffer) {
+			bw = buffer->buffer->width;
+			bh = buffer->buffer->height;
+		}
+		if (bw > 0.0 && bh > 0.0) {
 			int dw = (int)llround(bw * (*sc));
 			int dh = (int)llround(bh * (*sc));
 			if (dw < 1) dw = 1;
@@ -3632,7 +3724,9 @@ static void opacity_iter(
 }
 
 static float toplevel_desired_opacity(struct wm_toplevel *t) {
-	float base_op = (t->rule_opacity >= 0.05f) ? t->rule_opacity : t->server->cfg.window_opacity;
+	float base_op = (t->rule_opacity >= 0.05f)
+		? t->rule_opacity
+		: (t->active ? t->server->cfg.window_opacity : t->server->cfg.inactive_opacity);
 	float op = (t->maximized || t->is_fullscreen) ? 1.0f : base_op;
 	if (op < 0.2f) op = 0.2f;
 	if (op > 1.0f) op = 1.0f;
@@ -3641,8 +3735,8 @@ static float toplevel_desired_opacity(struct wm_toplevel *t) {
 
 static void apply_toplevel_content_opacity(struct wm_toplevel *t) {
 	if (!t || !t->content_tree) return;
-	float op = toplevel_desired_opacity(t);
-	float a = (float)(t->anim_alpha > 0.0 || t->animating_alpha ? t->anim_alpha : 1.0);
+	float op = t->animating_opacity ? (float)t->cur_opacity : toplevel_desired_opacity(t);
+	float a = (float)t->anim_alpha;
 	if (a < 0.0f) a = 0.0f;
 	if (a > 1.0f) a = 1.0f;
 	float final_op = op * a;
@@ -3651,8 +3745,8 @@ static void apply_toplevel_content_opacity(struct wm_toplevel *t) {
 
 static void apply_toplevel_opacity(struct wm_toplevel *t) {
 	if (!t || !t->content_tree) return;
-	float op = toplevel_desired_opacity(t);
-	float a = (float)(t->anim_alpha > 0.0 || t->animating_alpha ? t->anim_alpha : 1.0);
+	float op = t->animating_opacity ? (float)t->cur_opacity : toplevel_desired_opacity(t);
+	float a = (float)t->anim_alpha;
 	if (a < 0.0f) a = 0.0f;
 	if (a > 1.0f) a = 1.0f;
 	float final_op = op * a;
@@ -4425,6 +4519,17 @@ static void set_toplevel_deco_active(struct wm_toplevel *toplevel, bool active) 
 	if (!toplevel) return;
 	toplevel->active = active;
 	update_toplevel_decorations(toplevel);
+	float want_op = toplevel_desired_opacity(toplevel);
+	if (toplevel->cur_opacity < 0.05) toplevel->cur_opacity = want_op;
+	if (fabs(toplevel->cur_opacity - want_op) > 0.002) {
+		toplevel->target_opacity = want_op;
+		toplevel->animating_opacity = true;
+		start_anim_loop(toplevel->server);
+	} else {
+		toplevel->cur_opacity = want_op;
+		toplevel->target_opacity = want_op;
+		toplevel->animating_opacity = false;
+	}
 	apply_toplevel_opacity(toplevel);
 }
 
@@ -4494,6 +4599,18 @@ static void focus_toplevel_ex(struct wm_toplevel *toplevel, bool scroll_tiling) 
 	struct wlr_surface *surface = toplevel->xdg_toplevel->base->surface;
 
 	if (prev_surface == surface) {
+		if (!toplevel->active) set_toplevel_deco_active(toplevel, true);
+		struct wm_toplevel *ot;
+		wl_list_for_each(ot, &server->toplevels, link) {
+			if (ot != toplevel) {
+				if (ot->active) {
+					if (ot->xdg_toplevel) wlr_xdg_toplevel_set_activated(ot->xdg_toplevel, false);
+					set_toplevel_deco_active(ot, false);
+				} else {
+					apply_toplevel_opacity(ot);
+				}
+			}
+		}
 		wlr_scene_node_raise_to_top(&toplevel->scene_tree->node);
 		if (scroll_tiling && toplevel_is_tiled(toplevel)) layout_tiling(server, toplevel);
 		return;
@@ -4502,11 +4619,15 @@ static void focus_toplevel_ex(struct wm_toplevel *toplevel, bool scroll_tiling) 
 		struct wlr_xdg_toplevel *prev_toplevel =
 			wlr_xdg_toplevel_try_from_wlr_surface(prev_surface);
 		if (prev_toplevel != NULL) wlr_xdg_toplevel_set_activated(prev_toplevel, false);
-		struct wm_toplevel *t;
-		wl_list_for_each(t, &server->toplevels, link) {
-			if (t->xdg_toplevel->base->surface == prev_surface) {
-				set_toplevel_deco_active(t, false);
-				break;
+	}
+	struct wm_toplevel *ot;
+	wl_list_for_each(ot, &server->toplevels, link) {
+		if (ot != toplevel) {
+			if (ot->active) {
+				if (ot->xdg_toplevel) wlr_xdg_toplevel_set_activated(ot->xdg_toplevel, false);
+				set_toplevel_deco_active(ot, false);
+			} else {
+				apply_toplevel_opacity(ot);
 			}
 		}
 	}
@@ -4519,6 +4640,9 @@ static void focus_toplevel_ex(struct wm_toplevel *toplevel, bool scroll_tiling) 
 	set_toplevel_deco_active(toplevel, true);
 
 	if (scroll_tiling && toplevel_is_tiled(toplevel)) layout_tiling(server, toplevel);
+
+	struct wm_output *fout = output_for_toplevel(toplevel);
+	if (fout && fout->wlr_output) wlr_output_schedule_frame(fout->wlr_output);
 
 	struct wlr_keyboard *keyboard = wlr_seat_get_keyboard(seat);
 	if (keyboard != NULL) {
@@ -4555,7 +4679,16 @@ static void minimize_toplevel(struct wm_toplevel *toplevel) {
 
 	if (server->seat->keyboard_state.focused_surface ==
 	    toplevel->xdg_toplevel->base->surface) {
+		{
+		struct wm_toplevel *at;
+		wl_list_for_each(at, &server->toplevels, link) {
+			if (at->active) {
+				if (at->xdg_toplevel) wlr_xdg_toplevel_set_activated(at->xdg_toplevel, false);
+				set_toplevel_deco_active(at, false);
+			}
+		}
 		wlr_seat_keyboard_notify_clear_focus(server->seat);
+	}
 	}
 
 	struct wm_toplevel *next;
@@ -4589,6 +4722,10 @@ static void toggle_maximize_toplevel(struct wm_toplevel *toplevel) {
 		toplevel->maximized = true;
 		wlr_xdg_toplevel_set_fullscreen(toplevel->xdg_toplevel, true);
 		wlr_scene_subsurface_tree_set_clip(&toplevel->content_tree->node, NULL);
+		if (!wl_list_empty(&toplevel->content_tree->children)) {
+			struct wlr_scene_node *sn = wl_container_of(toplevel->content_tree->children.next, sn, link);
+			wlr_scene_subsurface_tree_set_clip(sn, NULL);
+		}
 		wlr_scene_node_set_enabled(&toplevel->content_tree->node, true);
 		wlr_scene_node_set_enabled(&toplevel->scene_tree->node, true);
 		wlr_scene_node_raise_to_top(&toplevel->scene_tree->node);
@@ -4783,7 +4920,16 @@ static void switch_workspace(struct wm_server *server, struct wm_output *out, in
 
 	if (server->overview_mode) {
 		if (new_focus) focus_toplevel(new_focus);
-		else wlr_seat_keyboard_notify_clear_focus(server->seat);
+		else {
+		struct wm_toplevel *at;
+		wl_list_for_each(at, &server->toplevels, link) {
+			if (at->active) {
+				if (at->xdg_toplevel) wlr_xdg_toplevel_set_activated(at->xdg_toplevel, false);
+				set_toplevel_deco_active(at, false);
+			}
+		}
+		wlr_seat_keyboard_notify_clear_focus(server->seat);
+	}
 		layout_overview(server);
 		update_output_bar(server, out);
 		return;
@@ -4841,7 +4987,16 @@ static void switch_workspace(struct wm_server *server, struct wm_output *out, in
 		}
 	}
 	if (new_focus) focus_toplevel(new_focus);
-	else wlr_seat_keyboard_notify_clear_focus(server->seat);
+	else {
+		struct wm_toplevel *at;
+		wl_list_for_each(at, &server->toplevels, link) {
+			if (at->active) {
+				if (at->xdg_toplevel) wlr_xdg_toplevel_set_activated(at->xdg_toplevel, false);
+				set_toplevel_deco_active(at, false);
+			}
+		}
+		wlr_seat_keyboard_notify_clear_focus(server->seat);
+	}
 	if (out->tiling_mode) {
 		layout_tiling(server, new_focus);
 		out->scroll_x = out->target_scroll_x;
@@ -5074,6 +5229,16 @@ static void layout_overview(struct wm_server *server) {
 
 				bool ov_vis = !(tx + sw <= out_box.x || tx >= out_box.x + out_box.width);
 				wlr_scene_subsurface_tree_set_clip(&t->content_tree->node, NULL);
+				if (!wl_list_empty(&t->content_tree->children)) {
+					struct wlr_scene_node *sn = wl_container_of(t->content_tree->children.next, sn, link);
+					struct wlr_box ov_clip = {
+						.x = geo.x,
+						.y = geo.y,
+						.width = geo.width > 0 ? geo.width : 1,
+						.height = geo.height > 0 ? geo.height : 1,
+					};
+					wlr_scene_subsurface_tree_set_clip(sn, &ov_clip);
+				}
 				wlr_scene_node_set_enabled(&t->content_tree->node, ov_vis);
 				wlr_scene_node_set_enabled(&t->scene_tree->node, ov_vis);
 				wlr_scene_node_raise_to_top(&t->scene_tree->node);
@@ -5101,16 +5266,12 @@ static void layout_overview(struct wm_server *server) {
 				wlr_scene_rect_set_size(t->border_right, 1, sh > 0 ? sh : 1);
 				for (int i = 0; i < 4; i++) wlr_scene_node_set_enabled(&t->border_corners[i]->node, false);
 				wlr_scene_node_set_enabled(&t->titlebar_bg->node, false);
+				wlr_scene_node_set_enabled(&t->titlebar_side_l->node, false);
+				wlr_scene_node_set_enabled(&t->titlebar_side_r->node, false);
 				wlr_scene_node_set_enabled(&t->btn_min_bar->node, false);
 				for (int i = 0; i < 4; i++) wlr_scene_node_set_enabled(&t->btn_max_edges[i]->node, false);
 				for (int i = 0; i < 10; i++) wlr_scene_node_set_enabled(&t->btn_close_dots[i]->node, false);
-				int child_x = 0, child_y = 0;
-				if (!wl_list_empty(&t->content_tree->children)) {
-					struct wlr_scene_node *ch = wl_container_of(t->content_tree->children.next, ch, link);
-					child_x = ch->x;
-					child_y = ch->y;
-				}
-				wlr_scene_node_set_position(&t->content_tree->node, -child_x - (int)llround(geo.x * ws_sc), -child_y - (int)llround(geo.y * ws_sc));
+				wlr_scene_node_set_position(&t->content_tree->node, 0, 0);
 				t->frame_w = sw;
 				t->frame_h = sh;
 
@@ -5174,6 +5335,12 @@ static void toggle_overview(struct wm_server *server) {
 		struct wm_toplevel *t;
 		wl_list_for_each(t, &server->toplevels, link) {
 			if (ov_out && output_for_toplevel(t) != ov_out) continue;
+			t->ov_win_scale = 0.0;
+			wlr_scene_subsurface_tree_set_clip(&t->content_tree->node, NULL);
+			if (!wl_list_empty(&t->content_tree->children)) {
+				struct wlr_scene_node *sn = wl_container_of(t->content_tree->children.next, sn, link);
+				wlr_scene_subsurface_tree_set_clip(sn, NULL);
+			}
 			apply_overview_scale(t, 1.0);
 			update_toplevel_decorations(t);
 			struct wm_output *out = output_for_toplevel(t);
@@ -5325,6 +5492,10 @@ static void toggle_tiling_mode(struct wm_server *server) {
 		wl_list_for_each(t, &server->toplevels, link) {
 			if (output_for_toplevel(t) != cur_out || t->is_fullscreen || t->maximized) continue;
 			wlr_scene_subsurface_tree_set_clip(&t->content_tree->node, NULL);
+			if (!wl_list_empty(&t->content_tree->children)) {
+				struct wlr_scene_node *sn = wl_container_of(t->content_tree->children.next, sn, link);
+				wlr_scene_subsurface_tree_set_clip(sn, NULL);
+			}
 			update_toplevel_decorations(t);
 			if (t->has_pre_tile_geo) {
 				struct wm_output *out = output_for_toplevel(t);
@@ -5530,6 +5701,10 @@ static void begin_interactive(
 		server->grab_x = server->cursor->x - toplevel->scene_tree->node.x;
 		server->grab_y = server->cursor->y - toplevel->scene_tree->node.y;
 		wlr_scene_subsurface_tree_set_clip(&toplevel->content_tree->node, NULL);
+		if (!wl_list_empty(&toplevel->content_tree->children)) {
+			struct wlr_scene_node *sn = wl_container_of(toplevel->content_tree->children.next, sn, link);
+			wlr_scene_subsurface_tree_set_clip(sn, NULL);
+		}
 		wlr_scene_node_set_enabled(&toplevel->content_tree->node, true);
 		wlr_scene_node_raise_to_top(&toplevel->scene_tree->node);
 		layout_tiling(server, NULL);
@@ -5594,6 +5769,10 @@ static void process_cursor_move(struct wm_server *server) {
 			toplevel->output = cur_out;
 			toplevel->workspace = cur_out->active_ws;
 			wlr_scene_subsurface_tree_set_clip(&toplevel->content_tree->node, NULL);
+			if (!wl_list_empty(&toplevel->content_tree->children)) {
+				struct wlr_scene_node *sn = wl_container_of(toplevel->content_tree->children.next, sn, link);
+				wlr_scene_subsurface_tree_set_clip(sn, NULL);
+			}
 			update_toplevel_decorations(toplevel);
 			if (old_out && old_out->tiling_mode) layout_tiling(server, NULL);
 		}
@@ -7270,6 +7449,711 @@ static int handle_tray_dbus_fd(int fd, uint32_t mask, void *data) {
 	return 0;
 }
 
+
+struct pw_spa_chunk_min {
+	uint32_t offset;
+	uint32_t size;
+	int32_t stride;
+	int32_t flags;
+};
+
+struct pw_spa_data_min {
+	uint32_t type;
+	uint32_t flags;
+	int64_t fd;
+	uint32_t mapoffset;
+	uint32_t maxsize;
+	void *data;
+	struct pw_spa_chunk_min *chunk;
+};
+
+struct pw_spa_buffer_min {
+	uint32_t n_metas;
+	uint32_t n_datas;
+	void *metas;
+	struct pw_spa_data_min *datas;
+};
+
+struct pw_buffer_min {
+	struct pw_spa_buffer_min *buffer;
+	void *user_data;
+	uint64_t size;
+	uint64_t requested;
+};
+
+struct pw_stream_events_min {
+	uint32_t version;
+	void (*destroy)(void *data);
+	void (*state_changed)(void *data, int old_state, int state, const char *error);
+	void (*control_info)(void *data, uint32_t id, const void *control);
+	void (*io_changed)(void *data, uint32_t id, void *area, uint32_t size);
+	void (*param_changed)(void *data, uint32_t id, const void *param);
+	void (*add_buffer)(void *data, void *buffer);
+	void (*remove_buffer)(void *data, void *buffer);
+	void (*process)(void *data);
+	void (*drained)(void *data);
+	void (*command)(void *data, const void *command);
+	void (*trigger_done)(void *data);
+};
+
+static void (*p_pw_init)(int *argc, char **argv[]);
+static void *(*p_pw_thread_loop_new)(const char *name, const void *props);
+static int (*p_pw_thread_loop_start)(void *loop);
+static void (*p_pw_thread_loop_stop)(void *loop);
+static void (*p_pw_thread_loop_destroy)(void *loop);
+static void (*p_pw_thread_loop_lock)(void *loop);
+static void (*p_pw_thread_loop_unlock)(void *loop);
+static void *(*p_pw_thread_loop_get_loop)(void *loop);
+static void *(*p_pw_properties_new)(const char *key, ...);
+static void *(*p_pw_stream_new_simple)(void *loop, const char *name, void *props, const struct pw_stream_events_min *events, void *data);
+static int (*p_pw_stream_connect)(void *stream, int direction, uint32_t target_id, int flags, const void **params, uint32_t n_params);
+static int (*p_pw_stream_update_params)(void *stream, const void **params, uint32_t n_params);
+static uint32_t (*p_pw_stream_get_node_id)(void *stream);
+static struct pw_buffer_min *(*p_pw_stream_dequeue_buffer)(void *stream);
+static int (*p_pw_stream_queue_buffer)(void *stream, struct pw_buffer_min *buffer);
+static int (*p_pw_stream_trigger_process)(void *stream);
+static void (*p_pw_stream_destroy)(void *stream);
+
+static size_t spa_pod_build_format(uint8_t *buf, int w, int h) {
+	uint32_t *p = (uint32_t *)buf;
+	/* SPA_TYPE_OBJECT_Format = 0x40003 */
+	/* Header: size (placeholder), type = 15 (Object), body: obj_type = 0x40003, obj_id = 4 (EnumFormat) */
+	p[0] = 0; p[1] = 15; p[2] = 0x40003; p[3] = 3;
+	size_t idx = 4;
+	/* Prop: mediaType (key=1, flags=0, type=3 Id, val=2 video) */
+	p[idx++] = 1; p[idx++] = 0; p[idx++] = 4; p[idx++] = 3; p[idx++] = 2; p[idx++] = 0;
+	/* Prop: mediaSubtype (key=2, flags=0, type=3 Id, val=1 raw) */
+	p[idx++] = 2; p[idx++] = 0; p[idx++] = 4; p[idx++] = 3; p[idx++] = 1; p[idx++] = 0;
+	/* Prop: format (key=0x20001, flags=0, type=3 Id, val=8 BGRx) */
+	p[idx++] = 0x20001; p[idx++] = 0; p[idx++] = 4; p[idx++] = 3; p[idx++] = 8; p[idx++] = 0;
+	/* Prop: size (key=0x20003, flags=0, type=10 Rectangle, w, h) */
+	p[idx++] = 0x20003; p[idx++] = 0; p[idx++] = 8; p[idx++] = 10; p[idx++] = (uint32_t)w; p[idx++] = (uint32_t)h;
+	/* Prop: framerate (key=0x20004, flags=0, type=11 Fraction, 60/1) */
+	p[idx++] = 0x20004; p[idx++] = 0; p[idx++] = 8; p[idx++] = 11; p[idx++] = 60; p[idx++] = 1;
+	p[0] = (uint32_t)((idx - 2) * 4);
+	return idx * 4;
+}
+
+static size_t spa_pod_build_buffers(uint8_t *buf, int w, int h) {
+	uint32_t stride = (uint32_t)(w * 4);
+	uint32_t bsize = stride * (uint32_t)h;
+	uint32_t *p = (uint32_t *)buf;
+	/* SPA_TYPE_OBJECT_ParamBuffers = 0x40004, id = 5 (Buffers) */
+	p[0] = 0; p[1] = 15; p[2] = 0x40004; p[3] = 5;
+	size_t idx = 4;
+	/* buffers (key=1, Choice Range Int: default=4, min=2, max=8) */
+	p[idx++] = 1; p[idx++] = 0; p[idx++] = 28; p[idx++] = 19;
+	p[idx++] = 1; p[idx++] = 0; p[idx++] = 4; p[idx++] = 4;
+	p[idx++] = 4; p[idx++] = 2; p[idx++] = 8; p[idx++] = 0;
+	/* blocks (key=2, Int=4, val=1) */
+	p[idx++] = 2; p[idx++] = 0; p[idx++] = 4; p[idx++] = 4; p[idx++] = 1; p[idx++] = 0;
+	/* size (key=3, Int=4, val=bsize) */
+	p[idx++] = 3; p[idx++] = 0; p[idx++] = 4; p[idx++] = 4; p[idx++] = bsize; p[idx++] = 0;
+	/* stride (key=4, Int=4, val=stride) */
+	p[idx++] = 4; p[idx++] = 0; p[idx++] = 4; p[idx++] = 4; p[idx++] = stride; p[idx++] = 0;
+	/* align (key=5, Int=4, val=16) */
+	p[idx++] = 5; p[idx++] = 0; p[idx++] = 4; p[idx++] = 4; p[idx++] = 16; p[idx++] = 0;
+	/* dataType (key=6, Choice Flags Int: (1<<MemFd | 1<<MemPtr) = 6) */
+	p[idx++] = 6; p[idx++] = 0; p[idx++] = 20; p[idx++] = 19;
+	p[idx++] = 4; p[idx++] = 0; p[idx++] = 4; p[idx++] = 4;
+	p[idx++] = 6; p[idx++] = 0;
+	p[0] = (uint32_t)((idx - 2) * 4);
+	return idx * 4;
+}
+
+struct sc_pw_ctx {
+	struct wm_server *server;
+	int slot;
+};
+
+static void sc_pw_state_changed(void *data, int old_state, int state, const char *error) {
+	(void)old_state; (void)error;
+	struct sc_pw_ctx *ctx = data;
+	struct wm_server *server = ctx->server;
+	int slot = ctx->slot;
+	if (slot < 0 || slot >= 8) return;
+	if (state >= 2 && server->sc_sessions[slot].pw_stream) {
+		uint32_t nid = p_pw_stream_get_node_id(server->sc_sessions[slot].pw_stream);
+		if (nid != 0 && nid != 0xffffffffu) {
+			__atomic_store_n(&server->sc_sessions[slot].pw_node_id, nid, __ATOMIC_RELEASE);
+			if (server->sc_notify_fd >= 0) {
+				uint64_t one = 1;
+				ssize_t ignored = write(server->sc_notify_fd, &one, sizeof(one));
+				(void)ignored;
+			}
+		}
+	}
+}
+
+static void sc_pw_param_changed(void *data, uint32_t id, const void *param) {
+	struct sc_pw_ctx *ctx = data;
+	struct wm_server *server = ctx->server;
+	int slot = ctx->slot;
+	if (slot < 0 || slot >= 8 || !param || id != 4) return;
+	uint8_t bpod[256];
+	spa_pod_build_buffers(bpod, server->sc_sessions[slot].w, server->sc_sessions[slot].h);
+	const void *params[1] = { bpod };
+	int r = p_pw_stream_update_params(server->sc_sessions[slot].pw_stream, params, 1);
+	wlr_log(WLR_INFO, "ScreenCast format negotiated (id=%u) buffers update_params=%d", id, r);
+}
+
+static const struct pw_stream_events_min sc_pw_events = {
+	.version = 2,
+	.state_changed = sc_pw_state_changed,
+	.param_changed = sc_pw_param_changed,
+};
+
+static bool ensure_pipewire_loaded(struct wm_server *server) {
+	if (server->pw_loop) return true;
+	void *dl = dlopen("libpipewire-0.3.so.0", RTLD_LAZY);
+	if (!dl) {
+		wlr_log(WLR_ERROR, "ScreenCast: failed to dlopen libpipewire-0.3.so.0: %s", dlerror());
+		return false;
+	}
+	p_pw_init = dlsym(dl, "pw_init");
+	p_pw_thread_loop_new = dlsym(dl, "pw_thread_loop_new");
+	p_pw_thread_loop_start = dlsym(dl, "pw_thread_loop_start");
+	p_pw_thread_loop_stop = dlsym(dl, "pw_thread_loop_stop");
+	p_pw_thread_loop_destroy = dlsym(dl, "pw_thread_loop_destroy");
+	p_pw_thread_loop_lock = dlsym(dl, "pw_thread_loop_lock");
+	p_pw_thread_loop_unlock = dlsym(dl, "pw_thread_loop_unlock");
+	p_pw_thread_loop_get_loop = dlsym(dl, "pw_thread_loop_get_loop");
+	p_pw_properties_new = dlsym(dl, "pw_properties_new");
+	p_pw_stream_new_simple = dlsym(dl, "pw_stream_new_simple");
+	p_pw_stream_connect = dlsym(dl, "pw_stream_connect");
+	p_pw_stream_update_params = dlsym(dl, "pw_stream_update_params");
+	p_pw_stream_get_node_id = dlsym(dl, "pw_stream_get_node_id");
+	p_pw_stream_dequeue_buffer = dlsym(dl, "pw_stream_dequeue_buffer");
+	p_pw_stream_queue_buffer = dlsym(dl, "pw_stream_queue_buffer");
+	p_pw_stream_trigger_process = dlsym(dl, "pw_stream_trigger_process");
+	p_pw_stream_destroy = dlsym(dl, "pw_stream_destroy");
+	if (!p_pw_init || !p_pw_thread_loop_new || !p_pw_thread_loop_start ||
+	    !p_pw_stream_new_simple || !p_pw_stream_connect || !p_pw_stream_get_node_id ||
+	    !p_pw_stream_dequeue_buffer || !p_pw_stream_queue_buffer || !p_pw_stream_destroy) {
+		dlclose(dl);
+		return false;
+	}
+	p_pw_init(NULL, NULL);
+	void *loop = p_pw_thread_loop_new("win-screencast", NULL);
+	if (!loop || p_pw_thread_loop_start(loop) < 0) {
+		if (loop && p_pw_thread_loop_destroy) p_pw_thread_loop_destroy(loop);
+		dlclose(dl);
+		return false;
+	}
+	server->pw_dl = dl;
+	server->pw_loop = loop;
+	return true;
+}
+
+static int handle_sc_notify(int fd, uint32_t mask, void *data) {
+	(void)mask;
+	struct wm_server *server = data;
+	uint64_t cnt = 0;
+	while (read(fd, &cnt, sizeof(cnt)) > 0) {}
+	for (int i = 0; i < 8; i++) {
+		if (!server->sc_sessions[i].active || server->sc_sessions[i].stream_added_emitted) continue;
+		uint32_t nid = __atomic_load_n(&server->sc_sessions[i].pw_node_id, __ATOMIC_ACQUIRE);
+		if (nid != 0 && server->tray_bus) {
+			server->sc_sessions[i].stream_added_emitted = true;
+			p_sd_bus_emit_signal(server->tray_bus, server->sc_sessions[i].stream_path,
+				"org.gnome.Mutter.ScreenCast.Stream", "PipeWireStreamAdded", "u", nid);
+			if (p_sd_bus_flush) p_sd_bus_flush(server->tray_bus);
+			wlr_log(WLR_INFO, "ScreenCast emitted PipeWireStreamAdded(%u) on %s",
+				nid, server->sc_sessions[i].stream_path);
+		}
+	}
+	return 0;
+}
+
+static void sc_stop_session(struct wm_server *server, int slot) {
+	if (slot < 0 || slot >= 8 || !server->sc_sessions[slot].active) return;
+	if (server->sc_sessions[slot].pw_stream && server->pw_loop) {
+		p_pw_thread_loop_lock(server->pw_loop);
+		p_pw_stream_destroy(server->sc_sessions[slot].pw_stream);
+		server->sc_sessions[slot].pw_stream = NULL;
+		p_pw_thread_loop_unlock(server->pw_loop);
+	}
+	if (server->tray_bus && server->sc_sessions[slot].session_path[0]) {
+		p_sd_bus_emit_signal(server->tray_bus, server->sc_sessions[slot].session_path,
+			"org.gnome.Mutter.ScreenCast.Session", "Closed", "");
+	}
+	memset(&server->sc_sessions[slot], 0, sizeof(server->sc_sessions[slot]));
+}
+
+static void output_commit_screencast(struct wm_output *output, struct wlr_buffer *buf) {
+	if (!output || !buf) return;
+	struct wm_server *server = output->server;
+	if (!server->pw_loop) return;
+	bool any = false;
+	for (int i = 0; i < 8; i++) {
+		if (server->sc_sessions[i].active && server->sc_sessions[i].started &&
+		    server->sc_sessions[i].output == output && server->sc_sessions[i].pw_stream &&
+		    __atomic_load_n(&server->sc_sessions[i].pw_node_id, __ATOMIC_ACQUIRE) != 0) {
+			any = true;
+			break;
+		}
+	}
+	if (!any) return;
+	static bool logged_once = false;
+	struct wlr_texture *tex = wlr_texture_from_buffer(server->renderer, buf);
+	if (!tex) {
+		if (!logged_once) {
+			wlr_log(WLR_ERROR, "ScreenCast: wlr_texture_from_buffer returned NULL");
+			logged_once = true;
+		}
+		return;
+	}
+
+	for (int i = 0; i < 8; i++) {
+		if (!server->sc_sessions[i].active || !server->sc_sessions[i].started ||
+		    server->sc_sessions[i].output != output || !server->sc_sessions[i].pw_stream) continue;
+		if (__atomic_load_n(&server->sc_sessions[i].pw_node_id, __ATOMIC_ACQUIRE) == 0) continue;
+
+		p_pw_thread_loop_lock(server->pw_loop);
+		struct pw_buffer_min *pw_buf = p_pw_stream_dequeue_buffer(server->sc_sessions[i].pw_stream);
+		if (pw_buf && pw_buf->buffer && pw_buf->buffer->n_datas > 0) {
+			struct pw_spa_data_min *d = &pw_buf->buffer->datas[0];
+			int w = server->sc_sessions[i].w;
+			int h = server->sc_sessions[i].h;
+			uint32_t stride = (uint32_t)(w * 4);
+			if (d->data && d->maxsize >= stride * (uint32_t)h) {
+				struct wlr_texture_read_pixels_options opts = {
+					.data = d->data,
+					.format = DRM_FORMAT_XRGB8888,
+					.stride = stride,
+				};
+				bool ok = wlr_texture_read_pixels(tex, &opts);
+				if (!ok) {
+					opts.format = DRM_FORMAT_ARGB8888;
+					ok = wlr_texture_read_pixels(tex, &opts);
+				}
+				if (ok) {
+					if (d->chunk) {
+						d->chunk->offset = 0;
+						d->chunk->size = stride * (uint32_t)h;
+						d->chunk->stride = (int32_t)stride;
+						d->chunk->flags = 0;
+					}
+					if (!logged_once) {
+						wlr_log(WLR_INFO, "ScreenCast: pushed first frame %dx%d", w, h);
+						logged_once = true;
+					}
+				} else if (!logged_once) {
+					wlr_log(WLR_ERROR, "ScreenCast: wlr_texture_read_pixels failed");
+					logged_once = true;
+				}
+			} else if (!logged_once) {
+				wlr_log(WLR_ERROR, "ScreenCast: bad pw buffer type=%u flags=%u fd=%lld data=%p maxsize=%u need=%u",
+					d->type, d->flags, (long long)d->fd, d->data, d->maxsize, stride * (uint32_t)h);
+				logged_once = true;
+			}
+			p_pw_stream_queue_buffer(server->sc_sessions[i].pw_stream, pw_buf);
+			if (p_pw_stream_trigger_process) p_pw_stream_trigger_process(server->sc_sessions[i].pw_stream);
+		} else if (!logged_once) {
+			wlr_log(WLR_INFO, "ScreenCast: pw_stream_dequeue_buffer returned NULL");
+		}
+		p_pw_thread_loop_unlock(server->pw_loop);
+	}
+	wlr_texture_destroy(tex);
+}
+
+static int mutter_display_config_cb(void *m, void *userdata, void *ret_error) {
+	(void)ret_error;
+	struct wm_server *server = userdata;
+	if (p_sd_bus_message_is_method_call(m, "org.freedesktop.DBus.Introspectable", "Introspect")) {
+		static const char *xml =
+			"<!DOCTYPE node PUBLIC \"-//freedesktop//DTD D-BUS Object Introspection 1.0//EN\" "
+			"\"http://www.freedesktop.org/standards/dbus/1.0/introspect.dtd\">"
+			"<node><interface name=\"org.gnome.Mutter.DisplayConfig\">"
+			"<method name=\"GetCurrentState\">"
+			"<arg name=\"serial\" type=\"u\" direction=\"out\"/>"
+			"<arg name=\"monitors\" type=\"a((ssss)a(siiddada{sv})a{sv})\" direction=\"out\"/>"
+			"<arg name=\"logical_monitors\" type=\"a(iiduba(ssss)a{sv})\" direction=\"out\"/>"
+			"<arg name=\"properties\" type=\"a{sv}\" direction=\"out\"/>"
+			"</method>"
+			"<property name=\"PowerSaveMode\" type=\"i\" access=\"read\"/>"
+			"<property name=\"ApplyMonitorsConfigAllowed\" type=\"b\" access=\"read\"/>"
+			"</interface></node>";
+		p_sd_bus_reply_method_return(m, "s", xml);
+		return 1;
+	}
+	if (p_sd_bus_message_is_method_call(m, "org.freedesktop.DBus.Properties", "GetAll")) {
+		void *reply = NULL;
+		p_sd_bus_message_new_method_return(m, &reply);
+		p_sd_bus_message_open_container(reply, 'a', "{sv}");
+		p_sd_bus_message_open_container(reply, 'e', "sv");
+		p_sd_bus_message_append_basic(reply, 's', "PowerSaveMode");
+		int32_t psm = 0;
+		p_sd_bus_message_open_container(reply, 'v', "i");
+		p_sd_bus_message_append_basic(reply, 'i', &psm);
+		p_sd_bus_message_close_container(reply);
+		p_sd_bus_message_close_container(reply);
+		p_sd_bus_message_open_container(reply, 'e', "sv");
+		p_sd_bus_message_append_basic(reply, 's', "ApplyMonitorsConfigAllowed");
+		int bval = 0;
+		p_sd_bus_message_open_container(reply, 'v', "b");
+		p_sd_bus_message_append_basic(reply, 'b', &bval);
+		p_sd_bus_message_close_container(reply);
+		p_sd_bus_message_close_container(reply);
+		p_sd_bus_message_close_container(reply);
+		p_sd_bus_send(server->tray_bus, reply, NULL);
+		p_sd_bus_message_unref(reply);
+		return 1;
+	}
+	if (p_sd_bus_message_is_method_call(m, "org.freedesktop.DBus.Properties", "Get")) {
+		const char *iface = NULL, *prop = NULL;
+		p_sd_bus_message_read_basic(m, 's', &iface);
+		p_sd_bus_message_read_basic(m, 's', &prop);
+		void *reply = NULL;
+		p_sd_bus_message_new_method_return(m, &reply);
+		if (prop && strcmp(prop, "ApplyMonitorsConfigAllowed") == 0) {
+			int bval = 0;
+			p_sd_bus_message_open_container(reply, 'v', "b");
+			p_sd_bus_message_append_basic(reply, 'b', &bval);
+			p_sd_bus_message_close_container(reply);
+		} else {
+			int32_t psm = 0;
+			p_sd_bus_message_open_container(reply, 'v', "i");
+			p_sd_bus_message_append_basic(reply, 'i', &psm);
+			p_sd_bus_message_close_container(reply);
+		}
+		p_sd_bus_send(server->tray_bus, reply, NULL);
+		p_sd_bus_message_unref(reply);
+		return 1;
+	}
+	if (p_sd_bus_message_is_method_call(m, "org.gnome.Mutter.DisplayConfig", "GetCurrentState")) {
+		wlr_log(WLR_INFO, "Mutter.DisplayConfig.GetCurrentState called");
+		void *reply = NULL;
+		p_sd_bus_message_new_method_return(m, &reply);
+		uint32_t serial = 1;
+		p_sd_bus_message_append_basic(reply, 'u', &serial);
+
+		/* monitors: a((ssss)a(siiddada{sv})a{sv}) */
+		p_sd_bus_message_open_container(reply, 'a', "((ssss)a(siiddada{sv})a{sv})");
+		struct wm_output *out;
+		wl_list_for_each(out, &server->outputs, link) {
+			struct wlr_output *wo = out->wlr_output;
+			const char *conn = wo->name ? wo->name : "WL-1";
+			const char *make = wo->make ? wo->make : "Generic";
+			const char *model = wo->model ? wo->model : "Display";
+			const char *ser = wo->serial ? wo->serial : "0";
+			p_sd_bus_message_open_container(reply, 'r', "(ssss)a(siiddada{sv})a{sv}");
+			p_sd_bus_message_open_container(reply, 'r', "ssss");
+			p_sd_bus_message_append_basic(reply, 's', conn);
+			p_sd_bus_message_append_basic(reply, 's', make);
+			p_sd_bus_message_append_basic(reply, 's', model);
+			p_sd_bus_message_append_basic(reply, 's', ser);
+			p_sd_bus_message_close_container(reply);
+
+			/* modes: a(siiddada{sv}) */
+			p_sd_bus_message_open_container(reply, 'a', "(siiddada{sv})");
+			int32_t mw = wo->width > 0 ? wo->width : 1920;
+			int32_t mh = wo->height > 0 ? wo->height : 1080;
+			double mhz = wo->refresh > 0 ? (wo->refresh / 1000.0) : 60.0;
+			double pscale = wo->scale > 0.0f ? (double)wo->scale : 1.0;
+			char mid[64];
+			snprintf(mid, sizeof(mid), "%dx%d@%.0f", mw, mh, mhz);
+			p_sd_bus_message_open_container(reply, 'r', "siiddada{sv}");
+			p_sd_bus_message_append_basic(reply, 's', mid);
+			p_sd_bus_message_append_basic(reply, 'i', &mw);
+			p_sd_bus_message_append_basic(reply, 'i', &mh);
+			p_sd_bus_message_append_basic(reply, 'd', &mhz);
+			p_sd_bus_message_append_basic(reply, 'd', &pscale);
+			p_sd_bus_message_open_container(reply, 'a', "d");
+			p_sd_bus_message_append_basic(reply, 'd', &pscale);
+			p_sd_bus_message_close_container(reply);
+			p_sd_bus_message_open_container(reply, 'a', "{sv}");
+			p_sd_bus_message_open_container(reply, 'e', "sv");
+			p_sd_bus_message_append_basic(reply, 's', "is-current");
+			int is_cur = 1;
+			p_sd_bus_message_open_container(reply, 'v', "b");
+			p_sd_bus_message_append_basic(reply, 'b', &is_cur);
+			p_sd_bus_message_close_container(reply);
+			p_sd_bus_message_close_container(reply);
+			p_sd_bus_message_close_container(reply);
+			p_sd_bus_message_close_container(reply);
+			p_sd_bus_message_close_container(reply);
+
+			/* monitor properties */
+			p_sd_bus_message_open_container(reply, 'a', "{sv}");
+			p_sd_bus_message_open_container(reply, 'e', "sv");
+			p_sd_bus_message_append_basic(reply, 's', "display-name");
+			p_sd_bus_message_open_container(reply, 'v', "s");
+			p_sd_bus_message_append_basic(reply, 's', conn);
+			p_sd_bus_message_close_container(reply);
+			p_sd_bus_message_close_container(reply);
+			p_sd_bus_message_close_container(reply);
+			p_sd_bus_message_close_container(reply);
+		}
+		p_sd_bus_message_close_container(reply);
+
+		/* logical_monitors: a(iiduba(ssss)a{sv}) */
+		p_sd_bus_message_open_container(reply, 'a', "(iiduba(ssss)a{sv})");
+		bool first_mon = true;
+		wl_list_for_each(out, &server->outputs, link) {
+			struct wlr_output *wo = out->wlr_output;
+			struct wlr_box ob;
+			wlr_output_layout_get_box(server->output_layout, wo, &ob);
+			int32_t lx = ob.x, ly = ob.y;
+			double lsc = wo->scale > 0.0f ? (double)wo->scale : 1.0;
+			uint32_t ltr = 0;
+			int is_prim = first_mon ? 1 : 0;
+			first_mon = false;
+			const char *conn = wo->name ? wo->name : "WL-1";
+			const char *make = wo->make ? wo->make : "Generic";
+			const char *model = wo->model ? wo->model : "Display";
+			const char *ser = wo->serial ? wo->serial : "0";
+			p_sd_bus_message_open_container(reply, 'r', "iiduba(ssss)a{sv}");
+			p_sd_bus_message_append_basic(reply, 'i', &lx);
+			p_sd_bus_message_append_basic(reply, 'i', &ly);
+			p_sd_bus_message_append_basic(reply, 'd', &lsc);
+			p_sd_bus_message_append_basic(reply, 'u', &ltr);
+			p_sd_bus_message_append_basic(reply, 'b', &is_prim);
+			p_sd_bus_message_open_container(reply, 'a', "(ssss)");
+			p_sd_bus_message_open_container(reply, 'r', "ssss");
+			p_sd_bus_message_append_basic(reply, 's', conn);
+			p_sd_bus_message_append_basic(reply, 's', make);
+			p_sd_bus_message_append_basic(reply, 's', model);
+			p_sd_bus_message_append_basic(reply, 's', ser);
+			p_sd_bus_message_close_container(reply);
+			p_sd_bus_message_close_container(reply);
+			p_sd_bus_message_open_container(reply, 'a', "{sv}");
+			p_sd_bus_message_close_container(reply);
+			p_sd_bus_message_close_container(reply);
+		}
+		p_sd_bus_message_close_container(reply);
+
+		/* properties */
+		p_sd_bus_message_open_container(reply, 'a', "{sv}");
+		p_sd_bus_message_close_container(reply);
+
+		p_sd_bus_send(server->tray_bus, reply, NULL);
+		p_sd_bus_message_unref(reply);
+		return 1;
+	}
+	return 0;
+}
+
+static int mutter_screencast_session_cb(void *m, void *userdata, void *ret_error) {
+	(void)ret_error;
+	struct sc_pw_ctx *ctx = userdata;
+	struct wm_server *server = ctx->server;
+	int slot = ctx->slot;
+	if (slot < 0 || slot >= 8 || !server->sc_sessions[slot].active) return 0;
+
+	if (p_sd_bus_message_is_method_call(m, "org.freedesktop.DBus.Introspectable", "Introspect")) {
+		static const char *xml =
+			"<!DOCTYPE node PUBLIC \"-//freedesktop//DTD D-BUS Object Introspection 1.0//EN\" "
+			"\"http://www.freedesktop.org/standards/dbus/1.0/introspect.dtd\">"
+			"<node><interface name=\"org.gnome.Mutter.ScreenCast.Session\">"
+			"<method name=\"Start\"/>"
+			"<method name=\"Stop\"/>"
+			"<method name=\"RecordMonitor\">"
+			"<arg name=\"connector\" type=\"s\" direction=\"in\"/>"
+			"<arg name=\"properties\" type=\"a{sv}\" direction=\"in\"/>"
+			"<arg name=\"stream_path\" type=\"o\" direction=\"out\"/>"
+			"</method>"
+			"<signal name=\"Closed\"/>"
+			"</interface></node>";
+		p_sd_bus_reply_method_return(m, "s", xml);
+		return 1;
+	}
+	if (p_sd_bus_message_is_method_call(m, "org.freedesktop.DBus.Properties", "GetAll")) {
+		void *reply = NULL;
+		p_sd_bus_message_new_method_return(m, &reply);
+		p_sd_bus_message_open_container(reply, 'a', "{sv}");
+		p_sd_bus_message_close_container(reply);
+		p_sd_bus_send(server->tray_bus, reply, NULL);
+		p_sd_bus_message_unref(reply);
+		return 1;
+	}
+	if (p_sd_bus_message_is_method_call(m, "org.gnome.Mutter.ScreenCast.Session", "RecordMonitor")) {
+		wlr_log(WLR_INFO, "Mutter.ScreenCast.Session.RecordMonitor called");
+		const char *conn = NULL;
+		p_sd_bus_message_read_basic(m, 's', &conn);
+		if (p_sd_bus_message_skip) p_sd_bus_message_skip(m, "a{sv}");
+		struct wm_output *target = NULL, *o;
+		wl_list_for_each(o, &server->outputs, link) {
+			if (!conn || !conn[0] || (o->wlr_output->name && strcmp(o->wlr_output->name, conn) == 0)) {
+				target = o;
+				break;
+			}
+		}
+		if (!target && !wl_list_empty(&server->outputs)) {
+			target = wl_container_of(server->outputs.next, target, link);
+		}
+		server->sc_sessions[slot].output = target;
+		if (target) {
+			snprintf(server->sc_sessions[slot].connector, sizeof(server->sc_sessions[slot].connector),
+				"%s", target->wlr_output->name ? target->wlr_output->name : "WL-1");
+			server->sc_sessions[slot].w = target->wlr_output->width > 0 ? target->wlr_output->width : 1920;
+			server->sc_sessions[slot].h = target->wlr_output->height > 0 ? target->wlr_output->height : 1080;
+		}
+		p_sd_bus_reply_method_return(m, "o", server->sc_sessions[slot].stream_path);
+		return 1;
+	}
+	if (p_sd_bus_message_is_method_call(m, "org.gnome.Mutter.ScreenCast.Session", "Start")) {
+		p_sd_bus_reply_method_return(m, "");
+		if (!server->sc_sessions[slot].started && server->sc_sessions[slot].output &&
+		    ensure_pipewire_loaded(server)) {
+			server->sc_sessions[slot].started = true;
+			p_pw_thread_loop_lock(server->pw_loop);
+			void *props = p_pw_properties_new(
+				"media.type", "Video",
+				"media.category", "Capture",
+				"media.role", "Screen",
+				NULL);
+			void *stream = p_pw_stream_new_simple(
+				p_pw_thread_loop_get_loop(server->pw_loop),
+				"win-screencast",
+				props,
+				&sc_pw_events,
+				ctx);
+			if (stream) {
+				server->sc_sessions[slot].pw_stream = stream;
+				uint8_t fpod[256], bpod[256];
+				spa_pod_build_format(fpod, server->sc_sessions[slot].w, server->sc_sessions[slot].h);
+				spa_pod_build_buffers(bpod, server->sc_sessions[slot].w, server->sc_sessions[slot].h);
+				const void *params[2] = { fpod, bpod };
+				p_pw_stream_connect(stream, 1 /* OUTPUT */, 0xffffffffu /* ANY */,
+					(1 << 2) | (1 << 3) /* MAP_BUFFERS | DRIVER */, params, 2);
+			}
+			p_pw_thread_loop_unlock(server->pw_loop);
+			wlr_output_schedule_frame(server->sc_sessions[slot].output->wlr_output);
+		}
+		return 1;
+	}
+	if (p_sd_bus_message_is_method_call(m, "org.gnome.Mutter.ScreenCast.Session", "Stop")) {
+		p_sd_bus_reply_method_return(m, "");
+		sc_stop_session(server, slot);
+		return 1;
+	}
+	return 0;
+}
+
+static int mutter_screencast_stream_cb(void *m, void *userdata, void *ret_error) {
+	(void)ret_error;
+	struct sc_pw_ctx *ctx = userdata;
+	struct wm_server *server = ctx->server;
+	int slot = ctx->slot;
+	if (slot < 0 || slot >= 8 || !server->sc_sessions[slot].active) return 0;
+
+	if (p_sd_bus_message_is_method_call(m, "org.freedesktop.DBus.Introspectable", "Introspect")) {
+		static const char *xml =
+			"<!DOCTYPE node PUBLIC \"-//freedesktop//DTD D-BUS Object Introspection 1.0//EN\" "
+			"\"http://www.freedesktop.org/standards/dbus/1.0/introspect.dtd\">"
+			"<node><interface name=\"org.gnome.Mutter.ScreenCast.Stream\">"
+			"<method name=\"Start\"/>"
+			"<method name=\"Stop\"/>"
+			"<signal name=\"PipeWireStreamAdded\"><arg name=\"node_id\" type=\"u\"/></signal>"
+			"<property name=\"Parameters\" type=\"a{sv}\" access=\"read\"/>"
+			"</interface></node>";
+		p_sd_bus_reply_method_return(m, "s", xml);
+		return 1;
+	}
+	if (p_sd_bus_message_is_method_call(m, "org.gnome.Mutter.ScreenCast.Stream", "Start")) {
+		p_sd_bus_reply_method_return(m, "");
+		return 1;
+	}
+	if (p_sd_bus_message_is_method_call(m, "org.gnome.Mutter.ScreenCast.Stream", "Stop")) {
+		p_sd_bus_reply_method_return(m, "");
+		sc_stop_session(server, slot);
+		return 1;
+	}
+	if (p_sd_bus_message_is_method_call(m, "org.freedesktop.DBus.Properties", "Get") ||
+	    p_sd_bus_message_is_method_call(m, "org.freedesktop.DBus.Properties", "GetAll")) {
+		void *reply = NULL;
+		p_sd_bus_message_new_method_return(m, &reply);
+		if (p_sd_bus_message_is_method_call(m, "org.freedesktop.DBus.Properties", "Get")) {
+			p_sd_bus_message_open_container(reply, 'v', "a{sv}");
+			p_sd_bus_message_open_container(reply, 'a', "{sv}");
+			p_sd_bus_message_close_container(reply);
+			p_sd_bus_message_close_container(reply);
+		} else {
+			p_sd_bus_message_open_container(reply, 'a', "{sv}");
+			p_sd_bus_message_close_container(reply);
+		}
+		p_sd_bus_send(server->tray_bus, reply, NULL);
+		p_sd_bus_message_unref(reply);
+		return 1;
+	}
+	return 0;
+}
+
+static struct sc_pw_ctx sc_pw_contexts[8];
+
+static int mutter_screencast_cb(void *m, void *userdata, void *ret_error) {
+	(void)ret_error;
+	struct wm_server *server = userdata;
+	if (p_sd_bus_message_is_method_call(m, "org.freedesktop.DBus.Introspectable", "Introspect")) {
+		static const char *xml =
+			"<!DOCTYPE node PUBLIC \"-//freedesktop//DTD D-BUS Object Introspection 1.0//EN\" "
+			"\"http://www.freedesktop.org/standards/dbus/1.0/introspect.dtd\">"
+			"<node><interface name=\"org.gnome.Mutter.ScreenCast\">"
+			"<method name=\"CreateSession\">"
+			"<arg name=\"properties\" type=\"a{sv}\" direction=\"in\"/>"
+			"<arg name=\"session_path\" type=\"o\" direction=\"out\"/>"
+			"</method>"
+			"<property name=\"Version\" type=\"i\" access=\"read\"/>"
+			"</interface></node>";
+		p_sd_bus_reply_method_return(m, "s", xml);
+		return 1;
+	}
+	if (p_sd_bus_message_is_method_call(m, "org.freedesktop.DBus.Properties", "GetAll")) {
+		void *reply = NULL;
+		p_sd_bus_message_new_method_return(m, &reply);
+		p_sd_bus_message_open_container(reply, 'a', "{sv}");
+		p_sd_bus_message_open_container(reply, 'e', "sv");
+		p_sd_bus_message_append_basic(reply, 's', "Version");
+		int32_t ver = 4;
+		p_sd_bus_message_open_container(reply, 'v', "i");
+		p_sd_bus_message_append_basic(reply, 'i', &ver);
+		p_sd_bus_message_close_container(reply);
+		p_sd_bus_message_close_container(reply);
+		p_sd_bus_message_close_container(reply);
+		p_sd_bus_send(server->tray_bus, reply, NULL);
+		p_sd_bus_message_unref(reply);
+		return 1;
+	}
+	if (p_sd_bus_message_is_method_call(m, "org.freedesktop.DBus.Properties", "Get")) {
+		void *reply = NULL;
+		p_sd_bus_message_new_method_return(m, &reply);
+		int32_t ver = 4;
+		p_sd_bus_message_open_container(reply, 'v', "i");
+		p_sd_bus_message_append_basic(reply, 'i', &ver);
+		p_sd_bus_message_close_container(reply);
+		p_sd_bus_send(server->tray_bus, reply, NULL);
+		p_sd_bus_message_unref(reply);
+		return 1;
+	}
+	if (p_sd_bus_message_is_method_call(m, "org.gnome.Mutter.ScreenCast", "CreateSession")) {
+		wlr_log(WLR_INFO, "Mutter.ScreenCast.CreateSession called");
+		if (p_sd_bus_message_skip) p_sd_bus_message_skip(m, "a{sv}");
+		int slot = -1;
+		for (int i = 0; i < 8; i++) {
+			if (!server->sc_sessions[i].active) { slot = i; break; }
+		}
+		if (slot < 0) return 0;
+		uint32_t sid = ++server->sc_next_id;
+		memset(&server->sc_sessions[slot], 0, sizeof(server->sc_sessions[slot]));
+		server->sc_sessions[slot].active = true;
+		server->sc_sessions[slot].id = sid;
+		snprintf(server->sc_sessions[slot].session_path, sizeof(server->sc_sessions[slot].session_path),
+			"/org/gnome/Mutter/ScreenCast/Session/u%u", sid);
+		snprintf(server->sc_sessions[slot].stream_path, sizeof(server->sc_sessions[slot].stream_path),
+			"/org/gnome/Mutter/ScreenCast/Stream/u%u", sid);
+		sc_pw_contexts[slot].server = server;
+		sc_pw_contexts[slot].slot = slot;
+		p_sd_bus_add_object(server->tray_bus, NULL,
+			server->sc_sessions[slot].session_path, mutter_screencast_session_cb, &sc_pw_contexts[slot]);
+		p_sd_bus_add_object(server->tray_bus, NULL,
+			server->sc_sessions[slot].stream_path, mutter_screencast_stream_cb, &sc_pw_contexts[slot]);
+		p_sd_bus_reply_method_return(m, "o", server->sc_sessions[slot].session_path);
+		return 1;
+	}
+	return 0;
+}
+
 static void init_tray_watcher(struct wm_server *server) {
 	void *dl = dlopen("libelogind.so.0", RTLD_LAZY);
 	if (!dl) dl = dlopen("libsystemd.so.0", RTLD_LAZY);
@@ -7350,6 +8234,16 @@ static void init_tray_watcher(struct wm_server *server) {
 	p_sd_bus_add_object(bus, NULL, "/org/freedesktop/Notifications", notif_dbus_cb, server);
 	int nret = p_sd_bus_request_name(bus, "org.freedesktop.Notifications", 3);
 	wlr_log(WLR_INFO, "org.freedesktop.Notifications request_name=%d", nret);
+	p_sd_bus_add_object(bus, NULL, "/org/gnome/Mutter/DisplayConfig", mutter_display_config_cb, server);
+	p_sd_bus_request_name(bus, "org.gnome.Mutter.DisplayConfig", 0);
+	p_sd_bus_add_object(bus, NULL, "/org/gnome/Mutter/ScreenCast", mutter_screencast_cb, server);
+	p_sd_bus_request_name(bus, "org.gnome.Mutter.ScreenCast", 0);
+	server->sc_notify_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+	if (server->sc_notify_fd >= 0) {
+		server->sc_notify_source = wl_event_loop_add_fd(
+			wl_display_get_event_loop(server->wl_display),
+			server->sc_notify_fd, WL_EVENT_READABLE, handle_sc_notify, server);
+	}
 	int fd = p_sd_bus_get_fd(bus);
 	if (fd >= 0) {
 		server->tray_source = wl_event_loop_add_fd(
@@ -7883,7 +8777,16 @@ static void focus_monitor_direction(struct wm_server *server, int dir) {
 			return;
 		}
 	}
-	wlr_seat_keyboard_notify_clear_focus(server->seat);
+	{
+		struct wm_toplevel *at;
+		wl_list_for_each(at, &server->toplevels, link) {
+			if (at->active) {
+				if (at->xdg_toplevel) wlr_xdg_toplevel_set_activated(at->xdg_toplevel, false);
+				set_toplevel_deco_active(at, false);
+			}
+		}
+		wlr_seat_keyboard_notify_clear_focus(server->seat);
+	}
 }
 
 static void move_focused_to_monitor(struct wm_server *server, int dir) {
@@ -7899,6 +8802,10 @@ static void move_focused_to_monitor(struct wm_server *server, int dir) {
 	int nx = tb.x + TILING_GAP;
 	int ny = tb.y + TILING_GAP;
 	wlr_scene_subsurface_tree_set_clip(&t->content_tree->node, NULL);
+	if (!wl_list_empty(&t->content_tree->children)) {
+		struct wlr_scene_node *sn = wl_container_of(t->content_tree->children.next, sn, link);
+		wlr_scene_subsurface_tree_set_clip(sn, NULL);
+	}
 	update_toplevel_decorations(t);
 	if (!target->tiling_mode) {
 		nx = tb.x + (tb.width - t->frame_w) / 2;
@@ -8727,11 +9634,25 @@ static void output_request_state(struct wl_listener *listener, void *data) {
 	layout_tiling(output->server, focused_wm_toplevel(output->server));
 }
 
+static void output_commit_cb(struct wl_listener *listener, void *data) {
+	struct wm_output *output = wl_container_of(listener, output, commit);
+	const struct wlr_output_event_commit *event = data;
+	if (event && event->state && event->state->buffer) {
+		output_commit_screencast(output, event->state->buffer);
+	}
+}
+
 static void output_destroy(struct wl_listener *listener, void *data) {
 	(void)data;
 	struct wm_output *output = wl_container_of(listener, output, destroy);
 	struct wm_server *server = output->server;
+	for (int i = 0; i < 8; i++) {
+		if (server->sc_sessions[i].active && server->sc_sessions[i].output == output) {
+			sc_stop_session(server, i);
+		}
+	}
 	wl_list_remove(&output->frame.link);
+	wl_list_remove(&output->commit.link);
 	wl_list_remove(&output->request_state.link);
 	wl_list_remove(&output->destroy.link);
 	if (output->warmth_rect) wlr_scene_node_destroy(&output->warmth_rect->node);
@@ -8821,6 +9742,8 @@ static void server_new_output(struct wl_listener *listener, void *data) {
 
 	output->frame.notify = output_frame;
 	wl_signal_add(&wlr_output->events.frame, &output->frame);
+	output->commit.notify = output_commit_cb;
+	wl_signal_add(&wlr_output->events.commit, &output->commit);
 	output->request_state.notify = output_request_state;
 	wl_signal_add(&wlr_output->events.request_state, &output->request_state);
 	output->destroy.notify = output_destroy;
@@ -8983,6 +9906,12 @@ static void xdg_toplevel_map(struct wl_listener *listener, void *data) {
 		toplevel->anim_x = toplevel->target_x;
 		toplevel->anim_y = toplevel->target_y;
 		toplevel->animating_pos = false;
+		struct wm_output *tout = output_for_toplevel(toplevel);
+		if (tout) {
+			struct wlr_box ob;
+			effective_output_box(server, tout, &ob);
+			clip_toplevel_to_output(toplevel, tout, &ob);
+		}
 	}
 	server->last_hover_toplevel = toplevel;
 	if (toplevel->pending_fullscreen || toplevel->xdg_toplevel->requested.fullscreen) {
@@ -8996,6 +9925,10 @@ static void xdg_toplevel_map(struct wl_listener *listener, void *data) {
 				toplevel->maximized = true;
 				wlr_xdg_toplevel_set_fullscreen(toplevel->xdg_toplevel, true);
 				wlr_scene_subsurface_tree_set_clip(&toplevel->content_tree->node, NULL);
+				if (!wl_list_empty(&toplevel->content_tree->children)) {
+					struct wlr_scene_node *sn = wl_container_of(toplevel->content_tree->children.next, sn, link);
+					wlr_scene_subsurface_tree_set_clip(sn, NULL);
+				}
 				wlr_scene_node_set_enabled(&toplevel->content_tree->node, true);
 				wlr_scene_node_set_enabled(&toplevel->scene_tree->node, true);
 				wlr_scene_node_raise_to_top(&toplevel->scene_tree->node);
@@ -9034,7 +9967,16 @@ static void xdg_toplevel_unmap(struct wl_listener *listener, void *data) {
 
 	if (server->seat->keyboard_state.focused_surface ==
 	    toplevel->xdg_toplevel->base->surface) {
+		{
+		struct wm_toplevel *at;
+		wl_list_for_each(at, &server->toplevels, link) {
+			if (at->active) {
+				if (at->xdg_toplevel) wlr_xdg_toplevel_set_activated(at->xdg_toplevel, false);
+				set_toplevel_deco_active(at, false);
+			}
+		}
 		wlr_seat_keyboard_notify_clear_focus(server->seat);
+	}
 		struct wm_toplevel *next;
 		wl_list_for_each(next, &server->toplevels, link) {
 			if (!next->minimized) {
@@ -9066,13 +10008,7 @@ static void xdg_toplevel_commit(struct wl_listener *listener, void *data) {
 		int sh = (int)llround((geo.height > 0 ? geo.height : 400) * sc);
 		toplevel->frame_w = sw;
 		toplevel->frame_h = sh;
-		int child_x = 0, child_y = 0;
-		if (!wl_list_empty(&toplevel->content_tree->children)) {
-			struct wlr_scene_node *ch = wl_container_of(toplevel->content_tree->children.next, ch, link);
-			child_x = ch->x;
-			child_y = ch->y;
-		}
-		wlr_scene_node_set_position(&toplevel->content_tree->node, -child_x - (int)llround(geo.x * sc), -child_y - (int)llround(geo.y * sc));
+		wlr_scene_node_set_position(&toplevel->content_tree->node, 0, 0);
 		wlr_scene_rect_set_size(toplevel->border_top, sw > 0 ? sw : 1, 1);
 		wlr_scene_node_set_position(&toplevel->border_bottom->node, 0, sh > 1 ? sh - 1 : 0);
 		wlr_scene_rect_set_size(toplevel->border_bottom, sw > 0 ? sw : 1, 1);
@@ -9087,6 +10023,17 @@ static void xdg_toplevel_commit(struct wl_listener *listener, void *data) {
 			wlr_scene_node_set_position(&toplevel->scene_tree->node, new_x, new_y);
 		}
 		bool size_changed = (abs(prev_fw - sw) > 2 || abs(prev_fh - sh) > 2);
+		wlr_scene_subsurface_tree_set_clip(&toplevel->content_tree->node, NULL);
+		if (!wl_list_empty(&toplevel->content_tree->children)) {
+			struct wlr_scene_node *sn = wl_container_of(toplevel->content_tree->children.next, sn, link);
+			struct wlr_box ov_clip = {
+				.x = geo.x,
+				.y = geo.y,
+				.width = geo.width > 0 ? geo.width : 1,
+				.height = geo.height > 0 ? geo.height : 1,
+			};
+			wlr_scene_subsurface_tree_set_clip(sn, &ov_clip);
+		}
 		apply_overview_scale(toplevel, sc);
 		apply_toplevel_opacity(toplevel);
 		if (size_changed) layout_overview(server);
@@ -9117,8 +10064,18 @@ static void xdg_toplevel_commit(struct wl_listener *listener, void *data) {
 	int expected_fh = (geo.height > 0 ? geo.height : 400) + tbh + bpx;
 	if (toplevel->frame_w != expected_fw || toplevel->frame_h != expected_fh) {
 		update_toplevel_decorations(toplevel);
+		if (toplevel_is_tiled(toplevel)) {
+			struct wm_output *tout = output_for_toplevel(toplevel);
+			if (tout) {
+				struct wlr_box ob;
+				effective_output_box(server, tout, &ob);
+				clip_toplevel_to_output(toplevel, tout, &ob);
+			}
+		}
 		apply_toplevel_opacity(toplevel);
-	} else if (toplevel->rule_opacity >= 0.05f ||
+	} else if (toplevel->animating_alpha ||
+	           toplevel->anim_alpha < 0.999 ||
+	           toplevel->rule_opacity >= 0.05f ||
 	           server->cfg.window_opacity < 0.999f ||
 	           server->cfg.inactive_opacity < 0.999f) {
 		apply_toplevel_content_opacity(toplevel);
@@ -9225,6 +10182,10 @@ static void xdg_toplevel_request_fullscreen(
 		toplevel->maximized = true;
 		wlr_xdg_toplevel_set_fullscreen(toplevel->xdg_toplevel, true);
 		wlr_scene_subsurface_tree_set_clip(&toplevel->content_tree->node, NULL);
+		if (!wl_list_empty(&toplevel->content_tree->children)) {
+			struct wlr_scene_node *sn = wl_container_of(toplevel->content_tree->children.next, sn, link);
+			wlr_scene_subsurface_tree_set_clip(sn, NULL);
+		}
 		wlr_scene_node_set_enabled(&toplevel->content_tree->node, true);
 		wlr_scene_node_set_enabled(&toplevel->scene_tree->node, true);
 		wlr_scene_node_raise_to_top(&toplevel->scene_tree->node);
@@ -9280,6 +10241,8 @@ static void server_new_xdg_toplevel(struct wl_listener *listener, void *data) {
 	toplevel->server = server;
 	toplevel->xdg_toplevel = xdg_toplevel;
 	toplevel->anim_alpha = 1.0;
+	toplevel->cur_opacity = 1.0;
+	toplevel->target_opacity = 1.0;
 
 	toplevel->scene_tree = wlr_scene_tree_create(&server->scene->tree);
 	toplevel->scene_tree->node.data = toplevel;
@@ -9457,6 +10420,7 @@ int main(int argc, char *argv[]) {
 
 	struct wm_server server = {0};
 	server.notify_fd = -1;
+	server.sc_notify_fd = -1;
 	server.bar_vol = -1;
 	server.test_mode = test_mode;
 
@@ -9528,6 +10492,10 @@ int main(int argc, char *argv[]) {
 	wlr_compositor_create(server.wl_display, 5, server.renderer);
 	if (wlr_renderer_get_texture_formats(server.renderer, WLR_BUFFER_CAP_DMABUF) != NULL) {
 		wlr_linux_dmabuf_v1_create_with_renderer(server.wl_display, 4, server.renderer);
+		int drm_fd = wlr_backend_get_drm_fd(server.backend);
+		if (drm_fd >= 0) {
+			wlr_linux_drm_syncobj_manager_v1_create(server.wl_display, 1, drm_fd);
+		}
 	}
 	wlr_subcompositor_create(server.wl_display);
 	wlr_data_device_manager_create(server.wl_display);
@@ -9653,8 +10621,51 @@ int main(int argc, char *argv[]) {
 
 	setenv("WAYLAND_DISPLAY", socket, 1);
 	setenv("XDG_SESSION_TYPE", "wayland", 1);
-	setenv("XDG_CURRENT_DESKTOP", "win", 0);
+	setenv("XDG_CURRENT_DESKTOP", "win:GNOME:wlroots", 1);
 	start_xwayland_satellite(&server);
+	{
+		const char *home = getenv("HOME");
+		if (home && home[0]) {
+			char pdir1[512], pdir2[512], pconf[512];
+			snprintf(pdir1, sizeof(pdir1), "%s/.config", home);
+			snprintf(pdir2, sizeof(pdir2), "%s/.config/xdg-desktop-portal", home);
+			snprintf(pconf, sizeof(pconf), "%s/.config/xdg-desktop-portal/win-portals.conf", home);
+			mkdir(pdir1, 0755);
+			mkdir(pdir2, 0755);
+			FILE *pf = fopen(pconf, "w");
+			if (pf) {
+				fprintf(pf,
+					"[preferred]\n"
+					"default=gnome;gtk;\n"
+					"org.freedesktop.impl.portal.Access=gtk;\n"
+					"org.freedesktop.impl.portal.Notification=gtk;\n"
+					"org.freedesktop.impl.portal.ScreenCast=gnome;\n"
+					"org.freedesktop.impl.portal.Screenshot=gnome;wlr;\n");
+				fclose(pf);
+			}
+		}
+		pid_t env_pid = fork();
+		if (env_pid == 0) {
+			struct sigaction dfl = {0};
+			dfl.sa_handler = SIG_DFL;
+			sigaction(SIGCHLD, &dfl, NULL);
+			if (test_mode) {
+				execl("/bin/sh", "sh", "-c",
+					"dbus-update-activation-environment --systemd WAYLAND_DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE DISPLAY 2>/dev/null || "
+					"dbus-update-activation-environment WAYLAND_DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE DISPLAY 2>/dev/null",
+					(char *)NULL);
+			} else {
+				execl("/bin/sh", "sh", "-c",
+					"(dbus-update-activation-environment --systemd WAYLAND_DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE DISPLAY 2>/dev/null || "
+					"dbus-update-activation-environment WAYLAND_DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE DISPLAY 2>/dev/null); "
+					"pkill -f '/xdg-desktop-portal' 2>/dev/null || true",
+					(char *)NULL);
+			}
+			_exit(127);
+		} else if (env_pid > 0) {
+			waitpid(env_pid, NULL, 0);
+		}
+	}
 	init_tray_watcher(&server);
 	for (int i = 0; i < server.cfg.autostart_count; i++) {
 		spawn_command_async(&server, server.cfg.autostart[i]);
@@ -9684,6 +10695,14 @@ int main(int argc, char *argv[]) {
 		if (server.apps[i].icon_buf) wlr_buffer_drop(server.apps[i].icon_buf);
 	}
 	if (server.xwayland_pid > 0) kill(server.xwayland_pid, SIGTERM);
+	for (int i = 0; i < 8; i++) sc_stop_session(&server, i);
+	if (server.pw_loop && p_pw_thread_loop_stop) {
+		p_pw_thread_loop_stop(server.pw_loop);
+		p_pw_thread_loop_destroy(server.pw_loop);
+	}
+	if (server.pw_dl) dlclose(server.pw_dl);
+	if (server.sc_notify_source) wl_event_source_remove(server.sc_notify_source);
+	if (server.sc_notify_fd >= 0) close(server.sc_notify_fd);
 	if (server.tray_source) wl_event_source_remove(server.tray_source);
 	for (int i = 0; i < server.tray_count; i++) {
 		if (server.tray_items[i].icon_buf) wlr_buffer_drop(server.tray_items[i].icon_buf);
@@ -9703,6 +10722,11 @@ int main(int argc, char *argv[]) {
 	wl_display_destroy_clients(server.wl_display);
 	wlr_scene_node_destroy(&server.scene->tree.node);
 	wlr_xcursor_manager_destroy(server.cursor_mgr);
+	wl_list_remove(&server.cursor_motion.link);
+	wl_list_remove(&server.cursor_motion_absolute.link);
+	wl_list_remove(&server.cursor_button.link);
+	wl_list_remove(&server.cursor_axis.link);
+	wl_list_remove(&server.cursor_frame.link);
 	wlr_cursor_destroy(server.cursor);
 	wlr_allocator_destroy(server.allocator);
 	wlr_renderer_destroy(server.renderer);
