@@ -286,6 +286,7 @@ struct wm_task {
 	char cmd[512];
 	char *payload;
 	int arg_int;
+	int arg_h;
 	bool arg_bool;
 	struct wm_task *next;
 };
@@ -699,6 +700,11 @@ struct wm_output {
 	struct wlr_scene_rect *ov_bg_rect;
 	struct wlr_scene_rect *ov_ws_bdr_rect;
 	struct wlr_scene_rect *ov_ws_bg_rects[MAX_WORKSPACES];
+	bool ss_freeze_pending;
+	struct wlr_scene_buffer *ss_freeze_node;
+	uint8_t *ss_freeze_raw;
+	int ss_freeze_w;
+	int ss_freeze_h;
 };
 
 struct wm_toplevel {
@@ -1865,6 +1871,45 @@ static void layout_overview(struct wm_server *server);
 
 static int64_t monotonic_ms(void);
 
+#ifdef HAVE_LIBPNG
+static bool write_bgra_png(const char *out_path, const uint8_t *bgra, int cw, int ch) {
+	if (!out_path || !out_path[0] || !bgra || cw <= 0 || ch <= 0) return false;
+	FILE *pf = fopen(out_path, "wb");
+	if (!pf) return false;
+	png_structp png = png_create_write_struct(PNG_LIBPNG_VER_STRING, NULL, NULL, NULL);
+	png_infop info = png ? png_create_info_struct(png) : NULL;
+	uint8_t * volatile row_rgb = NULL;
+	volatile bool ok = false;
+	if (png && info && setjmp(png_jmpbuf(png)) == 0) {
+		png_init_io(png, pf);
+		png_set_IHDR(png, info, (png_uint_32)cw, (png_uint_32)ch, 8,
+			PNG_COLOR_TYPE_RGB, PNG_INTERLACE_NONE,
+			PNG_COMPRESSION_TYPE_DEFAULT, PNG_FILTER_TYPE_DEFAULT);
+		png_write_info(png, info);
+		row_rgb = malloc((size_t)cw * 3);
+		if (row_rgb) {
+			for (int y = 0; y < ch; y++) {
+				const uint8_t *src = bgra + (size_t)y * (size_t)cw * 4;
+				uint8_t *dst = row_rgb;
+				for (int x = 0; x < cw; x++) {
+					dst[x * 3 + 0] = src[x * 4 + 2];
+					dst[x * 3 + 1] = src[x * 4 + 1];
+					dst[x * 3 + 2] = src[x * 4 + 0];
+				}
+				png_write_row(png, dst);
+			}
+			png_write_end(png, NULL);
+			ok = true;
+		}
+	}
+	free(row_rgb);
+	if (png) png_destroy_write_struct(&png, info ? &info : NULL);
+	fclose(pf);
+	if (!ok) unlink(out_path);
+	return ok;
+}
+#endif
+
 static void *worker_thread_main(void *arg) {
 	struct wm_server *server = arg;
 	for (;;) {
@@ -2464,9 +2509,6 @@ static void *worker_thread_main(void *arg) {
 				}
 			}
 		} else if (task->type == TASK_SCREENSHOT_AREA) {
-			usleep(60000);
-			char geom[64];
-			snprintf(geom, sizeof(geom), "%.63s", task->cmd);
 			char out_path[640] = "";
 			if (task->arg_bool) {
 				snprintf(out_path, sizeof(out_path), "/tmp/win-ss-%d.png", (int)getpid());
@@ -2486,7 +2528,20 @@ static void *worker_thread_main(void *arg) {
 					snprintf(out_path, sizeof(out_path), "%s/sc-%s.png", dir2, ts);
 				}
 			}
-			if (out_path[0]) {
+			bool ss_ok = false;
+#ifdef HAVE_LIBPNG
+			if (task->payload && task->arg_int > 0 && task->arg_h > 0 && out_path[0]) {
+				ss_ok = write_bgra_png(out_path, (const uint8_t *)task->payload, task->arg_int, task->arg_h);
+			}
+#endif
+			if (task->payload) {
+				free(task->payload);
+				task->payload = NULL;
+			}
+			if (!ss_ok && out_path[0]) {
+				usleep(60000);
+				char geom[64];
+				snprintf(geom, sizeof(geom), "%.63s", task->cmd);
 				pid_t gpid = fork();
 				if (gpid == 0) {
 					struct sigaction dfl = {0};
@@ -2498,39 +2553,40 @@ static void *worker_thread_main(void *arg) {
 				if (gpid > 0) {
 					int st = 0;
 					waitpid(gpid, &st, 0);
-					if (WIFEXITED(st) && WEXITSTATUS(st) == 0) {
-						if (task->arg_bool) {
-							pid_t cpid = fork();
-							if (cpid == 0) {
-								struct sigaction dfl = {0};
-								dfl.sa_handler = SIG_DFL;
-								sigaction(SIGCHLD, &dfl, NULL);
-								setsid();
-								int in_fd = open(out_path, O_RDONLY);
-								unlink(out_path);
-								int devnull = open("/dev/null", O_RDWR);
-								if (in_fd >= 0) { dup2(in_fd, STDIN_FILENO); if (in_fd > 2) close(in_fd); }
-								else if (devnull >= 0) { dup2(devnull, STDIN_FILENO); }
-								if (devnull >= 0) {
-									dup2(devnull, STDOUT_FILENO);
-									dup2(devnull, STDERR_FILENO);
-									if (devnull > 2) close(devnull);
-								}
-								execlp("wl-copy", "wl-copy", "-t", "image/png", (char *)NULL);
-								_exit(127);
-							}
-							if (cpid < 0) unlink(out_path);
-						}
-						pthread_mutex_lock(&server->cc_mutex);
-						server->ss_area_clip = task->arg_bool;
-						snprintf(server->ss_area_path, sizeof(server->ss_area_path), "%s", out_path);
-						pthread_mutex_unlock(&server->cc_mutex);
-						__atomic_store_n(&server->ss_area_done, true, __ATOMIC_RELEASE);
-						uint64_t one = 1;
-						ssize_t wr = write(server->notify_fd, &one, sizeof(one));
-						(void)wr;
-					}
+					if (WIFEXITED(st) && WEXITSTATUS(st) == 0) ss_ok = true;
 				}
+			}
+			if (ss_ok && out_path[0]) {
+				if (task->arg_bool) {
+					pid_t cpid = fork();
+					if (cpid == 0) {
+						struct sigaction dfl = {0};
+						dfl.sa_handler = SIG_DFL;
+						sigaction(SIGCHLD, &dfl, NULL);
+						setsid();
+						int in_fd = open(out_path, O_RDONLY);
+						unlink(out_path);
+						int devnull = open("/dev/null", O_RDWR);
+						if (in_fd >= 0) { dup2(in_fd, STDIN_FILENO); if (in_fd > 2) close(in_fd); }
+						else if (devnull >= 0) { dup2(devnull, STDIN_FILENO); }
+						if (devnull >= 0) {
+							dup2(devnull, STDOUT_FILENO);
+							dup2(devnull, STDERR_FILENO);
+							if (devnull > 2) close(devnull);
+						}
+						execlp("wl-copy", "wl-copy", "-t", "image/png", (char *)NULL);
+						_exit(127);
+					}
+					if (cpid < 0) unlink(out_path);
+				}
+				pthread_mutex_lock(&server->cc_mutex);
+				server->ss_area_clip = task->arg_bool;
+				snprintf(server->ss_area_path, sizeof(server->ss_area_path), "%s", out_path);
+				pthread_mutex_unlock(&server->cc_mutex);
+				__atomic_store_n(&server->ss_area_done, true, __ATOMIC_RELEASE);
+				uint64_t one = 1;
+				ssize_t wr = write(server->notify_fd, &one, sizeof(one));
+				(void)wr;
 			}
 		} else if (task->type == TASK_COLOR_PICK) {
 			FILE *fp = popen(task->cmd, "r");
@@ -5463,6 +5519,17 @@ static void hide_screenshot_ui(struct wm_server *server) {
 		wlr_scene_node_destroy(&server->ss_tree->node);
 		server->ss_tree = NULL;
 	}
+	struct wm_output *out;
+	wl_list_for_each(out, &server->outputs, link) {
+		out->ss_freeze_pending = false;
+		if (out->ss_freeze_node) {
+			wlr_scene_node_destroy(&out->ss_freeze_node->node);
+			out->ss_freeze_node = NULL;
+		}
+		out->ss_freeze_raw = NULL;
+		out->ss_freeze_w = 0;
+		out->ss_freeze_h = 0;
+	}
 	memset(server->ss_dim, 0, sizeof(server->ss_dim));
 	memset(server->ss_bdr, 0, sizeof(server->ss_bdr));
 	wlr_cursor_set_xcursor(server->cursor, server->cursor_mgr, "default");
@@ -5539,9 +5606,16 @@ static void start_screenshot_mode(struct wm_server *server) {
 		server->ss_bdr[i] = wlr_scene_rect_create(server->ss_tree, 1, 1, bdr_c);
 		set_rect_color_premul(server->ss_bdr[i], bdr_c);
 	}
+	wlr_scene_node_set_enabled(&server->ss_tree->node, false);
 	wlr_scene_node_raise_to_top(&server->ss_tree->node);
-	update_screenshot_ui(server);
 	wlr_cursor_set_xcursor(server->cursor, server->cursor_mgr, "crosshair");
+	struct wm_output *out;
+	wl_list_for_each(out, &server->outputs, link) {
+		if (out->wlr_output && out->wlr_output->enabled) {
+			out->ss_freeze_pending = true;
+			wlr_output_schedule_frame(out->wlr_output);
+		}
+	}
 }
 
 static int ss_cursor_restore_cb(void *data) {
@@ -5576,6 +5650,40 @@ static void execute_screenshot(struct wm_server *server, bool copy_to_clipboard)
 			sx = ob.x; sy = ob.y; sw = ob.width; sh = ob.height;
 		}
 	}
+	uint8_t *crop_px = NULL;
+	int crop_w = 0, crop_h = 0;
+	struct wm_output *ss_wm_out = NULL;
+	struct wm_output *it_out;
+	wl_list_for_each(it_out, &server->outputs, link) {
+		if (it_out->wlr_output == ss_out) { ss_wm_out = it_out; break; }
+	}
+	if (ss_wm_out && ss_wm_out->ss_freeze_raw && ss_wm_out->ss_freeze_w > 0 && ss_wm_out->ss_freeze_h > 0 && ob.width > 0 && ob.height > 0) {
+		double scx = (double)ss_wm_out->ss_freeze_w / (double)ob.width;
+		double scy = (double)ss_wm_out->ss_freeze_h / (double)ob.height;
+		int px_x = (int)llround((double)(sx - ob.x) * scx);
+		int px_y = (int)llround((double)(sy - ob.y) * scy);
+		int px_w = (int)llround((double)sw * scx);
+		int px_h = (int)llround((double)sh * scy);
+		if (px_x < 0) { px_w += px_x; px_x = 0; }
+		if (px_y < 0) { px_h += px_y; px_y = 0; }
+		if (px_x + px_w > ss_wm_out->ss_freeze_w) px_w = ss_wm_out->ss_freeze_w - px_x;
+		if (px_y + px_h > ss_wm_out->ss_freeze_h) px_h = ss_wm_out->ss_freeze_h - px_y;
+		if (px_w > 0 && px_h > 0) {
+			crop_px = malloc((size_t)px_w * (size_t)px_h * 4);
+			if (crop_px) {
+				for (int r = 0; r < px_h; r++) {
+					memcpy(
+						crop_px + (size_t)r * (size_t)px_w * 4,
+						ss_wm_out->ss_freeze_raw + ((size_t)(px_y + r) * (size_t)ss_wm_out->ss_freeze_w + (size_t)px_x) * 4,
+						(size_t)px_w * 4
+					);
+				}
+				crop_w = px_w;
+				crop_h = px_h;
+			}
+		}
+	}
+
 	hide_screenshot_ui(server);
 	wlr_cursor_set_surface(server->cursor, NULL, 0, 0);
 	if (!server->ss_cursor_timer) {
@@ -5591,9 +5699,15 @@ static void execute_screenshot(struct wm_server *server, bool copy_to_clipboard)
 	wl_list_for_each(out, &server->outputs, link) wlr_output_schedule_frame(out->wlr_output);
 
 	struct wm_task *t = calloc(1, sizeof(*t));
-	if (!t) return;
+	if (!t) {
+		free(crop_px);
+		return;
+	}
 	t->type = TASK_SCREENSHOT_AREA;
 	t->arg_bool = copy_to_clipboard;
+	t->payload = (char *)crop_px;
+	t->arg_int = crop_w;
+	t->arg_h = crop_h;
 	snprintf(t->cmd, sizeof(t->cmd), "%d,%d %dx%d", sx, sy, sw, sh);
 	pthread_mutex_lock(&server->queue_mutex);
 	if (server->task_tail) server->task_tail->next = t;
@@ -13762,8 +13876,12 @@ static void output_frame(struct wl_listener *listener, void *data) {
 		}
 	}
 
-	if (server->warmth_tree && output->warmth_rect && output->warmth_rect->node.enabled) {
+	if (server->warmth_tree && output->warmth_rect && output->warmth_rect->node.enabled && !output->ss_freeze_node) {
 		wlr_scene_node_raise_to_top(&server->warmth_tree->node);
+	}
+	if (server->screenshot_mode) {
+		if (output->ss_freeze_node) wlr_scene_node_raise_to_top(&output->ss_freeze_node->node);
+		if (server->ss_tree && server->ss_tree->node.enabled) wlr_scene_node_raise_to_top(&server->ss_tree->node);
 	}
 
 	if (server->anim_running) {
@@ -13905,6 +14023,68 @@ static void output_commit_cb(struct wl_listener *listener, void *data) {
 	const struct wlr_output_event_commit *event = data;
 	if (event && event->state && event->state->buffer) {
 		output_commit_screencast(output, event->state->buffer);
+		if (output->ss_freeze_pending) {
+			output->ss_freeze_pending = false;
+			struct wm_server *server = output->server;
+			if (server->screenshot_mode && !output->ss_freeze_node) {
+				struct wlr_buffer *buf = event->state->buffer;
+				struct wlr_texture *tex = wlr_texture_from_buffer(server->renderer, buf);
+				if (tex) {
+					int bw = buf->width, bh = buf->height;
+					size_t stride = (size_t)bw * 4;
+					uint8_t *raw = malloc((size_t)bh * stride);
+					if (raw) {
+						struct wlr_texture_read_pixels_options opts = {
+							.data = raw,
+							.format = DRM_FORMAT_ARGB8888,
+							.stride = (uint32_t)stride,
+						};
+						bool ok = wlr_texture_read_pixels(tex, &opts);
+						if (!ok) {
+							opts.format = DRM_FORMAT_XRGB8888;
+							ok = wlr_texture_read_pixels(tex, &opts);
+						}
+						if (ok) {
+							size_t npix = (size_t)bw * (size_t)bh;
+							for (size_t pi = 0; pi < npix; pi++) raw[pi * 4 + 3] = 0xFF;
+							struct wm_pixel_buffer *pbuf = calloc(1, sizeof(*pbuf));
+							if (pbuf) {
+								wlr_buffer_init(&pbuf->base, &pixel_buffer_impl, bw, bh);
+								pbuf->data = raw;
+								pbuf->width = bw;
+								pbuf->height = bh;
+								pbuf->stride = stride;
+								struct wlr_box ob = {0};
+								wlr_output_layout_get_box(server->output_layout, output->wlr_output, &ob);
+								output->ss_freeze_node = wlr_scene_buffer_create(&server->scene->tree, &pbuf->base);
+								wlr_buffer_drop(&pbuf->base);
+								if (output->ss_freeze_node) {
+									output->ss_freeze_raw = raw;
+									output->ss_freeze_w = bw;
+									output->ss_freeze_h = bh;
+									wlr_scene_node_set_position(&output->ss_freeze_node->node, ob.x, ob.y);
+									if (ob.width > 0 && ob.height > 0) {
+										wlr_scene_buffer_set_dest_size(output->ss_freeze_node, ob.width, ob.height);
+									}
+									wlr_scene_node_raise_to_top(&output->ss_freeze_node->node);
+									if (server->ss_tree) {
+										wlr_scene_node_set_enabled(&server->ss_tree->node, true);
+										wlr_scene_node_raise_to_top(&server->ss_tree->node);
+										update_screenshot_ui(server);
+									}
+									wlr_output_schedule_frame(output->wlr_output);
+								}
+							} else {
+								free(raw);
+							}
+						} else {
+							free(raw);
+						}
+					}
+					wlr_texture_destroy(tex);
+				}
+			}
+		}
 	}
 }
 
@@ -13921,6 +14101,7 @@ static void output_destroy(struct wl_listener *listener, void *data) {
 	wl_list_remove(&output->commit.link);
 	wl_list_remove(&output->request_state.link);
 	wl_list_remove(&output->destroy.link);
+	if (output->ss_freeze_node) wlr_scene_node_destroy(&output->ss_freeze_node->node);
 	if (output->warmth_rect) wlr_scene_node_destroy(&output->warmth_rect->node);
 	if (output->bar_node) wlr_scene_node_destroy(&output->bar_node->node);
 	if (output->ws_canvas_tree) wlr_scene_node_destroy(&output->ws_canvas_tree->node);
