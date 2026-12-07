@@ -5610,7 +5610,7 @@ static void start_screenshot_mode(struct wm_server *server) {
 	}
 	wlr_scene_node_set_enabled(&server->ss_tree->node, false);
 	wlr_scene_node_raise_to_top(&server->ss_tree->node);
-	wlr_cursor_set_xcursor(server->cursor, server->cursor_mgr, "crosshair");
+	wlr_cursor_set_surface(server->cursor, NULL, 0, 0);
 	struct wm_output *out;
 	wl_list_for_each(out, &server->outputs, link) {
 		if (out->wlr_output && out->wlr_output->enabled) {
@@ -14057,6 +14057,7 @@ static void ss_freeze_apply_idle(void *data) {
 		wlr_scene_node_raise_to_top(&server->ss_tree->node);
 		update_screenshot_ui(server);
 	}
+	wlr_cursor_set_xcursor(server->cursor, server->cursor_mgr, "crosshair");
 }
 
 static void output_commit_cb(struct wl_listener *listener, void *data) {
