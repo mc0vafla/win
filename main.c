@@ -609,7 +609,6 @@ struct wm_server {
 	int sys_cpu_pct;
 	double sys_ram_used, sys_ram_total, sys_swap_used, sys_swap_total;
 	int sys_gpu_pct;
-	double sys_vram_used, sys_vram_total;
 	bool sys_gpu_avail;
 	long sys_uptime_s;
 	struct { char name[32]; char cpu[12]; char mem[12]; } sys_procs[4];
@@ -1994,7 +1993,6 @@ static void *worker_thread_main(void *arg) {
 				}
 			}
 			int gpu_pct = 0;
-			double vram_used = 0.0, vram_total = 0.0;
 			bool gpu_avail = false;
 			for (int ci = 0; ci < 8; ci++) {
 				char pbuf[128];
@@ -2009,20 +2007,6 @@ static void *worker_thread_main(void *arg) {
 						gpu_avail = true;
 					}
 					fclose(gf);
-					snprintf(pbuf, sizeof(pbuf), "/sys/class/drm/card%d/device/mem_info_vram_used", ci);
-					FILE *vu = fopen(pbuf, "r");
-					if (vu) {
-						unsigned long long ub = 0;
-						if (fscanf(vu, "%llu", &ub) == 1) vram_used = (double)ub / (1024.0 * 1024.0 * 1024.0);
-						fclose(vu);
-					}
-					snprintf(pbuf, sizeof(pbuf), "/sys/class/drm/card%d/device/mem_info_vram_total", ci);
-					FILE *vt = fopen(pbuf, "r");
-					if (vt) {
-						unsigned long long tb = 0;
-						if (fscanf(vt, "%llu", &tb) == 1) vram_total = (double)tb / (1024.0 * 1024.0 * 1024.0);
-						fclose(vt);
-					}
 					break;
 				}
 			}
@@ -2039,16 +2023,13 @@ static void *worker_thread_main(void *arg) {
 					}
 				}
 				if (has_nv) {
-					FILE *nf = popen("nvidia-smi --query-gpu=utilization.gpu,memory.used,memory.total --format=csv,noheader,nounits 2>/dev/null", "r");
+					FILE *nf = popen("nvidia-smi --query-gpu=utilization.gpu --format=csv,noheader,nounits 2>/dev/null", "r");
 					if (nf) {
 						int g = 0;
-						double mu = 0.0, mt2 = 0.0;
-						if (fscanf(nf, "%d, %lf, %lf", &g, &mu, &mt2) >= 1) {
+						if (fscanf(nf, "%d", &g) == 1) {
 							if (g < 0) g = 0;
 							if (g > 100) g = 100;
 							gpu_pct = g;
-							vram_used = mu / 1024.0;
-							vram_total = mt2 / 1024.0;
 							gpu_avail = true;
 						}
 						pclose(nf);
@@ -2100,8 +2081,6 @@ static void *worker_thread_main(void *arg) {
 			server->sys_swap_used = sw_used;
 			server->sys_swap_total = sw_tot;
 			server->sys_gpu_pct = gpu_pct;
-			server->sys_vram_used = vram_used;
-			server->sys_vram_total = vram_total;
 			server->sys_gpu_avail = gpu_avail;
 			server->sys_uptime_s = up_s;
 			pthread_mutex_unlock(&server->cc_mutex);
@@ -10286,12 +10265,11 @@ static void render_sys_panel_ui(struct wm_server *server) {
 	double ram_u = server->sys_ram_used, ram_t = server->sys_ram_total;
 	double sw_u = server->sys_swap_used, sw_t = server->sys_swap_total;
 	int gpu_pct = server->sys_gpu_pct;
-	double vram_u = server->sys_vram_used, vram_t = server->sys_vram_total;
 	bool gpu_avail = server->sys_gpu_avail;
 	long up_s = server->sys_uptime_s;
 	pthread_mutex_unlock(&server->cc_mutex);
 
-	int n_bars = 3 + (sw_t > 0.05 ? 1 : 0) + (vram_t > 0.05 ? 1 : 0);
+	int n_bars = 3 + (sw_t > 0.05 ? 1 : 0);
 	int w = 330;
 	int h = 44 + n_bars * 42 + 8;
 	int bx = ob.x + 12;
@@ -10341,13 +10319,6 @@ static void render_sys_panel_ui(struct wm_server *server) {
 	}
 	bi++;
 
-	if (vram_t > 0.05) {
-		int v_pct = (int)llround(vram_u * 100.0 / vram_t);
-		snprintf(bars[bi].lbl, 16, "VRAM");
-		snprintf(bars[bi].val, 24, "%.1f/%.1fG", vram_u, vram_t);
-		bars[bi].pct = v_pct;
-		bi++;
-	}
 
 	for (int i = 0; i < bi; i++) {
 		int ry = 44 + i * 42;
