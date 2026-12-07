@@ -7812,37 +7812,43 @@ static void warp_cursor_on_unlock(struct wm_server *server, struct wlr_pointer_c
 		return;
 	}
 	double wx = 0.0, wy = 0.0;
+	int lx = 0, ly = 0, sw = 0, sh = 0;
+	bool have_box = false;
 	bool have_pos = false;
-	if (c->current.cursor_hint.enabled && c->surface) {
+	if (c->surface) {
 		struct wlr_surface *root = wlr_surface_get_root_surface(c->surface);
 		struct wm_toplevel *t;
 		wl_list_for_each(t, &server->toplevels, link) {
 			if (t->xdg_toplevel && t->xdg_toplevel->base && t->content_tree &&
 			    (t->xdg_toplevel->base->surface == c->surface || t->xdg_toplevel->base->surface == root)) {
-				int lx = 0, ly = 0;
 				wlr_scene_node_coords(&t->content_tree->node, &lx, &ly);
-				wx = lx + c->current.cursor_hint.x;
-				wy = ly + c->current.cursor_hint.y;
-				have_pos = true;
+				sw = c->surface->current.width;
+				sh = c->surface->current.height;
+				have_box = (sw > 0 && sh > 0);
 				break;
 			}
 		}
 	}
-	if (!have_pos && server->has_lock_saved) {
+	if (c->current.cursor_hint.enabled && have_box) {
+		wx = lx + c->current.cursor_hint.x;
+		wy = ly + c->current.cursor_hint.y;
+		have_pos = true;
+	} else if (server->has_lock_saved) {
 		wx = server->lock_saved_x;
 		wy = server->lock_saved_y;
 		have_pos = true;
 	}
 	server->has_lock_saved = false;
 	if (have_pos) {
+		if (have_box) {
+			if (wx < lx) wx = lx;
+			if (wy < ly) wy = ly;
+			if (wx > lx + sw - 1) wx = lx + sw - 1;
+			if (wy > ly + sh - 1) wy = ly + sh - 1;
+		}
 		wlr_cursor_warp(server->cursor, NULL, wx, wy);
-		struct wlr_surface *hit = NULL;
-		double sx = 0.0, sy = 0.0;
-		desktop_toplevel_at(server, server->cursor->x, server->cursor->y, &hit, &sx, &sy);
-		if (hit) {
-			uint32_t now_ms = (uint32_t)monotonic_ms();
-			wlr_seat_pointer_notify_enter(server->seat, hit, sx, sy);
-			wlr_seat_pointer_notify_motion(server->seat, now_ms, sx, sy);
+		if (have_box && server->seat->pointer_state.focused_surface == c->surface) {
+			wlr_seat_pointer_notify_motion(server->seat, (uint32_t)monotonic_ms(), wx - lx, wy - ly);
 		}
 	}
 }
