@@ -334,6 +334,8 @@ struct wm_server {
 	struct wlr_pointer_constraints_v1 *pointer_constraints;
 	struct wl_listener new_pointer_constraint;
 	struct wlr_pointer_constraint_v1 *active_constraint;
+	double lock_saved_x, lock_saved_y;
+	bool has_lock_saved;
 	struct wl_listener constraint_commit;
 	struct wl_listener constraint_destroy;
 	struct wl_listener cursor_motion;
@@ -3242,8 +3244,10 @@ static void layout_tiling(struct wm_server *server, struct wm_toplevel *focused_
 				}
 			}
 		}
-		if (focused_t && count > 1) {
-			double scan_x = 0.0;
+		if (count > 1) {
+			double total_w = 0.0;
+			double view_w = out_box.width - 2 * TILING_GAP;
+			int idx = 0;
 			wl_list_for_each(t, &server->tile_order, tile_link) {
 				if (t->minimized || t->closing || t->force_floating || t->is_fullscreen || t->maximized || output_for_toplevel(t) != out || t->workspace != out->active_ws) continue;
 				if (t == server->grabbed_toplevel && server->cursor_mode == CURSOR_MOVE) continue;
@@ -3252,19 +3256,23 @@ static void layout_tiling(struct wm_server *server, struct wm_toplevel *focused_
 				if (w < 120) w = 120;
 				if (w > max_w) w = max_w;
 				int fw = w + 2 * TILING_ACTIVE_BORDER_PX;
-				if (t == focused_t) {
-					double item_left = scan_x;
-					double item_right = scan_x + fw;
-					double view_w = out_box.width - 2 * TILING_GAP;
+				if (idx > 0) total_w += TILING_GAP;
+				if (focused_t && t == focused_t) {
+					double item_left = total_w;
+					double item_right = total_w + fw;
 					if (item_left < out->target_scroll_x) out->target_scroll_x = item_left;
 					else if (item_right > out->target_scroll_x + view_w) out->target_scroll_x = item_right - view_w;
-					if (fabs(out->scroll_x - out->target_scroll_x) > 0.5) {
-						out->scroll_animating = true;
-						start_anim_loop(server);
-					}
-					break;
 				}
-				scan_x += fw + TILING_GAP;
+				total_w += fw;
+				idx++;
+			}
+			double max_scroll = total_w - view_w;
+			if (max_scroll < 0.0) max_scroll = 0.0;
+			if (out->target_scroll_x > max_scroll) out->target_scroll_x = max_scroll;
+			if (out->target_scroll_x < 0.0) out->target_scroll_x = 0.0;
+			if (fabs(out->scroll_x - out->target_scroll_x) > 0.5) {
+				out->scroll_animating = true;
+				start_anim_loop(server);
 			}
 		}
 		wl_list_for_each(t, &server->tile_order, tile_link) {
@@ -7797,12 +7805,56 @@ static void handle_constraint_commit(struct wl_listener *listener, void *data) {
 	update_pointer_constraint(server);
 }
 
+static void warp_cursor_on_unlock(struct wm_server *server, struct wlr_pointer_constraint_v1 *c) {
+	if (!server || !server->cursor || !server->seat || !c) return;
+	if (c->type != WLR_POINTER_CONSTRAINT_V1_LOCKED) {
+		server->has_lock_saved = false;
+		return;
+	}
+	double wx = 0.0, wy = 0.0;
+	bool have_pos = false;
+	if (c->current.cursor_hint.enabled && c->surface) {
+		struct wlr_surface *root = wlr_surface_get_root_surface(c->surface);
+		struct wm_toplevel *t;
+		wl_list_for_each(t, &server->toplevels, link) {
+			if (t->xdg_toplevel && t->xdg_toplevel->base && t->content_tree &&
+			    (t->xdg_toplevel->base->surface == c->surface || t->xdg_toplevel->base->surface == root)) {
+				int lx = 0, ly = 0;
+				wlr_scene_node_coords(&t->content_tree->node, &lx, &ly);
+				wx = lx + c->current.cursor_hint.x;
+				wy = ly + c->current.cursor_hint.y;
+				have_pos = true;
+				break;
+			}
+		}
+	}
+	if (!have_pos && server->has_lock_saved) {
+		wx = server->lock_saved_x;
+		wy = server->lock_saved_y;
+		have_pos = true;
+	}
+	server->has_lock_saved = false;
+	if (have_pos) {
+		wlr_cursor_warp(server->cursor, NULL, wx, wy);
+		struct wlr_surface *hit = NULL;
+		double sx = 0.0, sy = 0.0;
+		desktop_toplevel_at(server, server->cursor->x, server->cursor->y, &hit, &sx, &sy);
+		if (hit) {
+			uint32_t now_ms = (uint32_t)monotonic_ms();
+			wlr_seat_pointer_notify_enter(server->seat, hit, sx, sy);
+			wlr_seat_pointer_notify_motion(server->seat, now_ms, sx, sy);
+		}
+	}
+}
+
 static void handle_constraint_destroy(struct wl_listener *listener, void *data) {
 	(void)data;
 	struct wm_server *server = wl_container_of(listener, server, constraint_destroy);
+	struct wlr_pointer_constraint_v1 *old = server->active_constraint;
 	wl_list_remove(&server->constraint_destroy.link);
 	wl_list_remove(&server->constraint_commit.link);
 	server->active_constraint = NULL;
+	warp_cursor_on_unlock(server, old);
 }
 
 static void update_pointer_constraint(struct wm_server *server) {
@@ -7819,29 +7871,20 @@ static void update_pointer_constraint(struct wm_server *server) {
 	}
 	if (next == server->active_constraint) return;
 	if (server->active_constraint) {
-		if (server->active_constraint->type == WLR_POINTER_CONSTRAINT_V1_LOCKED &&
-		    server->active_constraint->current.cursor_hint.enabled &&
-		    server->active_constraint->surface) {
-			struct wm_toplevel *t;
-			wl_list_for_each(t, &server->toplevels, link) {
-				if (t->xdg_toplevel && t->xdg_toplevel->base &&
-				    t->xdg_toplevel->base->surface == server->active_constraint->surface) {
-					int lx = 0, ly = 0;
-					wlr_scene_node_coords(&t->content_tree->node, &lx, &ly);
-					wlr_cursor_warp(server->cursor, NULL,
-						lx + server->active_constraint->current.cursor_hint.x,
-						ly + server->active_constraint->current.cursor_hint.y);
-					break;
-				}
-			}
-		}
+		struct wlr_pointer_constraint_v1 *old = server->active_constraint;
 		wl_list_remove(&server->constraint_destroy.link);
 		wl_list_remove(&server->constraint_commit.link);
-		wlr_pointer_constraint_v1_send_deactivated(server->active_constraint);
+		wlr_pointer_constraint_v1_send_deactivated(old);
 		server->active_constraint = NULL;
+		warp_cursor_on_unlock(server, old);
 	}
 	if (next) {
 		server->active_constraint = next;
+		if (next->type == WLR_POINTER_CONSTRAINT_V1_LOCKED) {
+			server->lock_saved_x = server->cursor->x;
+			server->lock_saved_y = server->cursor->y;
+			server->has_lock_saved = true;
+		}
 		server->constraint_destroy.notify = handle_constraint_destroy;
 		wl_signal_add(&next->events.destroy, &server->constraint_destroy);
 		server->constraint_commit.notify = handle_constraint_commit;
