@@ -24,7 +24,6 @@
 #include <sys/eventfd.h>
 #include <sys/inotify.h>
 #include <sys/stat.h>
-#include <sys/statvfs.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -120,6 +119,7 @@ enum wm_task_type {
 	TASK_LOAD_APP_ICON,
 	TASK_COLOR_PICK,
 	TASK_SCREENSHOT_FULL,
+	TASK_SCREENSHOT_AREA,
 };
 
 enum bind_action {
@@ -379,6 +379,9 @@ struct wm_server {
 	int cp_r, cp_g, cp_b;
 	bool ss_full_done;
 	char ss_full_path[640];
+	bool ss_area_done;
+	bool ss_area_clip;
+	char ss_area_path[640];
 	bool ss_dragging;
 	int ss_start_x, ss_start_y;
 	int ss_sel_x, ss_sel_y, ss_sel_w, ss_sel_h;
@@ -462,6 +465,8 @@ struct wm_server {
 	struct wl_event_source *bar_timer;
 	int bar_vol;
 	int bar_tick;
+	double cached_ram_gib;
+	int64_t cached_ram_ms;
 	xkb_layout_index_t kb_layout;
 	pid_t xwayland_pid;
 
@@ -515,6 +520,7 @@ struct wm_server {
 	int notif_base_x;
 
 	struct wlr_scene_tree *cc_tree;
+	struct wlr_scene_buffer *cc_buf;
 	bool cc_active, cc_closing;
 	int cc_x, cc_y, cc_w, cc_h;
 	double cc_anim_y, cc_target_y, cc_vel_y;
@@ -602,9 +608,9 @@ struct wm_server {
 	uint64_t prev_cpu_total, prev_cpu_idle;
 	int sys_cpu_pct;
 	double sys_ram_used, sys_ram_total, sys_swap_used, sys_swap_total;
-	double sys_disk_used, sys_disk_total;
-	double sys_home_used, sys_home_total;
-	bool sys_has_home;
+	int sys_gpu_pct;
+	double sys_vram_used, sys_vram_total;
+	bool sys_gpu_avail;
 	long sys_uptime_s;
 	struct { char name[32]; char cpu[12]; char mem[12]; } sys_procs[4];
 	int sys_proc_count;
@@ -1987,18 +1993,97 @@ static void *worker_thread_main(void *arg) {
 					sw_used = (double)(stot - sfree) / (1024.0 * 1024.0);
 				}
 			}
-			double d_tot = 0, d_used = 0, h_tot = 0, h_used = 0;
-			bool has_home = false;
-			struct statvfs sv_root = {0}, sv_home = {0};
-			if (statvfs("/", &sv_root) == 0 && sv_root.f_blocks > 0) {
-				d_tot = (double)sv_root.f_blocks * (double)sv_root.f_frsize / (1024.0 * 1024.0 * 1024.0);
-				d_used = (double)(sv_root.f_blocks - sv_root.f_bfree) * (double)sv_root.f_frsize / (1024.0 * 1024.0 * 1024.0);
+			int gpu_pct = 0;
+			double vram_used = 0.0, vram_total = 0.0;
+			bool gpu_avail = false;
+			for (int ci = 0; ci < 8; ci++) {
+				char pbuf[128];
+				snprintf(pbuf, sizeof(pbuf), "/sys/class/drm/card%d/device/gpu_busy_percent", ci);
+				FILE *gf = fopen(pbuf, "r");
+				if (gf) {
+					int v = 0;
+					if (fscanf(gf, "%d", &v) == 1) {
+						if (v < 0) v = 0;
+						if (v > 100) v = 100;
+						gpu_pct = v;
+						gpu_avail = true;
+					}
+					fclose(gf);
+					snprintf(pbuf, sizeof(pbuf), "/sys/class/drm/card%d/device/mem_info_vram_used", ci);
+					FILE *vu = fopen(pbuf, "r");
+					if (vu) {
+						unsigned long long ub = 0;
+						if (fscanf(vu, "%llu", &ub) == 1) vram_used = (double)ub / (1024.0 * 1024.0 * 1024.0);
+						fclose(vu);
+					}
+					snprintf(pbuf, sizeof(pbuf), "/sys/class/drm/card%d/device/mem_info_vram_total", ci);
+					FILE *vt = fopen(pbuf, "r");
+					if (vt) {
+						unsigned long long tb = 0;
+						if (fscanf(vt, "%llu", &tb) == 1) vram_total = (double)tb / (1024.0 * 1024.0 * 1024.0);
+						fclose(vt);
+					}
+					break;
+				}
 			}
-			const char *home_dir = getenv("HOME");
-			if (home_dir && statvfs(home_dir, &sv_home) == 0 && sv_home.f_blocks > 0 && sv_home.f_fsid != sv_root.f_fsid) {
-				has_home = true;
-				h_tot = (double)sv_home.f_blocks * (double)sv_home.f_frsize / (1024.0 * 1024.0 * 1024.0);
-				h_used = (double)(sv_home.f_blocks - sv_home.f_bfree) * (double)sv_home.f_frsize / (1024.0 * 1024.0 * 1024.0);
+			if (!gpu_avail) {
+				bool has_nv = false;
+				for (int ci = 0; ci < 8; ci++) {
+					char pbuf[128], vstr[32] = {0};
+					snprintf(pbuf, sizeof(pbuf), "/sys/class/drm/card%d/device/vendor", ci);
+					FILE *vf = fopen(pbuf, "r");
+					if (vf) {
+						if (fgets(vstr, sizeof(vstr), vf) && strstr(vstr, "0x10de")) has_nv = true;
+						fclose(vf);
+						if (has_nv) break;
+					}
+				}
+				if (has_nv) {
+					FILE *nf = popen("nvidia-smi --query-gpu=utilization.gpu,memory.used,memory.total --format=csv,noheader,nounits 2>/dev/null", "r");
+					if (nf) {
+						int g = 0;
+						double mu = 0.0, mt2 = 0.0;
+						if (fscanf(nf, "%d, %lf, %lf", &g, &mu, &mt2) >= 1) {
+							if (g < 0) g = 0;
+							if (g > 100) g = 100;
+							gpu_pct = g;
+							vram_used = mu / 1024.0;
+							vram_total = mt2 / 1024.0;
+							gpu_avail = true;
+						}
+						pclose(nf);
+					}
+				}
+			}
+			if (!gpu_avail) {
+				for (int ci = 0; ci < 8; ci++) {
+					char p1[128], p2[128];
+					snprintf(p1, sizeof(p1), "/sys/class/drm/card%d/gt/gt0/rps_act_freq_mhz", ci);
+					snprintf(p2, sizeof(p2), "/sys/class/drm/card%d/gt/gt0/rps_max_freq_mhz", ci);
+					FILE *f1 = fopen(p1, "r");
+					FILE *f2 = fopen(p2, "r");
+					if (!f1 || !f2) {
+						if (f1) fclose(f1);
+						if (f2) fclose(f2);
+						snprintf(p1, sizeof(p1), "/sys/class/drm/card%d/gt_act_freq_mhz", ci);
+						snprintf(p2, sizeof(p2), "/sys/class/drm/card%d/gt_max_freq_mhz", ci);
+						f1 = fopen(p1, "r");
+						f2 = fopen(p2, "r");
+					}
+					if (f1 && f2) {
+						double act = 0.0, mx = 0.0;
+						if (fscanf(f1, "%lf", &act) == 1 && fscanf(f2, "%lf", &mx) == 1 && mx > 0.0) {
+							int g = (int)llround(act * 100.0 / mx);
+							if (g < 0) g = 0;
+							if (g > 100) g = 100;
+							gpu_pct = g;
+							gpu_avail = true;
+						}
+					}
+					if (f1) fclose(f1);
+					if (f2) fclose(f2);
+					if (gpu_avail) break;
+				}
 			}
 			long up_s = 0;
 			fp = fopen("/proc/uptime", "r");
@@ -2014,11 +2099,10 @@ static void *worker_thread_main(void *arg) {
 			server->sys_ram_total = ram_tot;
 			server->sys_swap_used = sw_used;
 			server->sys_swap_total = sw_tot;
-			server->sys_disk_used = d_used;
-			server->sys_disk_total = d_tot;
-			server->sys_home_used = h_used;
-			server->sys_home_total = h_tot;
-			server->sys_has_home = has_home;
+			server->sys_gpu_pct = gpu_pct;
+			server->sys_vram_used = vram_used;
+			server->sys_vram_total = vram_total;
+			server->sys_gpu_avail = gpu_avail;
 			server->sys_uptime_s = up_s;
 			pthread_mutex_unlock(&server->cc_mutex);
 			__atomic_store_n(&server->sys_dirty, true, __ATOMIC_RELEASE);
@@ -2400,6 +2484,75 @@ static void *worker_thread_main(void *arg) {
 					}
 				}
 			}
+		} else if (task->type == TASK_SCREENSHOT_AREA) {
+			usleep(60000);
+			char geom[64];
+			snprintf(geom, sizeof(geom), "%.63s", task->cmd);
+			char out_path[640] = "";
+			if (task->arg_bool) {
+				snprintf(out_path, sizeof(out_path), "/tmp/win-ss-%d.png", (int)getpid());
+			} else {
+				const char *home = getenv("HOME");
+				if (home && home[0]) {
+					char dir1[512], dir2[512];
+					snprintf(dir1, sizeof(dir1), "%s/Pictures", home);
+					snprintf(dir2, sizeof(dir2), "%s/Pictures/Screenshots", home);
+					mkdir(dir1, 0755);
+					mkdir(dir2, 0755);
+					time_t now_t = time(NULL);
+					struct tm tm_now;
+					localtime_r(&now_t, &tm_now);
+					char ts[64];
+					strftime(ts, sizeof(ts), "%Y-%m-%d_%H-%M-%S", &tm_now);
+					snprintf(out_path, sizeof(out_path), "%s/sc-%s.png", dir2, ts);
+				}
+			}
+			if (out_path[0]) {
+				pid_t gpid = fork();
+				if (gpid == 0) {
+					struct sigaction dfl = {0};
+					dfl.sa_handler = SIG_DFL;
+					sigaction(SIGCHLD, &dfl, NULL);
+					execlp("grim", "grim", "-g", geom, out_path, (char *)NULL);
+					_exit(127);
+				}
+				if (gpid > 0) {
+					int st = 0;
+					waitpid(gpid, &st, 0);
+					if (WIFEXITED(st) && WEXITSTATUS(st) == 0) {
+						if (task->arg_bool) {
+							pid_t cpid = fork();
+							if (cpid == 0) {
+								struct sigaction dfl = {0};
+								dfl.sa_handler = SIG_DFL;
+								sigaction(SIGCHLD, &dfl, NULL);
+								setsid();
+								int in_fd = open(out_path, O_RDONLY);
+								unlink(out_path);
+								int devnull = open("/dev/null", O_RDWR);
+								if (in_fd >= 0) { dup2(in_fd, STDIN_FILENO); if (in_fd > 2) close(in_fd); }
+								else if (devnull >= 0) { dup2(devnull, STDIN_FILENO); }
+								if (devnull >= 0) {
+									dup2(devnull, STDOUT_FILENO);
+									dup2(devnull, STDERR_FILENO);
+									if (devnull > 2) close(devnull);
+								}
+								execlp("wl-copy", "wl-copy", "-t", "image/png", (char *)NULL);
+								_exit(127);
+							}
+							if (cpid < 0) unlink(out_path);
+						}
+						pthread_mutex_lock(&server->cc_mutex);
+						server->ss_area_clip = task->arg_bool;
+						snprintf(server->ss_area_path, sizeof(server->ss_area_path), "%s", out_path);
+						pthread_mutex_unlock(&server->cc_mutex);
+						__atomic_store_n(&server->ss_area_done, true, __ATOMIC_RELEASE);
+						uint64_t one = 1;
+						ssize_t wr = write(server->notify_fd, &one, sizeof(one));
+						(void)wr;
+					}
+				}
+			}
 		} else if (task->type == TASK_COLOR_PICK) {
 			FILE *fp = popen(task->cmd, "r");
 			int cr = -1, cg = 0, cb = 0;
@@ -2576,6 +2729,26 @@ static void toggle_minimized_menu(struct wm_server *server);
 static void apply_mixer_row_volume(struct wm_server *server, int row, int pct);
 static bool execute_wm_action(struct wm_server *server, enum bind_action action, const char *arg);
 
+static void push_wm_notification(struct wm_server *server, const char *summary, const char *body) {
+	if (server->notif_count >= MAX_NOTIFS) {
+		memmove(&server->notifs[0], &server->notifs[1], (MAX_NOTIFS - 1) * sizeof(server->notifs[0]));
+		server->notif_count = MAX_NOTIFS - 1;
+	}
+	int slot = server->notif_count++;
+	uint32_t nid = ++server->next_notif_id;
+	if (nid == 0) nid = ++server->next_notif_id;
+	server->notifs[slot].id = nid;
+	snprintf(server->notifs[slot].app, sizeof(server->notifs[slot].app), "win");
+	snprintf(server->notifs[slot].summary, sizeof(server->notifs[slot].summary), "%.255s", summary ? summary : "");
+	snprintf(server->notifs[slot].body, sizeof(server->notifs[slot].body), "%.511s", body ? body : "");
+	server->notifs[slot].toast_visible = !server->dnd;
+	int to = server->cfg.cc_notif_timeout > 0 ? server->cfg.cc_notif_timeout : 5000;
+	server->notifs[slot].expire_ms = monotonic_ms() + to;
+	render_notif_toasts(server);
+	if (server->notif_timer) wl_event_source_timer_update(server->notif_timer, 500);
+	if (server->cc_active) render_control_center_ui(server);
+}
+
 static int handle_worker_notify(int fd, uint32_t mask, void *data) {
 	(void)mask;
 	struct wm_server *server = data;
@@ -2596,51 +2769,38 @@ static int handle_worker_notify(int fd, uint32_t mask, void *data) {
 		finish_polkit_auth(server, ok);
 	}
 	if (__atomic_exchange_n(&server->ss_full_done, false, __ATOMIC_ACQ_REL)) {
-		char spath[640];
+		char spath[640], body[512];
 		pthread_mutex_lock(&server->cc_mutex);
 		snprintf(spath, sizeof(spath), "%s", server->ss_full_path);
 		pthread_mutex_unlock(&server->cc_mutex);
 		const char *fname = strrchr(spath, '/');
 		fname = fname ? fname + 1 : spath;
-		if (server->notif_count >= MAX_NOTIFS) {
-			memmove(&server->notifs[0], &server->notifs[1], (MAX_NOTIFS - 1) * sizeof(server->notifs[0]));
-			server->notif_count = MAX_NOTIFS - 1;
+		snprintf(body, sizeof(body), "Copied: %.400s", fname);
+		push_wm_notification(server, "Screenshot Saved", body);
+	}
+	if (__atomic_exchange_n(&server->ss_area_done, false, __ATOMIC_ACQ_REL)) {
+		char spath[640], body[512];
+		bool is_clip = false;
+		pthread_mutex_lock(&server->cc_mutex);
+		is_clip = server->ss_area_clip;
+		snprintf(spath, sizeof(spath), "%s", server->ss_area_path);
+		pthread_mutex_unlock(&server->cc_mutex);
+		if (is_clip) {
+			push_wm_notification(server, "Screenshot Copied", "Region copied to clipboard");
+		} else {
+			const char *fname = strrchr(spath, '/');
+			fname = fname ? fname + 1 : spath;
+			snprintf(body, sizeof(body), "Saved: %.400s", fname);
+			push_wm_notification(server, "Screenshot Saved", body);
 		}
-		int slot = server->notif_count++;
-		uint32_t nid = ++server->next_notif_id;
-		if (nid == 0) nid = ++server->next_notif_id;
-		server->notifs[slot].id = nid;
-		snprintf(server->notifs[slot].app, sizeof(server->notifs[slot].app), "win");
-		snprintf(server->notifs[slot].summary, sizeof(server->notifs[slot].summary), "Screenshot Saved");
-		snprintf(server->notifs[slot].body, sizeof(server->notifs[slot].body), "Copied: %.400s", fname);
-		server->notifs[slot].toast_visible = !server->dnd;
-		int to = server->cfg.cc_notif_timeout > 0 ? server->cfg.cc_notif_timeout : 5000;
-		server->notifs[slot].expire_ms = monotonic_ms() + to;
-		render_notif_toasts(server);
-		if (server->notif_timer) wl_event_source_timer_update(server->notif_timer, 500);
-		if (server->cc_active) render_control_center_ui(server);
 	}
 	if (__atomic_exchange_n(&server->cp_done, false, __ATOMIC_ACQ_REL)) {
+		char body[128];
 		pthread_mutex_lock(&server->cc_mutex);
 		int cr = server->cp_r, cg = server->cp_g, cb = server->cp_b;
 		pthread_mutex_unlock(&server->cc_mutex);
-		if (server->notif_count >= MAX_NOTIFS) {
-			memmove(&server->notifs[0], &server->notifs[1], (MAX_NOTIFS - 1) * sizeof(server->notifs[0]));
-			server->notif_count = MAX_NOTIFS - 1;
-		}
-		int slot = server->notif_count++;
-		uint32_t nid = ++server->next_notif_id;
-		if (nid == 0) nid = ++server->next_notif_id;
-		server->notifs[slot].id = nid;
-		snprintf(server->notifs[slot].app, sizeof(server->notifs[slot].app), "win");
-		snprintf(server->notifs[slot].summary, sizeof(server->notifs[slot].summary), "Color Picked");
-		snprintf(server->notifs[slot].body, sizeof(server->notifs[slot].body), "#%02x%02x%02x  rgb(%d,%d,%d)", cr, cg, cb, cr, cg, cb);
-		server->notifs[slot].toast_visible = !server->dnd;
-		int to = server->cfg.cc_notif_timeout > 0 ? server->cfg.cc_notif_timeout : 5000;
-		server->notifs[slot].expire_ms = monotonic_ms() + to;
-		render_notif_toasts(server);
-		if (server->notif_timer) wl_event_source_timer_update(server->notif_timer, 500);
-		if (server->cc_active) render_control_center_ui(server);
+		snprintf(body, sizeof(body), "#%02x%02x%02x  rgb(%d,%d,%d)", cr, cg, cb, cr, cg, cb);
+		push_wm_notification(server, "Color Picked", body);
 	}
 	pthread_mutex_lock(&server->queue_mutex);
 	struct wm_wp_result *wp_list = server->wp_done_head;
@@ -3163,28 +3323,37 @@ static struct wlr_buffer *render_bar_buffer(struct wm_server *server, struct wm_
 	if (rad > h / 2) rad = h / 2;
 	if (rad > w / 2) rad = w / 2;
 
+	uint32_t bg_u32 = ((uint32_t)llround(bg[3] * 255.0) << 24) |
+		((uint32_t)llround(bg[0] * bg[3] * 255.0) << 16) |
+		((uint32_t)llround(bg[1] * bg[3] * 255.0) << 8) |
+		(uint32_t)llround(bg[2] * bg[3] * 255.0);
+	uint32_t bdr_u32 = ((uint32_t)llround(bdr[3] * 255.0) << 24) |
+		((uint32_t)llround(bdr[0] * bdr[3] * 255.0) << 16) |
+		((uint32_t)llround(bdr[1] * bdr[3] * 255.0) << 8) |
+		(uint32_t)llround(bdr[2] * bdr[3] * 255.0);
 	for (int y = 0; y < h; y++) {
+		uint32_t *row = px + y * w;
+		if (y < h - rad && w > 2) {
+			row[0] = bdr_u32;
+			for (int x = 1; x < w - 1; x++) row[x] = bg_u32;
+			row[w - 1] = bdr_u32;
+			continue;
+		}
 		for (int x = 0; x < w; x++) {
-			double dx = 0.0, dy = 0.0;
-			if (y >= h - rad) {
-				dy = y - (h - rad - 0.5);
-				if (x < rad) dx = (rad - 0.5) - x;
-				else if (x >= w - rad) dx = x - (w - rad - 0.5);
+			if (x >= rad && x < w - rad) {
+				row[x] = (y == h - 1) ? bdr_u32 : bg_u32;
+				continue;
 			}
-			double outer_cov = 1.0;
-			double bdr_cov = 0.0;
-			if (dx > 0.0 && dy > 0.0) {
-				double dist = sqrt(dx * dx + dy * dy);
-				outer_cov = (double)rad - dist + 0.5;
-				if (outer_cov < 0.0) outer_cov = 0.0;
-				if (outer_cov > 1.0) outer_cov = 1.0;
-				double inner_cov = dist - (double)(rad - 1) + 0.5;
-				if (inner_cov < 0.0) inner_cov = 0.0;
-				if (inner_cov > 1.0) inner_cov = 1.0;
-				bdr_cov = outer_cov < inner_cov ? outer_cov : inner_cov;
-			} else if (y == h - 1 || ((x == 0 || x == w - 1) && y >= 0)) {
-				bdr_cov = 1.0;
-			}
+			double dy = y - (h - rad - 0.5);
+			double dx = (x < rad) ? ((rad - 0.5) - x) : (x - (w - rad - 0.5));
+			double dist = sqrt(dx * dx + dy * dy);
+			double outer_cov = (double)rad - dist + 0.5;
+			if (outer_cov < 0.0) outer_cov = 0.0;
+			if (outer_cov > 1.0) outer_cov = 1.0;
+			double inner_cov = dist - (double)(rad - 1) + 0.5;
+			if (inner_cov < 0.0) inner_cov = 0.0;
+			if (inner_cov > 1.0) inner_cov = 1.0;
+			double bdr_cov = outer_cov < inner_cov ? outer_cov : inner_cov;
 			if (outer_cov > 0.001) {
 				double bg_cov = outer_cov - bdr_cov;
 				if (bg_cov < 0.0) bg_cov = 0.0;
@@ -3196,23 +3365,27 @@ static struct wlr_buffer *render_bar_buffer(struct wm_server *server, struct wm_
 				uint8_t R = (uint8_t)llround(fmin(1.0, rf) * 255.0);
 				uint8_t G = (uint8_t)llround(fmin(1.0, gf) * 255.0);
 				uint8_t B = (uint8_t)llround(fmin(1.0, bf) * 255.0);
-				px[y * w + x] = ((uint32_t)A << 24) | ((uint32_t)R << 16) | ((uint32_t)G << 8) | B;
+				row[x] = ((uint32_t)A << 24) | ((uint32_t)R << 16) | ((uint32_t)G << 8) | B;
 			}
 		}
 	}
 
-	double used_gib = 0.0;
-	FILE *mf = fopen("/proc/meminfo", "r");
-	if (mf) {
-		long mem_total = 0, mem_avail = 0;
-		char line[128];
-		while (fgets(line, sizeof(line), mf)) {
-			if (sscanf(line, "MemTotal: %ld kB", &mem_total) == 1) continue;
-			if (sscanf(line, "MemAvailable: %ld kB", &mem_avail) == 1) continue;
+	int64_t now_ram_ms = monotonic_ms();
+	if (server->cached_ram_ms == 0 || now_ram_ms - server->cached_ram_ms >= 1000) {
+		FILE *mf = fopen("/proc/meminfo", "r");
+		if (mf) {
+			long mem_total = 0, mem_avail = 0;
+			char line[128];
+			while (fgets(line, sizeof(line), mf)) {
+				if (sscanf(line, "MemTotal: %ld kB", &mem_total) == 1) continue;
+				if (sscanf(line, "MemAvailable: %ld kB", &mem_avail) == 1) continue;
+			}
+			fclose(mf);
+			if (mem_total > 0) server->cached_ram_gib = (double)(mem_total - mem_avail) / (1024.0 * 1024.0);
 		}
-		fclose(mf);
-		if (mem_total > 0) used_gib = (double)(mem_total - mem_avail) / (1024.0 * 1024.0);
+		server->cached_ram_ms = now_ram_ms;
 	}
+	double used_gib = server->cached_ram_gib;
 
 	char ram_txt[32];
 	snprintf(ram_txt, sizeof(ram_txt), "%.1f GiB", used_gib);
@@ -3780,6 +3953,7 @@ static int anim_timer_cb(void *data) {
 				if (server->cc_tree) {
 					wlr_scene_node_destroy(&server->cc_tree->node);
 					server->cc_tree = NULL;
+					server->cc_buf = NULL;
 				}
 			}
 		}
@@ -5437,19 +5611,17 @@ static void execute_screenshot(struct wm_server *server, bool copy_to_clipboard)
 	struct wm_output *out;
 	wl_list_for_each(out, &server->outputs, link) wlr_output_schedule_frame(out->wlr_output);
 
-	char cmd[512];
-	if (copy_to_clipboard) {
-		snprintf(cmd, sizeof(cmd), "sleep 0.08 && grim -g \"%d,%d %dx%d\" /tmp/win-ss.png && wl-copy -t image/png < /tmp/win-ss.png; rm -f /tmp/win-ss.png", sx, sy, sw, sh);
-	} else {
-		time_t now = time(NULL);
-		struct tm tm_now;
-		localtime_r(&now, &tm_now);
-		char ts[64];
-		strftime(ts, sizeof(ts), "%Y-%m-%d_%H-%M-%S", &tm_now);
-		snprintf(cmd, sizeof(cmd), "sleep 0.05 && mkdir -p ~/Pictures/Screenshots && grim -g \"%d,%d %dx%d\" ~/Pictures/Screenshots/sc-%s.png", sx, sy, sw, sh, ts);
-	}
-	wlr_log(WLR_INFO, "Screenshot cmd: %s", cmd);
-	spawn_command_async(server, cmd);
+	struct wm_task *t = calloc(1, sizeof(*t));
+	if (!t) return;
+	t->type = TASK_SCREENSHOT_AREA;
+	t->arg_bool = copy_to_clipboard;
+	snprintf(t->cmd, sizeof(t->cmd), "%d,%d %dx%d", sx, sy, sw, sh);
+	pthread_mutex_lock(&server->queue_mutex);
+	if (server->task_tail) server->task_tail->next = t;
+	else server->task_head = t;
+	server->task_tail = t;
+	pthread_cond_signal(&server->queue_cond);
+	pthread_mutex_unlock(&server->queue_mutex);
 }
 
 static struct wm_output *current_cursor_output(struct wm_server *server);
@@ -6617,7 +6789,6 @@ static void move_focused_to_workspace(struct wm_server *server, int delta) {
 	t->workspace = new_ws;
 	switch_workspace(server, out, new_ws);
 }
-
 
 static void focus_tile_direction(struct wm_server *server, int dir) {
 	struct wm_output *co = current_cursor_output(server);
@@ -8753,10 +8924,6 @@ static void poll_cc_async(struct wm_server *server) {
 }
 
 static void render_control_center_ui(struct wm_server *server) {
-	if (server->cc_tree) {
-		wlr_scene_node_destroy(&server->cc_tree->node);
-		server->cc_tree = NULL;
-	}
 	struct wm_output *out = current_cursor_output(server);
 	if (!out) return;
 	struct wlr_box ob;
@@ -9006,9 +9173,21 @@ static void render_control_center_ui(struct wm_server *server) {
 	buf->data = raw; buf->width = w; buf->height = h; buf->stride = stride;
 	bool first_open = !server->cc_active || server->cc_closing;
 	server->cc_closing = false;
-	server->cc_tree = wlr_scene_tree_create(&server->scene->tree);
-	wlr_scene_buffer_create(server->cc_tree, &buf->base);
-	wlr_buffer_drop(&buf->base);
+	if (server->cc_tree && server->cc_buf && !first_open &&
+	    server->cc_buf->dst_width == 0 && server->cc_buf->buffer &&
+	    server->cc_buf->buffer->width == w && server->cc_buf->buffer->height == h) {
+		wlr_scene_buffer_set_buffer(server->cc_buf, &buf->base);
+		wlr_buffer_drop(&buf->base);
+	} else {
+		if (server->cc_tree) {
+			wlr_scene_node_destroy(&server->cc_tree->node);
+			server->cc_tree = NULL;
+			server->cc_buf = NULL;
+		}
+		server->cc_tree = wlr_scene_tree_create(&server->scene->tree);
+		server->cc_buf = wlr_scene_buffer_create(server->cc_tree, &buf->base);
+		wlr_buffer_drop(&buf->base);
+	}
 	if (first_open) {
 		server->cc_anim_y = by - 14.0;
 		server->cc_target_y = by;
@@ -10106,13 +10285,13 @@ static void render_sys_panel_ui(struct wm_server *server) {
 	int cpu_pct = server->sys_cpu_pct;
 	double ram_u = server->sys_ram_used, ram_t = server->sys_ram_total;
 	double sw_u = server->sys_swap_used, sw_t = server->sys_swap_total;
-	double d_u = server->sys_disk_used, d_t = server->sys_disk_total;
-	double h_u = server->sys_home_used, h_t = server->sys_home_total;
-	bool has_home = server->sys_has_home;
+	int gpu_pct = server->sys_gpu_pct;
+	double vram_u = server->sys_vram_used, vram_t = server->sys_vram_total;
+	bool gpu_avail = server->sys_gpu_avail;
 	long up_s = server->sys_uptime_s;
 	pthread_mutex_unlock(&server->cc_mutex);
 
-	int n_bars = 3 + (sw_t > 0.05 ? 1 : 0) + (has_home ? 1 : 0);
+	int n_bars = 3 + (sw_t > 0.05 ? 1 : 0) + (vram_t > 0.05 ? 1 : 0);
 	int w = 330;
 	int h = 44 + n_bars * 42 + 8;
 	int bx = ob.x + 12;
@@ -10152,17 +10331,21 @@ static void render_sys_panel_ui(struct wm_server *server) {
 		bi++;
 	}
 
-	int d_pct = (d_t > 0.01) ? (int)llround(d_u * 100.0 / d_t) : 0;
-	snprintf(bars[bi].lbl, 16, "Disk /");
-	snprintf(bars[bi].val, 24, "%.0f/%.0fG", d_u, d_t);
-	bars[bi].pct = d_pct;
+	snprintf(bars[bi].lbl, 16, "GPU");
+	if (gpu_avail) {
+		snprintf(bars[bi].val, 24, "%d%%", gpu_pct);
+		bars[bi].pct = gpu_pct;
+	} else {
+		snprintf(bars[bi].val, 24, "N/A");
+		bars[bi].pct = 0;
+	}
 	bi++;
 
-	if (has_home) {
-		int h_pct = (h_t > 0.01) ? (int)llround(h_u * 100.0 / h_t) : 0;
-		snprintf(bars[bi].lbl, 16, "/home");
-		snprintf(bars[bi].val, 24, "%.0f/%.0fG", h_u, h_t);
-		bars[bi].pct = h_pct;
+	if (vram_t > 0.05) {
+		int v_pct = (int)llround(vram_u * 100.0 / vram_t);
+		snprintf(bars[bi].lbl, 16, "VRAM");
+		snprintf(bars[bi].val, 24, "%.1f/%.1fG", vram_u, vram_t);
+		bars[bi].pct = v_pct;
 		bi++;
 	}
 
