@@ -5610,7 +5610,7 @@ static void start_screenshot_mode(struct wm_server *server) {
 	}
 	wlr_scene_node_set_enabled(&server->ss_tree->node, false);
 	wlr_scene_node_raise_to_top(&server->ss_tree->node);
-	wlr_cursor_set_surface(server->cursor, NULL, 0, 0);
+	wlr_cursor_unset_image(server->cursor);
 	struct wm_output *out;
 	wl_list_for_each(out, &server->outputs, link) {
 		if (out->wlr_output && out->wlr_output->enabled) {
@@ -5687,7 +5687,7 @@ static void execute_screenshot(struct wm_server *server, bool copy_to_clipboard)
 	}
 
 	hide_screenshot_ui(server);
-	wlr_cursor_set_surface(server->cursor, NULL, 0, 0);
+	wlr_cursor_unset_image(server->cursor);
 	if (!server->ss_cursor_timer) {
 		server->ss_cursor_timer = wl_event_loop_add_timer(
 			wl_display_get_event_loop(server->wl_display),
@@ -5726,6 +5726,17 @@ static void take_fullscreen_screenshot(struct wm_server *server) {
 	struct wlr_box ob = {0};
 	if (co) wlr_output_layout_get_box(server->output_layout, co->wlr_output, &ob);
 	if (ob.width <= 0 || ob.height <= 0) return;
+	wlr_cursor_unset_image(server->cursor);
+	if (!server->ss_cursor_timer) {
+		server->ss_cursor_timer = wl_event_loop_add_timer(
+			wl_display_get_event_loop(server->wl_display),
+			ss_cursor_restore_cb, server
+		);
+	}
+	if (server->ss_cursor_timer) {
+		wl_event_source_timer_update(server->ss_cursor_timer, 200);
+	}
+	if (co && co->wlr_output) wlr_output_schedule_frame(co->wlr_output);
 	struct wm_task *t = calloc(1, sizeof(*t));
 	if (!t) return;
 	t->type = TASK_SCREENSHOT_FULL;
