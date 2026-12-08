@@ -23,6 +23,7 @@
 #include <strings.h>
 #include <sys/eventfd.h>
 #include <sys/inotify.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -115,6 +116,7 @@ enum wm_task_type {
 	TASK_POLL_SYS,
 	TASK_POLL_CC,
 	TASK_POLKIT_AUTH,
+	TASK_LOCK_AUTH,
 	TASK_LOAD_WALLPAPER,
 	TASK_LOAD_APP_ICON,
 	TASK_COLOR_PICK,
@@ -158,6 +160,7 @@ enum bind_action {
 	ACT_RELOAD,
 	ACT_EXIT,
 	ACT_POWER_MENU,
+	ACT_LOCK_SCREEN,
 };
 
 enum anim_kind {
@@ -232,6 +235,7 @@ struct wm_config {
 	int repeat_rate;
 	int repeat_delay;
 	char wallpaper[512];
+	char lock_wallpaper[512];
 
 	int output_w;
 	int output_h;
@@ -270,6 +274,7 @@ struct wm_raw_pixels {
 struct wm_wp_result {
 	char path[512];
 	bool blur;
+	int target_kind;
 	struct wm_raw_pixels pixels;
 	struct wm_wp_result *next;
 };
@@ -645,6 +650,20 @@ struct wm_server {
 	char pk_err[128];
 	bool pk_auth_done;
 	bool pk_auth_ok;
+
+	struct wlr_scene_tree *lock_tree;
+	bool lock_active, lock_closing, lock_verifying;
+	double lock_alpha, lock_vel_alpha;
+	bool lock_animating_alpha;
+	char lock_pw_buf[128];
+	bool lock_pw_show;
+	char lock_err[128];
+	bool lock_auth_done;
+	bool lock_auth_ok;
+	struct wlr_buffer *lock_wp_buf;
+	char cur_lock_wp_path[512];
+	bool lock_wp_loading;
+	char loading_lock_wp_path[512];
 
 	void *pw_dl;
 	void *pw_loop;
@@ -1352,6 +1371,7 @@ static void add_default_binds(struct wm_config *cfg) {
 		{0, true, XKB_KEY_space, ACT_SWITCH_LAYOUT, ""},
 		{0, true, XKB_KEY_r, ACT_RELOAD, ""},
 		{WLR_MODIFIER_ALT, false, XKB_KEY_space, ACT_POWER_MENU, ""},
+		{0, true, XKB_KEY_l, ACT_LOCK_SCREEN, ""},
 	};
 	cfg->bind_count = 0;
 	cfg->window_rule_count = 0;
@@ -1393,6 +1413,7 @@ static void write_default_config(const char *path) {
 		"scale = 1.0\n"
 		"transform = normal\n"
 		"# wallpaper = ~/Pictures/wall.png\n"
+		"# lock_wallpaper = ~/Pictures/lock.png\n"
     "# Add 'bar' in the end of output define to enable bar\n"
 		"# output.HDMI-A-1 = 1920x1080@60 1.0 normal\n"
 		"# wallpaper.HDMI-A-1 = ~/Pictures/wall_hdmi.png\n"
@@ -1434,6 +1455,7 @@ static void write_default_config(const char *path) {
 		"Alt+Tab = next_window\n"
 		"space = switch_layout\n"
 		"Alt+space = power_menu\n"
+		"l = lock_screen\n"
 		"\n[control_center]\n"
 		"width = 360\n"
 		"height = 420\n"
@@ -1444,6 +1466,8 @@ static void write_default_config(const char *path) {
 		"# rule = app_id:l-term proportion=0.5\n"
 		"# rule = app_id:mpv float\n"
 		"r = reload\n"
+		"\n[lock]\n"
+		"# wallpaper = ~/Pictures/lock.png\n"
 	);
 	fclose(f);
 }
@@ -1664,6 +1688,8 @@ static void load_config(struct wm_server *server) {
 		} else if (strcasecmp(section, "display") == 0) {
 			if (strcasecmp(key, "wallpaper") == 0) {
 				snprintf(cfg->wallpaper, sizeof(cfg->wallpaper), "%s", val);
+			} else if (strcasecmp(key, "lock_wallpaper") == 0) {
+				snprintf(cfg->lock_wallpaper, sizeof(cfg->lock_wallpaper), "%s", val);
 			} else if (strncmp(key, "wallpaper.", 10) == 0) {
 				const char *oname = key + 10;
 				struct wm_output_cfg *oc = NULL;
@@ -1726,6 +1752,10 @@ static void load_config(struct wm_server *server) {
 				cfg->output_transform = parse_transform(val);
 			} else if (strcasecmp(key, "bar") == 0) {
 				cfg->output_bar = (strcasecmp(val, "true") == 0 || strcmp(val, "1") == 0 || strcasecmp(val, "b") == 0 || strcasecmp(val, "bar") == 0);
+			}
+		} else if (strcasecmp(section, "lock") == 0) {
+			if (strcasecmp(key, "wallpaper") == 0) {
+				snprintf(cfg->lock_wallpaper, sizeof(cfg->lock_wallpaper), "%s", val);
 			}
 		} else if (strcasecmp(section, "autostart") == 0) {
 			if (strcasecmp(key, "exec") == 0 &&
@@ -1797,6 +1827,7 @@ static void load_config(struct wm_server *server) {
 			else if (strcasecmp(val, "switch_layout") == 0 || strcasecmp(val, "next_layout") == 0 || strcasecmp(val, "toggle_layout") == 0) b->action = ACT_SWITCH_LAYOUT;
 			else if (strcasecmp(val, "reload") == 0) b->action = ACT_RELOAD;
 			else if (strcasecmp(val, "power_menu") == 0 || strcasecmp(val, "session_menu") == 0) b->action = ACT_POWER_MENU;
+			else if (strcasecmp(val, "lock_screen") == 0 || strcasecmp(val, "lock") == 0) b->action = ACT_LOCK_SCREEN;
 			else if (strcasecmp(val, "exit") == 0) b->action = ACT_EXIT;
 			else continue;
 
@@ -1913,6 +1944,35 @@ static bool write_bgra_png(const char *out_path, const uint8_t *bgra, int cw, in
 }
 #endif
 
+struct wm_pam_msg {
+	int msg_style;
+	const char *msg;
+};
+
+struct wm_pam_resp {
+	char *resp;
+	int resp_retcode;
+};
+
+struct wm_pam_conv {
+	int (*conv)(int, const struct wm_pam_msg **, struct wm_pam_resp **, void *);
+	void *appdata_ptr;
+};
+
+static int wm_pam_conv_fn(int num_msg, const struct wm_pam_msg **msg, struct wm_pam_resp **resp, void *appdata) {
+	if (num_msg <= 0 || !msg || !resp) return 19;
+	struct wm_pam_resp *r = calloc((size_t)num_msg, sizeof(*r));
+	if (!r) return 12;
+	const char *pass = (const char *)appdata;
+	for (int i = 0; i < num_msg; i++) {
+		if (msg[i]->msg_style == 1 || msg[i]->msg_style == 2) {
+			r[i].resp = strdup(pass ? pass : "");
+		}
+	}
+	*resp = r;
+	return 0;
+}
+
 static void *worker_thread_main(void *arg) {
 	struct wm_server *server = arg;
 	for (;;) {
@@ -1968,6 +2028,7 @@ static void *worker_thread_main(void *arg) {
 			if (res) {
 				snprintf(res->path, sizeof(res->path), "%s", task->cmd);
 				res->blur = task->arg_bool;
+				res->target_kind = task->arg_int;
 				res->pixels = rp;
 				pthread_mutex_lock(&server->queue_mutex);
 				if (server->wp_done_tail) server->wp_done_tail->next = res;
@@ -2738,6 +2799,38 @@ static void *worker_thread_main(void *arg) {
 			uint64_t one = 1;
 			ssize_t ignored = write(server->notify_fd, &one, sizeof(one));
 			(void)ignored;
+		} else if (task->type == TASK_LOCK_AUTH) {
+			char user[64], pw[128];
+			snprintf(user, sizeof(user), "%.63s", task->cmd);
+			snprintf(pw, sizeof(pw), "%s", task->payload ? task->payload : "");
+			if (task->payload) {
+				memset(task->payload, 0, strlen(task->payload));
+				free(task->payload);
+			}
+			bool auth_ok = false;
+			void *pam_dl = dlopen("libpam.so.0", RTLD_LAZY);
+			if (!pam_dl) pam_dl = dlopen("libpam.so", RTLD_LAZY);
+			if (pam_dl) {
+				int (*p_start)(const char *, const char *, const struct wm_pam_conv *, void **) = dlsym(pam_dl, "pam_start");
+				int (*p_auth)(void *, int) = dlsym(pam_dl, "pam_authenticate");
+				int (*p_end)(void *, int) = dlsym(pam_dl, "pam_end");
+				if (p_start && p_auth && p_end) {
+					struct wm_pam_conv conv = {wm_pam_conv_fn, pw};
+					void *pamh = NULL;
+					if (p_start("login", user, &conv, &pamh) == 0 && pamh) {
+						int rc = p_auth(pamh, 0);
+						if (rc == 0) auth_ok = true;
+						p_end(pamh, rc);
+					}
+				}
+				dlclose(pam_dl);
+			}
+			memset(pw, 0, sizeof(pw));
+			__atomic_store_n(&server->lock_auth_ok, auth_ok, __ATOMIC_RELEASE);
+			__atomic_store_n(&server->lock_auth_done, true, __ATOMIC_RELEASE);
+			uint64_t one = 1;
+			ssize_t ignored = write(server->notify_fd, &one, sizeof(one));
+			(void)ignored;
 		}
 		free(task);
 	}
@@ -2753,6 +2846,15 @@ static void hide_power_menu(struct wm_server *server);
 static void render_polkit_modal(struct wm_server *server);
 static void hide_polkit_modal(struct wm_server *server);
 static void finish_polkit_auth(struct wm_server *server, bool ok);
+static void finish_lock_auth(struct wm_server *server, bool ok);
+static void focus_toplevel(struct wm_toplevel *toplevel);
+static void toggle_control_center(struct wm_server *server);
+static void render_lock_screen(struct wm_server *server);
+static void start_lock_screen(struct wm_server *server);
+static void sync_fullscreen_bar_nodes(struct wm_server *server);
+static bool output_has_fullscreen(struct wm_server *server, struct wm_output *out);
+static bool any_output_fullscreen(struct wm_server *server);
+static bool all_outputs_fullscreen(struct wm_server *server);
 static void render_volume_panel_ui(struct wm_server *server);
 static void hide_volume_panel(struct wm_server *server);
 static void render_calendar_panel_ui(struct wm_server *server);
@@ -2806,6 +2908,10 @@ static int handle_worker_notify(int fd, uint32_t mask, void *data) {
 		bool ok = __atomic_load_n(&server->pk_auth_ok, __ATOMIC_ACQUIRE);
 		finish_polkit_auth(server, ok);
 	}
+	if (__atomic_exchange_n(&server->lock_auth_done, false, __ATOMIC_ACQ_REL)) {
+		bool ok = __atomic_load_n(&server->lock_auth_ok, __ATOMIC_ACQUIRE);
+		finish_lock_auth(server, ok);
+	}
 	if (__atomic_exchange_n(&server->ss_full_done, false, __ATOMIC_ACQ_REL)) {
 		char spath[640], body[512];
 		pthread_mutex_lock(&server->cc_mutex);
@@ -2852,6 +2958,20 @@ static int handle_worker_notify(int fd, uint32_t mask, void *data) {
 		struct wm_wp_result *cur = wp_list;
 		wp_list = cur->next;
 		struct wlr_buffer *wbuf = wrap_raw_pixels(&cur->pixels);
+		if (cur->target_kind == 1) {
+			if (server->lock_wp_loading && strcmp(server->loading_lock_wp_path, cur->path) == 0) {
+				server->lock_wp_loading = false;
+				if (wbuf) {
+					if (server->lock_wp_buf) wlr_buffer_drop(server->lock_wp_buf);
+					server->lock_wp_buf = wlr_buffer_lock(wbuf);
+					snprintf(server->cur_lock_wp_path, sizeof(server->cur_lock_wp_path), "%s", cur->path);
+					if (server->lock_active) render_lock_screen(server);
+				}
+			}
+			if (wbuf) wlr_buffer_drop(wbuf);
+			free(cur);
+			continue;
+		}
 		struct wm_output *out;
 		wl_list_for_each(out, &server->outputs, link) {
 			if (out->wp_loading && strcmp(out->loading_wp_path, cur->path) == 0 && out->loading_wp_blur == cur->blur) {
@@ -3591,6 +3711,10 @@ static struct wlr_buffer *render_bar_buffer(struct wm_server *server, struct wm_
 }
 
 static void update_output_bar(struct wm_server *server, struct wm_output *out) {
+	if (output_has_fullscreen(server, out) || server->lock_active) {
+		if (out->bar_node) wlr_scene_node_set_enabled(&out->bar_node->node, false);
+		return;
+	}
 	if (!out->bar_enabled) {
 		if (out->bar_node) {
 			wlr_scene_node_destroy(&out->bar_node->node);
@@ -3609,6 +3733,7 @@ static void update_output_bar(struct wm_server *server, struct wm_output *out) {
 		wlr_scene_buffer_set_buffer(out->bar_node, buf);
 	}
 	wlr_buffer_drop(buf);
+	wlr_scene_node_set_enabled(&out->bar_node->node, true);
 	wlr_scene_node_set_position(&out->bar_node->node, ob.x, ob.y);
 	wlr_scene_node_place_above(&out->bar_node->node, &server->bg_tree->node);
 	if (server->overview_tree) wlr_scene_node_place_above(&out->bar_node->node, &server->overview_tree->node);
@@ -3628,9 +3753,16 @@ static int bar_timer_cb(void *data) {
 	static int prev_vol = -2;
 	static xkb_layout_index_t prev_lay = 999;
 	static int prev_tray = -1;
+	static int prev_lock_min = -1;
 	time_t now_t = time(NULL);
 	struct tm tm_now;
 	localtime_r(&now_t, &tm_now);
+	if (server->lock_active && tm_now.tm_min != prev_lock_min) {
+		prev_lock_min = tm_now.tm_min;
+		render_lock_screen(server);
+	} else if (!server->lock_active) {
+		prev_lock_min = -1;
+	}
 	int cur_vol = __atomic_load_n(&server->bar_vol, __ATOMIC_ACQUIRE);
 	int min_cnt = 0;
 	struct wm_toplevel *mt;
@@ -3648,7 +3780,7 @@ static int bar_timer_cb(void *data) {
 	bool any_bar = false;
 	struct wm_output *out;
 	wl_list_for_each(out, &server->outputs, link) {
-		if (out->bar_enabled) {
+		if (out->bar_enabled && !output_has_fullscreen(server, out) && !server->lock_active) {
 			any_bar = true;
 			if (need_bar_redraw) update_output_bar(server, out);
 		}
@@ -3660,7 +3792,7 @@ static int bar_timer_cb(void *data) {
 	if (server->vol_active && server->vol_drag_row < 0 && !server->vol_cmd_pending &&
 	    (monotonic_ms() - server->vol_last_cmd_ms >= 300) && (server->bar_tick % 2 == 0)) {
 		poll_mixer_async(server);
-	} else if (any_bar && !server->vol_cmd_pending && (monotonic_ms() - server->vol_last_cmd_ms >= 300) && (server->bar_tick % 2 == 0)) {
+	} else if (any_bar && !all_outputs_fullscreen(server) && !server->lock_active && !server->vol_cmd_pending && (monotonic_ms() - server->vol_last_cmd_ms >= 300) && (server->bar_tick % 2 == 0)) {
 		struct wm_task *t = calloc(1, sizeof(*t));
 		if (t) {
 			t->type = TASK_POLL_VOL;
@@ -3686,6 +3818,28 @@ static int anim_timer_cb(void *data) {
 	if (dt <= 0.0 || dt > 0.05) dt = 0.008;
 
 	bool any_active = false;
+
+	if ((server->lock_active || server->lock_closing) && server->lock_tree && server->lock_animating_alpha) {
+		double l_ta = server->lock_closing ? 0.0 : 1.0;
+		server->lock_animating_alpha = step_spring(&server->lock_alpha, l_ta, &server->lock_vel_alpha, &server->cfg.anims.overview_open_close, dt);
+		float a = (float)server->lock_alpha;
+		if (a < 0.0f) a = 0.0f;
+		if (a > 1.0f) a = 1.0f;
+		wlr_scene_node_for_each_buffer(&server->lock_tree->node, opacity_iter, &a);
+		if (server->lock_animating_alpha) {
+			any_active = true;
+		} else if (server->lock_closing) {
+			server->lock_closing = false;
+			server->lock_active = false;
+			if (server->lock_tree) {
+				wlr_scene_node_destroy(&server->lock_tree->node);
+				server->lock_tree = NULL;
+			}
+			sync_fullscreen_bar_nodes(server);
+			struct wm_toplevel *ft = focused_wm_toplevel(server);
+			if (ft) focus_toplevel(ft);
+		}
+	}
 
 	struct wm_output *out;
 	wl_list_for_each(out, &server->outputs, link) {
@@ -5477,6 +5631,13 @@ static void reload_runtime_config(struct wm_server *server) {
 	wl_list_for_each(kb, &server->keyboards, link) {
 		wlr_keyboard_set_repeat_info(kb->wlr_keyboard, server->cfg.repeat_rate, server->cfg.repeat_delay);
 	}
+	if (server->lock_active) {
+		const char *lwp = server->cfg.lock_wallpaper[0] ? server->cfg.lock_wallpaper : server->cfg.wallpaper;
+		if (strcmp(server->cur_lock_wp_path, lwp) != 0) {
+			if (server->lock_wp_buf) { wlr_buffer_drop(server->lock_wp_buf); server->lock_wp_buf = NULL; }
+			render_lock_screen(server);
+		}
+	}
 	if (server->overview_mode) layout_overview(server);
 	else layout_tiling(server, focused_wm_toplevel(server));
 }
@@ -5954,6 +6115,7 @@ static void raise_overlays(struct wm_server *server) {
 	if (server->pk_tree) wlr_scene_node_raise_to_top(&server->pk_tree->node);
 	if (server->notif_tree) wlr_scene_node_raise_to_top(&server->notif_tree->node);
 	if (server->ss_tree) wlr_scene_node_raise_to_top(&server->ss_tree->node);
+	if (server->lock_tree) wlr_scene_node_raise_to_top(&server->lock_tree->node);
 	if (server->warmth_tree && server->warmth_tree->node.enabled) wlr_scene_node_raise_to_top(&server->warmth_tree->node);
 }
 
@@ -6574,6 +6736,7 @@ static void toggle_maximize_toplevel(struct wm_toplevel *toplevel) {
 		apply_toplevel_opacity(toplevel);
 		layout_tiling(server, NULL);
 		start_anim_loop(server);
+		sync_fullscreen_bar_nodes(server);
 		wl_display_flush_clients(server->wl_display);
 	} else {
 		toplevel->is_fullscreen = false;
@@ -6601,6 +6764,7 @@ static void toggle_maximize_toplevel(struct wm_toplevel *toplevel) {
 			apply_toplevel_opacity(toplevel);
 		}
 		start_anim_loop(server);
+		sync_fullscreen_bar_nodes(server);
 		wl_display_flush_clients(server->wl_display);
 	}
 }
@@ -6890,6 +7054,7 @@ static void switch_workspace(struct wm_server *server, struct wm_output *out, in
 		}
 	}
 	update_output_bar(server, out);
+	sync_fullscreen_bar_nodes(server);
 	start_anim_loop(server);
 }
 
@@ -7906,6 +8071,10 @@ static void handle_new_pointer_constraint(struct wl_listener *listener, void *da
 }
 
 static void process_cursor_motion(struct wm_server *server, uint32_t time) {
+	if (server->lock_active || server->lock_closing) {
+		wlr_cursor_set_xcursor(server->cursor, server->cursor_mgr, "default");
+		return;
+	}
 	if (server->switcher_active) return;
 	if (server->color_picker_mode) {
 		wlr_cursor_set_xcursor(server->cursor, server->cursor_mgr, "crosshair");
@@ -9701,6 +9870,344 @@ static void finish_polkit_auth(struct wm_server *server, bool ok) {
 		snprintf(server->pk_err, sizeof(server->pk_err), "Authentication failed");
 		if (server->pk_active) render_polkit_modal(server);
 	}
+}
+
+static bool output_has_fullscreen(struct wm_server *server, struct wm_output *out) {
+	if (!server || !out || server->overview_mode || server->lock_active || server->lock_closing) return false;
+	struct wm_toplevel *t;
+	wl_list_for_each(t, &server->toplevels, link) {
+		if (t->is_fullscreen && !t->minimized && !t->closing &&
+		    output_for_toplevel(t) == out && t->workspace == out->active_ws) {
+			return true;
+		}
+	}
+	return false;
+}
+
+static bool any_output_fullscreen(struct wm_server *server) {
+	if (!server) return false;
+	struct wm_output *out;
+	wl_list_for_each(out, &server->outputs, link) {
+		if (output_has_fullscreen(server, out)) return true;
+	}
+	return false;
+}
+
+static bool all_outputs_fullscreen(struct wm_server *server) {
+	if (!server || wl_list_empty(&server->outputs)) return false;
+	struct wm_output *out;
+	wl_list_for_each(out, &server->outputs, link) {
+		if (!output_has_fullscreen(server, out)) return false;
+	}
+	return true;
+}
+
+static void sync_fullscreen_bar_nodes(struct wm_server *server) {
+	if (!server) return;
+	struct wm_output *out;
+	wl_list_for_each(out, &server->outputs, link) {
+		if (output_has_fullscreen(server, out) || server->lock_active) {
+			if (out->bar_node) wlr_scene_node_set_enabled(&out->bar_node->node, false);
+		} else if (out->bar_enabled) {
+			if (out->bar_node) wlr_scene_node_set_enabled(&out->bar_node->node, true);
+			else update_output_bar(server, out);
+		}
+	}
+}
+
+static struct wlr_buffer *make_solid_1x1_buffer(uint32_t argb) {
+	struct wm_pixel_buffer *buf = calloc(1, sizeof(*buf));
+	if (!buf) return NULL;
+	uint8_t *raw = malloc(4);
+	if (!raw) { free(buf); return NULL; }
+	((uint32_t *)raw)[0] = argb;
+	buf->data = raw;
+	buf->width = 1;
+	buf->height = 1;
+	buf->stride = 4;
+	wlr_buffer_init(&buf->base, &pixel_buffer_impl, 1, 1);
+	return &buf->base;
+}
+
+static void render_lock_screen(struct wm_server *server) {
+	if (!server || !server->lock_active) return;
+	if (server->lock_tree) {
+		wlr_scene_node_destroy(&server->lock_tree->node);
+		server->lock_tree = NULL;
+	}
+	server->lock_tree = wlr_scene_tree_create(&server->scene->tree);
+	if (!server->lock_tree) return;
+
+	const char *lwp = server->cfg.lock_wallpaper[0] ? server->cfg.lock_wallpaper : server->cfg.wallpaper;
+	if (server->lock_wp_buf && strcmp(server->cur_lock_wp_path, lwp) != 0) {
+		wlr_buffer_drop(server->lock_wp_buf);
+		server->lock_wp_buf = NULL;
+	}
+	if (!server->lock_wp_buf && lwp[0]) {
+		if (!server->lock_wp_loading || strcmp(server->loading_lock_wp_path, lwp) != 0) {
+			server->lock_wp_loading = true;
+			snprintf(server->loading_lock_wp_path, sizeof(server->loading_lock_wp_path), "%s", lwp);
+			struct wm_task *wtask = calloc(1, sizeof(*wtask));
+			if (wtask) {
+				wtask->type = TASK_LOAD_WALLPAPER;
+				snprintf(wtask->cmd, sizeof(wtask->cmd), "%s", lwp);
+				wtask->arg_bool = false;
+				wtask->arg_int = 1;
+				pthread_mutex_lock(&server->queue_mutex);
+				if (server->task_tail) server->task_tail->next = wtask;
+				else server->task_head = wtask;
+				server->task_tail = wtask;
+				pthread_cond_signal(&server->queue_cond);
+				pthread_mutex_unlock(&server->queue_mutex);
+			} else {
+				server->lock_wp_loading = false;
+			}
+		}
+	}
+
+	struct wm_output *primary = current_cursor_output(server);
+	if (!primary && !wl_list_empty(&server->outputs)) {
+		primary = wl_container_of(server->outputs.next, primary, link);
+	}
+
+	uint32_t bg_argb = 0xFF000000u |
+		((uint32_t)llround(server->cfg.canvas_color[0] * 255.0f) << 16) |
+		((uint32_t)llround(server->cfg.canvas_color[1] * 255.0f) << 8) |
+		(uint32_t)llround(server->cfg.canvas_color[2] * 255.0f);
+	struct wlr_buffer *solid_bg = server->lock_wp_buf ? NULL : make_solid_1x1_buffer(bg_argb);
+	struct wlr_buffer *dim_buf = make_solid_1x1_buffer(0x52000000u);
+
+	struct wm_output *out;
+	wl_list_for_each(out, &server->outputs, link) {
+		struct wlr_box ob;
+		wlr_output_layout_get_box(server->output_layout, out->wlr_output, &ob);
+		if (ob.width <= 0 || ob.height <= 0) continue;
+
+		if (server->lock_wp_buf) {
+			struct wlr_scene_buffer *sb = wlr_scene_buffer_create(server->lock_tree, server->lock_wp_buf);
+			int bw = server->lock_wp_buf->width;
+			int bh = server->lock_wp_buf->height;
+			if (bw > 0 && bh > 0) {
+				double scale_x = (double)ob.width / bw;
+				double scale_y = (double)ob.height / bh;
+				double scale = scale_x > scale_y ? scale_x : scale_y;
+				double src_w = ob.width / scale;
+				double src_h = ob.height / scale;
+				double sx = (bw - src_w) / 2.0;
+				double sy = (bh - src_h) / 2.0;
+				if (sx < 0.0) sx = 0.0;
+				if (sy < 0.0) sy = 0.0;
+				if (sx + src_w > bw) src_w = bw - sx;
+				if (sy + src_h > bh) src_h = bh - sy;
+				struct wlr_fbox src_box = { .x = sx, .y = sy, .width = src_w, .height = src_h };
+				wlr_scene_buffer_set_source_box(sb, &src_box);
+			}
+			wlr_scene_buffer_set_dest_size(sb, ob.width, ob.height);
+			wlr_scene_node_set_position(&sb->node, ob.x, ob.y);
+		} else if (solid_bg) {
+			struct wlr_scene_buffer *sb = wlr_scene_buffer_create(server->lock_tree, solid_bg);
+			wlr_scene_buffer_set_dest_size(sb, ob.width, ob.height);
+			wlr_scene_node_set_position(&sb->node, ob.x, ob.y);
+		}
+		if (dim_buf) {
+			struct wlr_scene_buffer *db = wlr_scene_buffer_create(server->lock_tree, dim_buf);
+			wlr_scene_buffer_set_dest_size(db, ob.width, ob.height);
+			wlr_scene_node_set_position(&db->node, ob.x, ob.y);
+		}
+
+		if (out == primary) {
+			int cw = 360, ch = 220;
+			if (cw > ob.width - 32) cw = ob.width - 32;
+			if (ch > ob.height - 32) ch = ob.height - 32;
+			if (cw >= 160 && ch >= 140) {
+				size_t stride = (size_t)cw * 4;
+				uint8_t *raw = calloc((size_t)ch, stride);
+				if (raw) {
+					uint32_t *px = (uint32_t *)raw;
+					int r = server->cfg.corner_radius > 0 ? server->cfg.corner_radius : 10;
+					if (r > 14) r = 14;
+					float bgc[4] = {0.09f, 0.08f, 0.08f, 0.78f};
+					float bdr[4] = {server->cfg.accent_color[0], server->cfg.accent_color[1], server->cfg.accent_color[2], 0.85f};
+					for (int y = 0; y < ch; y++) {
+						for (int x = 0; x < cw; x++) {
+							double dx = 0.0, dy = 0.0;
+							if (x < r) dx = (r - 0.5) - x;
+							else if (x >= cw - r) dx = x - (cw - r - 0.5);
+							if (y < r) dy = (r - 0.5) - y;
+							else if (y >= ch - r) dy = y - (ch - r - 0.5);
+							double outer_cov = 1.0, bdr_cov = 0.0;
+							if (dx > 0.0 && dy > 0.0) {
+								double dist = sqrt(dx * dx + dy * dy);
+								outer_cov = (double)r - dist + 0.5;
+								if (outer_cov < 0.0) outer_cov = 0.0;
+								if (outer_cov > 1.0) outer_cov = 1.0;
+								double inner_cov = dist - (double)(r - 1) + 0.5;
+								if (inner_cov < 0.0) inner_cov = 0.0;
+								if (inner_cov > 1.0) inner_cov = 1.0;
+								bdr_cov = outer_cov < inner_cov ? outer_cov : inner_cov;
+							} else if (x == 0 || x == cw - 1 || y == 0 || y == ch - 1) bdr_cov = 1.0;
+							if (outer_cov > 0.001) {
+								double bg_cov = outer_cov - bdr_cov;
+								if (bg_cov < 0.0) bg_cov = 0.0;
+								uint8_t A = (uint8_t)llround(fmin(1.0, bgc[3]*bg_cov + bdr[3]*bdr_cov) * 255.0);
+								uint8_t R = (uint8_t)llround(fmin(1.0, bgc[0]*bgc[3]*bg_cov + bdr[0]*bdr[3]*bdr_cov) * 255.0);
+								uint8_t G = (uint8_t)llround(fmin(1.0, bgc[1]*bgc[3]*bg_cov + bdr[1]*bdr[3]*bdr_cov) * 255.0);
+								uint8_t B = (uint8_t)llround(fmin(1.0, bgc[2]*bgc[3]*bg_cov + bdr[2]*bdr[3]*bdr_cov) * 255.0);
+								px[y * cw + x] = ((uint32_t)A << 24) | ((uint32_t)R << 16) | ((uint32_t)G << 8) | B;
+							}
+						}
+					}
+
+					time_t now_t = time(NULL);
+					struct tm tm_now;
+					localtime_r(&now_t, &tm_now);
+					char time_str[16], date_str[48];
+					snprintf(time_str, sizeof(time_str), "%02d:%02d", tm_now.tm_hour, tm_now.tm_min);
+					strftime(date_str, sizeof(date_str), "%a, %d %b %Y", &tm_now);
+
+					bar_fill_rect(px, cw, ch, 24, 118, cw - 48, 38, 0xCC1E1C1A);
+
+					char masked[64];
+					size_t plen = strlen(server->lock_pw_buf);
+					if (server->lock_verifying) {
+						snprintf(masked, sizeof(masked), "Verifying...");
+					} else if (plen == 0) {
+						snprintf(masked, sizeof(masked), "Password_");
+					} else if (server->lock_pw_show) {
+						snprintf(masked, sizeof(masked), "%.24s_", server->lock_pw_buf);
+					} else {
+						size_t show_n = plen > 24 ? 24 : plen;
+						memset(masked, '*', show_n);
+						masked[show_n] = '_';
+						masked[show_n + 1] = '\0';
+					}
+
+					int time_w = (int)strlen(time_str) * 24;
+					int date_w = (int)strlen(date_str) * 12;
+					fb_draw_text(px, cw, cw, ch, (cw - time_w) / 2, 24, 4, 0xFFF5F2EE, time_str);
+					fb_draw_text(px, cw, cw, ch, (cw - date_w) / 2, 68, 2, 0xFFB8B0A8, date_str);
+					fb_draw_text(px, cw, cw, ch, 34, 130, 2, plen == 0 ? 0xFF8A827A : 0xFFF5F2EE, masked);
+					if (server->lock_err[0]) {
+						fb_draw_text(px, cw, cw, ch, 26, 172, 2, 0xFFFF6E6E, server->lock_err);
+					} else {
+						fb_draw_text(px, cw, cw, ch, 26, 178, 1, 0xFF9C948C, "Enter: unlock   Tab: show/hide");
+					}
+
+					struct wm_raw_pixels crp = { raw, cw, ch, stride };
+					struct wlr_buffer *cbuf = wrap_raw_pixels(&crp);
+					if (cbuf) {
+						struct wlr_scene_buffer *csb = wlr_scene_buffer_create(server->lock_tree, cbuf);
+						wlr_scene_node_set_position(&csb->node, ob.x + (ob.width - cw) / 2, ob.y + (ob.height - ch) / 2);
+						wlr_buffer_drop(cbuf);
+					} else {
+						free(raw);
+					}
+				}
+			}
+		}
+	}
+
+	if (solid_bg) wlr_buffer_drop(solid_bg);
+	if (dim_buf) wlr_buffer_drop(dim_buf);
+
+	float a = (float)server->lock_alpha;
+	if (a < 0.0f) a = 0.0f;
+	if (a > 1.0f) a = 1.0f;
+	wlr_scene_node_for_each_buffer(&server->lock_tree->node, opacity_iter, &a);
+	wlr_scene_node_raise_to_top(&server->lock_tree->node);
+}
+
+static void submit_lock_auth(struct wm_server *server) {
+	if (!server->lock_active || server->lock_verifying || server->lock_closing) return;
+	server->lock_verifying = true;
+	server->lock_err[0] = '\0';
+	render_lock_screen(server);
+	struct wm_task *t = calloc(1, sizeof(*t));
+	if (!t) {
+		server->lock_verifying = false;
+		snprintf(server->lock_err, sizeof(server->lock_err), "Out of memory");
+		render_lock_screen(server);
+		return;
+	}
+	struct passwd *pw = getpwuid(getuid());
+	const char *uname = (pw && pw->pw_name) ? pw->pw_name : "root";
+	t->type = TASK_LOCK_AUTH;
+	snprintf(t->cmd, sizeof(t->cmd), "%.63s", uname);
+	t->payload = strdup(server->lock_pw_buf);
+	pthread_mutex_lock(&server->queue_mutex);
+	if (server->task_tail) server->task_tail->next = t;
+	else server->task_head = t;
+	server->task_tail = t;
+	pthread_cond_signal(&server->queue_cond);
+	pthread_mutex_unlock(&server->queue_mutex);
+}
+
+static void finish_lock_auth(struct wm_server *server, bool ok) {
+	server->lock_verifying = false;
+	if (!server->lock_active) {
+		memset(server->lock_pw_buf, 0, sizeof(server->lock_pw_buf));
+		return;
+	}
+	if (ok) {
+		memset(server->lock_pw_buf, 0, sizeof(server->lock_pw_buf));
+		server->lock_err[0] = '\0';
+		server->lock_closing = true;
+		server->lock_animating_alpha = true;
+		start_anim_loop(server);
+	} else {
+		memset(server->lock_pw_buf, 0, sizeof(server->lock_pw_buf));
+		snprintf(server->lock_err, sizeof(server->lock_err), "Wrong password");
+		render_lock_screen(server);
+	}
+}
+
+static void start_lock_screen(struct wm_server *server) {
+	if (!server || server->lock_active) return;
+	if (server->overview_mode) toggle_overview(server);
+	if (server->launcher_active) toggle_launcher(server);
+	if (server->switcher_active) {
+		server->switcher_active = false;
+		if (server->switcher_tree) { wlr_scene_node_destroy(&server->switcher_tree->node); server->switcher_tree = NULL; }
+	}
+	if (server->pm_active) hide_power_menu(server);
+	if (server->wifi_pw_active) hide_wifi_pw_modal(server);
+	if (server->tray_menu_active) hide_tray_menu(server);
+	if (server->min_active) toggle_minimized_menu(server);
+	if (server->cc_active) toggle_control_center(server);
+	if (server->vol_active) {
+		server->vol_active = false;
+		if (server->vol_tree) { wlr_scene_node_destroy(&server->vol_tree->node); server->vol_tree = NULL; server->vol_buf = NULL; }
+	}
+	if (server->cal_active) {
+		server->cal_active = false;
+		if (server->cal_tree) { wlr_scene_node_destroy(&server->cal_tree->node); server->cal_tree = NULL; }
+	}
+	if (server->sys_active) {
+		server->sys_active = false;
+		if (server->sys_tree) { wlr_scene_node_destroy(&server->sys_tree->node); server->sys_tree = NULL; }
+	}
+	if (server->screenshot_mode) hide_screenshot_ui(server);
+	server->color_picker_mode = false;
+
+	if (server->active_constraint) {
+		wlr_pointer_constraint_v1_send_deactivated(server->active_constraint);
+		server->active_constraint = NULL;
+	}
+	wlr_seat_keyboard_clear_focus(server->seat);
+	wlr_seat_pointer_clear_focus(server->seat);
+
+	server->lock_active = true;
+	server->lock_closing = false;
+	server->lock_verifying = false;
+	memset(server->lock_pw_buf, 0, sizeof(server->lock_pw_buf));
+	server->lock_pw_show = false;
+	server->lock_err[0] = '\0';
+	server->lock_alpha = 0.0;
+	server->lock_vel_alpha = 0.0;
+	server->lock_animating_alpha = true;
+	sync_fullscreen_bar_nodes(server);
+	render_lock_screen(server);
+	start_anim_loop(server);
 }
 
 static void cancel_polkit_auth(struct wm_server *server) {
@@ -12274,6 +12781,7 @@ static void start_xwayland_satellite(struct wm_server *server) {
 static void server_cursor_button(struct wl_listener *listener, void *data) {
 	struct wm_server *server = wl_container_of(listener, server, cursor_button);
 	struct wlr_pointer_button_event *event = data;
+	if (server->lock_active || server->lock_closing) return;
 	if (server->color_picker_mode) {
 		if (event->state == WL_POINTER_BUTTON_STATE_PRESSED) {
 			int px_x = (int)llround(server->cursor->x);
@@ -13315,6 +13823,9 @@ static bool execute_wm_action(struct wm_server *server, enum bind_action action,
 	case ACT_POWER_MENU:
 		toggle_power_menu(server);
 		return true;
+	case ACT_LOCK_SCREEN:
+		start_lock_screen(server);
+		return true;
 	case ACT_RELOAD:
 		reload_runtime_config(server);
 		return true;
@@ -13354,6 +13865,7 @@ static bool parse_ipc_command(const char *raw, enum bind_action *out_act, char *
 	if (strcasecmp(s, "switch_layout") == 0 || strcasecmp(s, "next_layout") == 0) { *out_act = ACT_SWITCH_LAYOUT; return true; }
 	if (strcasecmp(s, "reload") == 0) { *out_act = ACT_RELOAD; return true; }
 	if (strcasecmp(s, "power_menu") == 0 || strcasecmp(s, "session_menu") == 0) { *out_act = ACT_POWER_MENU; return true; }
+	if (strcasecmp(s, "lock_screen") == 0 || strcasecmp(s, "lock") == 0) { *out_act = ACT_LOCK_SCREEN; return true; }
 	if (strcasecmp(s, "exit") == 0 || strcasecmp(s, "quit") == 0) { *out_act = ACT_EXIT; return true; }
 	if (strcasecmp(s, "center") == 0 || strcasecmp(s, "center_window") == 0 || strcasecmp(s, "center window") == 0) { *out_act = ACT_CENTER_WINDOW; return true; }
 	if (strcasecmp(s, "col_width_full") == 0 || strcasecmp(s, "col width full") == 0 || strcasecmp(s, "full width") == 0) { *out_act = ACT_COL_WIDTH_FULL; return true; }
@@ -13575,6 +14087,40 @@ static void keyboard_handle_key(struct wl_listener *listener, void *data) {
 			server->ln_repeat_kb = NULL;
 			if (server->ln_repeat_timer) wl_event_source_timer_update(server->ln_repeat_timer, 0);
 		}
+	}
+
+	if (server->lock_active || server->lock_closing) {
+		if (event->state == WL_KEYBOARD_KEY_STATE_PRESSED && !server->lock_closing && !server->lock_verifying) {
+			xkb_keysym_t sym = xkb_state_key_get_one_sym(keyboard->wlr_keyboard->xkb_state, keycode);
+			if (sym == XKB_KEY_Return || sym == XKB_KEY_KP_Enter) {
+				submit_lock_auth(server);
+			} else if (sym == XKB_KEY_Tab) {
+				server->lock_pw_show = !server->lock_pw_show;
+				render_lock_screen(server);
+			} else if (sym == XKB_KEY_Escape) {
+				memset(server->lock_pw_buf, 0, sizeof(server->lock_pw_buf));
+				server->lock_err[0] = '\0';
+				render_lock_screen(server);
+			} else if (sym == XKB_KEY_BackSpace) {
+				size_t plen = strlen(server->lock_pw_buf);
+				if (modifiers & WLR_MODIFIER_CTRL) memset(server->lock_pw_buf, 0, sizeof(server->lock_pw_buf));
+				else if (plen > 0) server->lock_pw_buf[plen - 1] = '\0';
+				server->lock_err[0] = '\0';
+				render_lock_screen(server);
+			} else {
+				char utf8[16];
+				int n = xkb_state_key_get_utf8(keyboard->wlr_keyboard->xkb_state, keycode, utf8, sizeof(utf8));
+				if (n > 0 && (unsigned char)utf8[0] >= 0x20) {
+					size_t plen = strlen(server->lock_pw_buf);
+					if (plen + (size_t)n < sizeof(server->lock_pw_buf)) {
+						strcat(server->lock_pw_buf, utf8);
+						server->lock_err[0] = '\0';
+						render_lock_screen(server);
+					}
+				}
+			}
+		}
+		return;
 	}
 
 	if (server->pk_active && event->state == WL_KEYBOARD_KEY_STATE_PRESSED) {
@@ -13927,7 +14473,8 @@ static void output_frame(struct wl_listener *listener, void *data) {
 	struct wlr_scene_output *scene_output =
 		wlr_scene_get_scene_output(server->scene, output->wlr_output);
 
-	if (server->overview_mode) {
+	bool fs_out = output_has_fullscreen(server, output);
+	if (!fs_out && server->overview_mode) {
 		struct wm_toplevel *t;
 		wl_list_for_each(t, &server->toplevels, link) {
 			struct wm_output *tout = output_for_toplevel(t);
@@ -13941,7 +14488,7 @@ static void output_frame(struct wl_listener *listener, void *data) {
 	if (server->warmth_tree && output->warmth_rect && output->warmth_rect->node.enabled && !output->ss_freeze_node) {
 		wlr_scene_node_raise_to_top(&server->warmth_tree->node);
 	}
-	if (server->screenshot_mode) {
+	if (!fs_out && server->screenshot_mode) {
 		if (output->ss_freeze_node) wlr_scene_node_raise_to_top(&output->ss_freeze_node->node);
 		if (server->ss_tree && server->ss_tree->node.enabled) wlr_scene_node_raise_to_top(&server->ss_tree->node);
 	}
@@ -14659,6 +15206,17 @@ static void xdg_toplevel_commit(struct wl_listener *listener, void *data) {
 		wlr_scene_node_set_position(&toplevel->scene_tree->node, new_x, new_y);
 	}
 
+	if (toplevel->is_fullscreen && !toplevel->animating_alpha && toplevel->anim_alpha >= 0.999) {
+		struct wm_output *fout = output_for_toplevel(toplevel);
+		if (fout) {
+			struct wlr_box fob = {0};
+			wlr_output_layout_get_box(server->output_layout, fout->wlr_output, &fob);
+			if (fob.width > 0 && fob.height > 0 && toplevel->frame_w == fob.width && toplevel->frame_h == fob.height) {
+				return;
+			}
+		}
+	}
+
 	struct wlr_box geo = toplevel->xdg_toplevel->base->geometry;
 	if (toplevel_is_tiled(toplevel) && !toplevel->is_fullscreen && !toplevel->maximized) {
 		struct wm_output *tout = output_for_toplevel(toplevel);
@@ -14735,9 +15293,11 @@ static void xdg_toplevel_destroy(struct wl_listener *listener, void *data) {
 	}
 
 	bool was_min = toplevel->minimized;
+	bool was_fs = toplevel->is_fullscreen;
 	free(toplevel);
 	if (was_min) tray_redraw_bars(server);
-	malloc_trim(0);
+	if (was_fs) sync_fullscreen_bar_nodes(server);
+	if (!any_output_fullscreen(server)) malloc_trim(0);
 }
 
 static void xdg_toplevel_request_move(
@@ -14825,10 +15385,12 @@ static void xdg_toplevel_request_fullscreen(
 		update_toplevel_decorations(toplevel);
 		apply_toplevel_opacity(toplevel);
 		layout_tiling(server, NULL);
+		sync_fullscreen_bar_nodes(server);
 		wl_display_flush_clients(server->wl_display);
 	} else {
 		toplevel->is_fullscreen = false;
 		wlr_xdg_toplevel_set_fullscreen(toplevel->xdg_toplevel, false);
+		sync_fullscreen_bar_nodes(server);
 		if (toplevel->maximized) {
 			toplevel->maximized = false;
 			if (out && out->tiling_mode && !toplevel->force_floating) {
@@ -15016,6 +15578,7 @@ static void print_usage(const char *prog) {
 		"  color_picker                   Pick pixel color under cursor (#RRGGBB to clipboard)\n"
 		"  switch_layout | next_layout    Switch keyboard layout\n"
 		"  power_menu | session_menu      Toggle power/session menu\n"
+		"  lock_screen | lock             Lock screen\n"
 		"  reload                         Reload config.ini\n"
 		"  exit | quit                    Exit compositor\n\n"
 		"Tiling & navigation IPC commands:\n"
@@ -15100,6 +15663,7 @@ int main(int argc, char *argv[]) {
 	sa.sa_handler = SIG_IGN;
 	sa.sa_flags = SA_NOCLDWAIT;
 	sigaction(SIGCHLD, &sa, NULL);
+	setpriority(PRIO_PROCESS, 0, -5);
 
 	struct wm_server *server = calloc(1, sizeof(*server));
 	if (!server) return 1;
@@ -15444,6 +16008,7 @@ int main(int argc, char *argv[]) {
 
 	hide_switcher(server);
 	if (server->corner_arc_active) wlr_buffer_drop(server->corner_arc_active);
+	if (server->lock_wp_buf) wlr_buffer_drop(server->lock_wp_buf);
 	if (server->corner_arc_inactive) wlr_buffer_drop(server->corner_arc_inactive);
 	for (int i = 0; i < server->app_count; i++) {
 		if (server->apps[i].icon_buf) wlr_buffer_drop(server->apps[i].icon_buf);
