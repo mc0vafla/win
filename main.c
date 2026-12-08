@@ -661,6 +661,7 @@ struct wm_server {
 	bool lock_auth_done;
 	bool lock_auth_ok;
 	struct wlr_buffer *lock_wp_buf;
+	struct wm_toplevel *lock_prev_focus;
 	char cur_lock_wp_path[512];
 	bool lock_wp_loading;
 	char loading_lock_wp_path[512];
@@ -2945,6 +2946,7 @@ static void hide_polkit_modal(struct wm_server *server);
 static void finish_polkit_auth(struct wm_server *server, bool ok);
 static void finish_lock_auth(struct wm_server *server, bool ok);
 static void focus_toplevel(struct wm_toplevel *toplevel);
+static struct wm_output *current_cursor_output(struct wm_server *server);
 static void toggle_control_center(struct wm_server *server);
 static void render_lock_screen(struct wm_server *server);
 static void start_lock_screen(struct wm_server *server);
@@ -3933,7 +3935,19 @@ static int anim_timer_cb(void *data) {
 				server->lock_tree = NULL;
 			}
 			sync_fullscreen_bar_nodes(server);
-			struct wm_toplevel *ft = focused_wm_toplevel(server);
+			struct wm_toplevel *ft = server->lock_prev_focus;
+			server->lock_prev_focus = NULL;
+			if (!ft || ft->minimized || ft->closing) {
+				ft = NULL;
+				struct wm_output *co = current_cursor_output(server);
+				struct wm_toplevel *cand;
+				wl_list_for_each(cand, &server->toplevels, link) {
+					if (!cand->minimized && !cand->closing && (!co || (output_for_toplevel(cand) == co && cand->workspace == co->active_ws))) {
+						ft = cand;
+						break;
+					}
+				}
+			}
 			if (ft) focus_toplevel(ft);
 			if (!any_output_fullscreen(server)) malloc_trim(0);
 		}
@@ -5342,7 +5356,7 @@ static struct wlr_buffer *load_wallpaper_buffer(const char *raw_path, bool blur)
 		uint8_t *tmp = malloc(pb->stride * (size_t)bh);
 		if (tmp && bw > 2 && bh > 2) {
 			memcpy(tmp, pb->data, pb->stride * (size_t)bh);
-			for (int pass = 0; pass < 3; pass++) {
+			for (int pass = 0; pass < 6; pass++) {
 				for (int y = 0; y < bh; y++) {
 					uint8_t *drow = pb->data + (size_t)y * pb->stride;
 					uint8_t *trow = tmp + (size_t)y * pb->stride;
@@ -10054,7 +10068,7 @@ static void render_lock_screen(struct wm_server *server) {
 	if (!server->lock_wp_buf && lwp[0]) {
 		struct wm_output *wout;
 		wl_list_for_each(wout, &server->outputs, link) {
-			if (wout->wp_buf && !wout->cur_wp_blur && strcmp(wout->cur_wp_path, lwp) == 0) {
+			if (wout->wp_buf && wout->cur_wp_blur && strcmp(wout->cur_wp_path, lwp) == 0) {
 				server->lock_wp_buf = wlr_buffer_lock(wout->wp_buf);
 				snprintf(server->cur_lock_wp_path, sizeof(server->cur_lock_wp_path), "%s", lwp);
 				break;
@@ -10069,7 +10083,7 @@ static void render_lock_screen(struct wm_server *server) {
 			if (wtask) {
 				wtask->type = TASK_LOAD_WALLPAPER;
 				snprintf(wtask->cmd, sizeof(wtask->cmd), "%s", lwp);
-				wtask->arg_bool = false;
+				wtask->arg_bool = true;
 				wtask->arg_int = 1;
 				pthread_mutex_lock(&server->queue_mutex);
 				if (server->task_tail) server->task_tail->next = wtask;
@@ -10311,6 +10325,7 @@ static void start_lock_screen(struct wm_server *server) {
 		wlr_pointer_constraint_v1_send_deactivated(server->active_constraint);
 		server->active_constraint = NULL;
 	}
+	server->lock_prev_focus = focused_wm_toplevel(server);
 	wlr_seat_keyboard_clear_focus(server->seat);
 	wlr_seat_pointer_clear_focus(server->seat);
 
@@ -15191,6 +15206,7 @@ static void xdg_toplevel_unmap(struct wl_listener *listener, void *data) {
 	if (toplevel->scene_tree) wlr_scene_node_set_enabled(&toplevel->scene_tree->node, false);
 	if (toplevel == server->grabbed_toplevel) reset_cursor_mode(server);
 	if (toplevel == server->last_hover_toplevel) server->last_hover_toplevel = NULL;
+	if (toplevel == server->lock_prev_focus) server->lock_prev_focus = NULL;
 
 	wl_list_remove(&toplevel->link);
 	wl_list_init(&toplevel->link);
@@ -15384,6 +15400,7 @@ static void xdg_toplevel_destroy(struct wl_listener *listener, void *data) {
 
 	if (toplevel == server->grabbed_toplevel) reset_cursor_mode(server);
 	if (toplevel == server->last_hover_toplevel) server->last_hover_toplevel = NULL;
+	if (toplevel == server->lock_prev_focus) server->lock_prev_focus = NULL;
 
 	wl_list_remove(&toplevel->link);
 	wl_list_remove(&toplevel->tile_link);
