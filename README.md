@@ -44,3 +44,5 @@ some of them are optional, like power-profiles-daemon or xwayland-satellite, but
 git clone https://github.com/mc0vafla/win.git
 cd win
 make
+```
+i run it from tty with "dbus-run-session win"

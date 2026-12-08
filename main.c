@@ -354,6 +354,9 @@ struct wm_server {
 	struct wl_listener new_input;
 	struct wl_listener request_cursor;
 	struct wl_listener request_set_selection;
+	struct wl_listener request_start_drag;
+	struct wl_listener start_drag;
+	struct wlr_scene_tree *drag_icon_tree;
 	struct wl_list keyboards;
 
 	enum cursor_mode cursor_mode;
@@ -6296,6 +6299,7 @@ static void raise_overlays(struct wm_server *server) {
 	if (server->pk_tree) wlr_scene_node_raise_to_top(&server->pk_tree->node);
 	if (server->notif_tree) wlr_scene_node_raise_to_top(&server->notif_tree->node);
 	if (server->ss_tree) wlr_scene_node_raise_to_top(&server->ss_tree->node);
+	if (server->drag_icon_tree && server->seat && server->seat->drag) wlr_scene_node_raise_to_top(&server->drag_icon_tree->node);
 	if (server->lock_tree) wlr_scene_node_raise_to_top(&server->lock_tree->node);
 	if (server->warmth_tree && server->warmth_tree->node.enabled) wlr_scene_node_raise_to_top(&server->warmth_tree->node);
 }
@@ -8443,6 +8447,11 @@ static void process_cursor_motion(struct wm_server *server, uint32_t time) {
 
 	if (!toplevel || !surface) {
 		wlr_cursor_set_xcursor(server->cursor, server->cursor_mgr, "default");
+	}
+	if (server->seat->drag && server->drag_icon_tree) {
+		wlr_scene_node_set_position(&server->drag_icon_tree->node,
+			(int)llround(server->cursor->x), (int)llround(server->cursor->y));
+		wlr_scene_node_raise_to_top(&server->drag_icon_tree->node);
 	}
 	if (surface) {
 		wlr_seat_pointer_notify_enter(server->seat, surface, sx, sy);
@@ -14683,6 +14692,28 @@ static void seat_request_set_selection(
 	wlr_seat_set_selection(server->seat, event->source, event->serial);
 }
 
+static void seat_request_start_drag(struct wl_listener *listener, void *data) {
+	struct wm_server *server = wl_container_of(listener, server, request_start_drag);
+	struct wlr_seat_request_start_drag_event *event = data;
+	if (server->lock_active || server->lock_closing) return;
+	if (wlr_seat_validate_pointer_grab_serial(server->seat, event->origin, event->serial)) {
+		wlr_seat_start_pointer_drag(server->seat, event->drag, event->serial);
+		return;
+	}
+	wlr_log(WLR_DEBUG, "Ignoring request_start_drag: invalid serial");
+}
+
+static void seat_start_drag(struct wl_listener *listener, void *data) {
+	struct wm_server *server = wl_container_of(listener, server, start_drag);
+	struct wlr_drag *drag = data;
+	if (drag && drag->icon && server->drag_icon_tree) {
+		wlr_scene_drag_icon_create(server->drag_icon_tree, drag->icon);
+		wlr_scene_node_set_position(&server->drag_icon_tree->node,
+			(int)llround(server->cursor->x), (int)llround(server->cursor->y));
+		wlr_scene_node_raise_to_top(&server->drag_icon_tree->node);
+	}
+}
+
 static void send_offws_frame_done_iter(struct wlr_surface *surface, int sx, int sy, void *data) {
 	(void)sx;
 	(void)sy;
@@ -16107,6 +16138,7 @@ int main(int argc, char *argv[]) {
 	server->bg_tree = wlr_scene_tree_create(&server->scene->tree);
 	wlr_scene_node_lower_to_bottom(&server->bg_tree->node);
 	server->warmth_tree = wlr_scene_tree_create(&server->scene->tree);
+	server->drag_icon_tree = wlr_scene_tree_create(&server->scene->tree);
 
 	server->resize_outline = wlr_scene_tree_create(&server->scene->tree);
 	for (int i = 0; i < 4; i++) {
@@ -16207,6 +16239,10 @@ int main(int argc, char *argv[]) {
 	wl_signal_add(&server->seat->events.request_set_cursor, &server->request_cursor);
 	server->request_set_selection.notify = seat_request_set_selection;
 	wl_signal_add(&server->seat->events.request_set_selection, &server->request_set_selection);
+	server->request_start_drag.notify = seat_request_start_drag;
+	wl_signal_add(&server->seat->events.request_start_drag, &server->request_start_drag);
+	server->start_drag.notify = seat_start_drag;
+	wl_signal_add(&server->seat->events.start_drag, &server->start_drag);
 	server->cursor_shape_mgr = wlr_cursor_shape_manager_v1_create(server->wl_display, 1);
 	if (server->cursor_shape_mgr) {
 		server->request_set_cursor_shape.notify = seat_request_set_cursor_shape;
