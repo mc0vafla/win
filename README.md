@@ -36,7 +36,7 @@ xwayland-satellite
 fish
 ```
 
-some of them are optional, like power-profiles-daemon or xwayland-satellite, but in case u want all functions please install all listed here dependencies
+Some of them are optional, like power-profiles-daemon or xwayland-satellite, but in case u want all functions please install all listed here dependencies
 
 ## Installation
 
@@ -45,5 +45,4 @@ git clone https://github.com/mc0vafla/win.git
 cd win
 make
 ```
-copy binary file either to /usr/bin or /usr/local/bin or ~/.local/bin
-to run it use "dbus-run-session win"
+Copy binary file either to /usr/bin or /usr/local/bin or ~/.local/bin. To run it use "dbus-run-session win"
