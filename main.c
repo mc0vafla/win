@@ -2139,6 +2139,27 @@ static void *worker_thread_main(void *arg) {
 			free(task->payload);
 		} else if (task->type == TASK_SCAN_APPS) {
 			scan_desktop_apps(server);
+			int n_apps = server->app_count;
+			for (int ai = 0; ai < n_apps && !server->workers_stop; ai++) {
+				if (!server->apps[ai].icon[0] || server->apps[ai].icon_buf) continue;
+				struct wm_raw_pixels rp = load_icon_raw_by_name(server->apps[ai].icon);
+				struct wm_icon_result *res = calloc(1, sizeof(*res));
+				if (res) {
+					res->app_idx = ai;
+					snprintf(res->icon_name, sizeof(res->icon_name), "%.255s", server->apps[ai].icon);
+					res->pixels = rp;
+					pthread_mutex_lock(&server->queue_mutex);
+					if (server->icon_done_tail) server->icon_done_tail->next = res;
+					else server->icon_done_head = res;
+					server->icon_done_tail = res;
+					pthread_mutex_unlock(&server->queue_mutex);
+				} else {
+					free(rp.data);
+				}
+			}
+			uint64_t one = 1;
+			ssize_t ignored = write(server->notify_fd, &one, sizeof(one));
+			(void)ignored;
 		} else if (task->type == TASK_LOAD_WALLPAPER) {
 			struct wm_raw_pixels rp = load_wallpaper_raw(task->cmd, task->arg_bool);
 			struct wm_wp_result *res = calloc(1, sizeof(*res));
@@ -2969,6 +2990,7 @@ static void focus_toplevel(struct wm_toplevel *toplevel);
 static struct wm_output *current_cursor_output(struct wm_server *server);
 static void toggle_control_center(struct wm_server *server);
 static void render_lock_screen(struct wm_server *server);
+static void preload_lock_wallpaper(struct wm_server *server);
 static void start_lock_screen(struct wm_server *server);
 static void sync_fullscreen_bar_nodes(struct wm_server *server);
 static bool output_has_fullscreen(struct wm_server *server, struct wm_output *out);
@@ -5765,11 +5787,12 @@ static void reload_runtime_config(struct wm_server *server) {
 	wl_list_for_each(kb, &server->keyboards, link) {
 		wlr_keyboard_set_repeat_info(kb->wlr_keyboard, server->cfg.repeat_rate, server->cfg.repeat_delay);
 	}
-	if (server->lock_active) {
+	{
 		const char *lwp = server->cfg.lock_wallpaper[0] ? server->cfg.lock_wallpaper : server->cfg.wallpaper;
 		if (strcmp(server->cur_lock_wp_path, lwp) != 0) {
 			if (server->lock_wp_buf) { wlr_buffer_drop(server->lock_wp_buf); server->lock_wp_buf = NULL; }
-			render_lock_screen(server);
+			if (server->lock_active) render_lock_screen(server);
+			else preload_lock_wallpaper(server);
 		}
 	}
 	if (server->overview_mode) layout_overview(server);
@@ -10085,6 +10108,31 @@ static struct wlr_buffer *make_solid_1x1_buffer(uint32_t argb) {
 	buf->stride = 4;
 	wlr_buffer_init(&buf->base, &pixel_buffer_impl, 1, 1);
 	return &buf->base;
+}
+
+static void preload_lock_wallpaper(struct wm_server *server) {
+	if (!server) return;
+	const char *lwp = server->cfg.lock_wallpaper[0] ? server->cfg.lock_wallpaper : server->cfg.wallpaper;
+	if (!lwp[0]) return;
+	if (server->lock_wp_buf && strcmp(server->cur_lock_wp_path, lwp) == 0) return;
+	if (server->lock_wp_loading && strcmp(server->loading_lock_wp_path, lwp) == 0) return;
+	server->lock_wp_loading = true;
+	snprintf(server->loading_lock_wp_path, sizeof(server->loading_lock_wp_path), "%s", lwp);
+	struct wm_task *wtask = calloc(1, sizeof(*wtask));
+	if (wtask) {
+		wtask->type = TASK_LOAD_WALLPAPER;
+		snprintf(wtask->cmd, sizeof(wtask->cmd), "%s", lwp);
+		wtask->arg_bool = true;
+		wtask->arg_int = 1;
+		pthread_mutex_lock(&server->queue_mutex);
+		if (server->task_tail) server->task_tail->next = wtask;
+		else server->task_head = wtask;
+		server->task_tail = wtask;
+		pthread_cond_signal(&server->queue_cond);
+		pthread_mutex_unlock(&server->queue_mutex);
+	} else {
+		server->lock_wp_loading = false;
+	}
 }
 
 static void render_lock_screen(struct wm_server *server) {
@@ -14635,6 +14683,13 @@ static void seat_request_set_selection(
 	wlr_seat_set_selection(server->seat, event->source, event->serial);
 }
 
+static void send_offws_frame_done_iter(struct wlr_surface *surface, int sx, int sy, void *data) {
+	(void)sx;
+	(void)sy;
+	const struct timespec *now = data;
+	wlr_surface_send_frame_done(surface, now);
+}
+
 static void output_frame(struct wl_listener *listener, void *data) {
 	(void)data;
 	struct wm_output *output = wl_container_of(listener, output, frame);
@@ -14678,6 +14733,14 @@ static void output_frame(struct wl_listener *listener, void *data) {
 	struct timespec now;
 	clock_gettime(CLOCK_MONOTONIC, &now);
 	wlr_scene_output_send_frame_done(scene_output, &now);
+	struct wm_toplevel *ot;
+	wl_list_for_each(ot, &server->toplevels, link) {
+		if (!ot->minimized && !ot->closing && ot->xdg_toplevel && ot->xdg_toplevel->base &&
+		    ot->xdg_toplevel->base->surface && ot->xdg_toplevel->base->surface->mapped &&
+		    output_for_toplevel(ot) == output && (ot->workspace != output->active_ws || fs_out)) {
+			wlr_xdg_surface_for_each_surface(ot->xdg_toplevel->base, send_offws_frame_done_iter, &now);
+		}
+	}
 }
 
 static void apply_output_warmth(struct wm_server *server, struct wm_output *out) {
@@ -15973,6 +16036,8 @@ int main(int argc, char *argv[]) {
 	}
 
 	init_worker_pool(server);
+	preload_lock_wallpaper(server);
+	poll_sys_async(server);
 	server->inotify_fd = -1;
 	init_config_watcher(server);
 	server->ipc_fd = -1;
