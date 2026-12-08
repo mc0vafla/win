@@ -45,4 +45,5 @@ git clone https://github.com/mc0vafla/win.git
 cd win
 make
 ```
-i run it from tty with "dbus-run-session win"
+copy binary file either to /usr/bin or /usr/local/bin or ~/.local/bin
+to run it use "dbus-run-session win"
