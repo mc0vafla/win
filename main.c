@@ -401,6 +401,7 @@ struct wm_server {
 	int ss_sel_x, ss_sel_y, ss_sel_w, ss_sel_h;
 	struct wlr_scene_tree *ss_tree;
 	struct wl_event_source *ss_cursor_timer;
+	struct wl_event_source *ss_freeze_timer;
 	struct wlr_scene_rect *ss_dim[4];
 	struct wlr_scene_rect *ss_bdr[4];
 	bool ov_animating_scale;
@@ -5842,9 +5843,25 @@ static void init_config_watcher(struct wm_server *server) {
 	);
 }
 
+static void ss_freeze_apply_idle(void *data);
+
+static int ss_freeze_timeout_cb(void *data) {
+	struct wm_server *server = data;
+	if (!server->screenshot_mode) return 0;
+	struct wm_output *out;
+	wl_list_for_each(out, &server->outputs, link) {
+		out->ss_freeze_pending = false;
+	}
+	ss_freeze_apply_idle(server);
+	return 0;
+}
+
 static void hide_screenshot_ui(struct wm_server *server) {
 	server->screenshot_mode = false;
 	server->ss_dragging = false;
+	if (server->ss_freeze_timer) {
+		wl_event_source_timer_update(server->ss_freeze_timer, 0);
+	}
 	if (server->ss_tree) {
 		wlr_scene_node_destroy(&server->ss_tree->node);
 		server->ss_tree = NULL;
@@ -5961,6 +5978,15 @@ static void start_screenshot_mode(struct wm_server *server) {
 			out->ss_freeze_pending = true;
 			wlr_output_schedule_frame(out->wlr_output);
 		}
+	}
+	if (!server->ss_freeze_timer) {
+		server->ss_freeze_timer = wl_event_loop_add_timer(
+			wl_display_get_event_loop(server->wl_display),
+			ss_freeze_timeout_cb, server
+		);
+	}
+	if (server->ss_freeze_timer) {
+		wl_event_source_timer_update(server->ss_freeze_timer, 120);
 	}
 }
 
@@ -14896,6 +14922,14 @@ static void ss_freeze_apply_idle(void *data) {
 	if (!server->screenshot_mode) return;
 	struct wm_output *out;
 	wl_list_for_each(out, &server->outputs, link) {
+		if (out->wlr_output && out->wlr_output->enabled && out->ss_freeze_pending) {
+			return;
+		}
+	}
+	if (server->ss_freeze_timer) {
+		wl_event_source_timer_update(server->ss_freeze_timer, 0);
+	}
+	wl_list_for_each(out, &server->outputs, link) {
 		if (!out->ss_freeze_raw || out->ss_freeze_node) continue;
 		int bw = out->ss_freeze_w, bh = out->ss_freeze_h;
 		struct wm_pixel_buffer *pbuf = calloc(1, sizeof(*pbuf));
@@ -14963,7 +14997,15 @@ static void output_commit_cb(struct wl_listener *listener, void *data) {
 							output->ss_freeze_raw = raw;
 							output->ss_freeze_w = bw;
 							output->ss_freeze_h = bh;
-							if (!server->ss_freeze_idle_pending) {
+							bool any_pending = false;
+							struct wm_output *o;
+							wl_list_for_each(o, &server->outputs, link) {
+								if (o->wlr_output && o->wlr_output->enabled && o->ss_freeze_pending) {
+									any_pending = true;
+									break;
+								}
+							}
+							if (!any_pending && !server->ss_freeze_idle_pending) {
 								server->ss_freeze_idle_pending = true;
 								wl_event_loop_add_idle(
 									wl_display_get_event_loop(server->wl_display),
@@ -16413,6 +16455,7 @@ int main(int argc, char *argv[]) {
 	if (server->anim_timer) wl_event_source_remove(server->anim_timer);
 	if (server->resize_timer) wl_event_source_remove(server->resize_timer);
 	if (server->ss_cursor_timer) wl_event_source_remove(server->ss_cursor_timer);
+	if (server->ss_freeze_timer) wl_event_source_remove(server->ss_freeze_timer);
 	pthread_mutex_destroy(&server->child_pid_mutex);
 	wl_display_destroy_clients(server->wl_display);
 	wlr_scene_node_destroy(&server->scene->tree.node);
