@@ -74,7 +74,7 @@
 #include <pango/pangocairo.h>
 #endif
 
-#define WM_WORKER_THREADS 4
+#define WM_WORKER_THREADS 2
 #define RESIZE_THROTTLE_MS 16
 #define ANIM_TICK_MS 7
 #define MAX_BINDS 64
@@ -725,6 +725,7 @@ struct wm_output {
 	bool ss_freeze_pending;
 	struct wlr_scene_buffer *ss_freeze_node;
 	uint8_t *ss_freeze_raw;
+	struct wlr_buffer *ss_freeze_buf;
 	int ss_freeze_w;
 	int ss_freeze_h;
 };
@@ -942,7 +943,7 @@ static struct wlr_buffer *load_image_via_pixbuf(const char *path) {
 #endif
 
 #ifdef HAVE_LIBPNG
-static struct wlr_buffer *load_png_from_fp(FILE *fp) {
+static struct wlr_buffer *load_png_from_fp_max(FILE *fp, int max_w, int max_h) {
 	uint8_t header[8];
 	if (fread(header, 1, 8, fp) != 8 || png_sig_cmp(header, 0, 8)) {
 		return NULL;
@@ -967,6 +968,10 @@ static struct wlr_buffer *load_png_from_fp(FILE *fp) {
 
 	int width = (int)png_get_image_width(png, info);
 	int height = (int)png_get_image_height(png, info);
+	if (width <= 0 || height <= 0) {
+		png_destroy_read_struct(&png, &info, NULL);
+		return NULL;
+	}
 	png_byte color_type = png_get_color_type(png, info);
 	png_byte bit_depth = png_get_bit_depth(png, info);
 
@@ -980,52 +985,144 @@ static struct wlr_buffer *load_png_from_fp(FILE *fp) {
 		png_set_filler(png, 0xFF, PNG_FILLER_AFTER);
 	if (color_type == PNG_COLOR_TYPE_GRAY || color_type == PNG_COLOR_TYPE_GRAY_ALPHA)
 		png_set_gray_to_rgb(png);
+
+	int interlace = png_get_interlace_type(png, info);
 	png_read_update_info(png, info);
 
-	size_t stride = (size_t)width * 4;
-	uint8_t *rgba = malloc(stride * (size_t)height);
-	png_bytep *rows = malloc(sizeof(png_bytep) * (size_t)height);
-	if (!rgba || !rows) {
-		free(rgba);
-		free(rows);
+	int out_w = width, out_h = height;
+	if (max_w > 0 && max_h > 0 && (width > max_w || height > max_h)) {
+		double sx = (double)max_w / (double)width;
+		double sy = (double)max_h / (double)height;
+		double sc = sx < sy ? sx : sy;
+		out_w = (int)llround((double)width * sc);
+		out_h = (int)llround((double)height * sc);
+		if (out_w < 1) out_w = 1;
+		if (out_h < 1) out_h = 1;
+	}
+
+	size_t out_stride = (size_t)out_w * 4;
+	uint8_t *out_rgba = malloc(out_stride * (size_t)out_h);
+	if (!out_rgba) {
 		png_destroy_read_struct(&png, &info, NULL);
 		return NULL;
 	}
-	for (int y = 0; y < height; y++) rows[y] = rgba + (size_t)y * stride;
-	png_read_image(png, rows);
-	free(rows);
-	png_destroy_read_struct(&png, &info, NULL);
 
-	for (int i = 0; i < width * height; i++) {
-		uint8_t r = rgba[i * 4 + 0];
-		uint8_t g = rgba[i * 4 + 1];
-		uint8_t b = rgba[i * 4 + 2];
-		uint8_t a = rgba[i * 4 + 3];
-		rgba[i * 4 + 0] = (uint8_t)((b * a) / 255);
-		rgba[i * 4 + 1] = (uint8_t)((g * a) / 255);
-		rgba[i * 4 + 2] = (uint8_t)((r * a) / 255);
-		rgba[i * 4 + 3] = a;
+	if (interlace == PNG_INTERLACE_NONE && (out_w != width || out_h != height)) {
+		uint8_t *row_buf = malloc((size_t)width * 4);
+		if (!row_buf) {
+			free(out_rgba);
+			png_destroy_read_struct(&png, &info, NULL);
+			return NULL;
+		}
+		int next_dy = 0;
+		int next_sy = 0;
+		for (int y = 0; y < height; y++) {
+			png_read_row(png, row_buf, NULL);
+			while (next_dy < out_h && y == next_sy) {
+				uint8_t *drow = out_rgba + (size_t)next_dy * out_stride;
+				for (int x = 0; x < out_w; x++) {
+					int sx_i = (int)((long long)x * width / out_w);
+					if (sx_i >= width) sx_i = width - 1;
+					uint8_t r = row_buf[sx_i * 4 + 0];
+					uint8_t g = row_buf[sx_i * 4 + 1];
+					uint8_t b = row_buf[sx_i * 4 + 2];
+					uint8_t a = row_buf[sx_i * 4 + 3];
+					drow[x * 4 + 0] = (uint8_t)((b * a) / 255);
+					drow[x * 4 + 1] = (uint8_t)((g * a) / 255);
+					drow[x * 4 + 2] = (uint8_t)((r * a) / 255);
+					drow[x * 4 + 3] = a;
+				}
+				next_dy++;
+				next_sy = (next_dy < out_h) ? (int)((long long)next_dy * height / out_h) : height;
+				if (next_sy >= height) next_sy = height - 1;
+			}
+		}
+		free(row_buf);
+		png_destroy_read_struct(&png, &info, NULL);
+	} else if (out_w == width && out_h == height) {
+		png_bytep *rows = malloc(sizeof(png_bytep) * (size_t)height);
+		if (!rows) {
+			free(out_rgba);
+			png_destroy_read_struct(&png, &info, NULL);
+			return NULL;
+		}
+		for (int y = 0; y < height; y++) rows[y] = out_rgba + (size_t)y * out_stride;
+		png_read_image(png, rows);
+		free(rows);
+		png_destroy_read_struct(&png, &info, NULL);
+		for (int i = 0; i < out_w * out_h; i++) {
+			uint8_t r = out_rgba[i * 4 + 0];
+			uint8_t g = out_rgba[i * 4 + 1];
+			uint8_t b = out_rgba[i * 4 + 2];
+			uint8_t a = out_rgba[i * 4 + 3];
+			out_rgba[i * 4 + 0] = (uint8_t)((b * a) / 255);
+			out_rgba[i * 4 + 1] = (uint8_t)((g * a) / 255);
+			out_rgba[i * 4 + 2] = (uint8_t)((r * a) / 255);
+			out_rgba[i * 4 + 3] = a;
+		}
+	} else {
+		size_t full_stride = (size_t)width * 4;
+		uint8_t *full_rgba = malloc(full_stride * (size_t)height);
+		png_bytep *rows = malloc(sizeof(png_bytep) * (size_t)height);
+		if (!full_rgba || !rows) {
+			free(full_rgba);
+			free(rows);
+			free(out_rgba);
+			png_destroy_read_struct(&png, &info, NULL);
+			return NULL;
+		}
+		for (int y = 0; y < height; y++) rows[y] = full_rgba + (size_t)y * full_stride;
+		png_read_image(png, rows);
+		free(rows);
+		png_destroy_read_struct(&png, &info, NULL);
+		for (int y = 0; y < out_h; y++) {
+			int sy_i = (int)((long long)y * height / out_h);
+			if (sy_i >= height) sy_i = height - 1;
+			const uint8_t *srow = full_rgba + (size_t)sy_i * full_stride;
+			uint8_t *drow = out_rgba + (size_t)y * out_stride;
+			for (int x = 0; x < out_w; x++) {
+				int sx_i = (int)((long long)x * width / out_w);
+				if (sx_i >= width) sx_i = width - 1;
+				uint8_t r = srow[sx_i * 4 + 0];
+				uint8_t g = srow[sx_i * 4 + 1];
+				uint8_t b = srow[sx_i * 4 + 2];
+				uint8_t a = srow[sx_i * 4 + 3];
+				drow[x * 4 + 0] = (uint8_t)((b * a) / 255);
+				drow[x * 4 + 1] = (uint8_t)((g * a) / 255);
+				drow[x * 4 + 2] = (uint8_t)((r * a) / 255);
+				drow[x * 4 + 3] = a;
+			}
+		}
+		free(full_rgba);
 	}
 
 	struct wm_pixel_buffer *buf = calloc(1, sizeof(*buf));
 	if (!buf) {
-		free(rgba);
+		free(out_rgba);
 		return NULL;
 	}
-	wlr_buffer_init(&buf->base, &pixel_buffer_impl, width, height);
-	buf->data = rgba;
-	buf->width = width;
-	buf->height = height;
-	buf->stride = stride;
+	wlr_buffer_init(&buf->base, &pixel_buffer_impl, out_w, out_h);
+	buf->data = out_rgba;
+	buf->width = out_w;
+	buf->height = out_h;
+	buf->stride = out_stride;
 	return &buf->base;
 }
 
-static struct wlr_buffer *load_png_as_wlr_buffer(const char *path) {
+static struct wlr_buffer *load_png_from_fp(FILE *fp) {
+	return load_png_from_fp_max(fp, 0, 0);
+}
+
+static struct wlr_buffer *load_png_as_wlr_buffer_max(const char *path, int max_w, int max_h) {
 	FILE *fp = fopen(path, "rb");
 	if (!fp) return NULL;
-	struct wlr_buffer *b = load_png_from_fp(fp);
+	struct wlr_buffer *b = load_png_from_fp_max(fp, max_w, max_h);
 	fclose(fp);
 	return b;
+}
+
+static struct wlr_buffer *load_png_as_wlr_buffer(const char *path) {
+	return load_png_as_wlr_buffer_max(path, 1920, 1080);
 }
 
 static struct wlr_buffer *load_svg_via_rsvg(const char *path) {
@@ -1063,7 +1160,7 @@ static struct wlr_buffer *try_load_icon_file(const char *path) {
 	if (len > 4 && strcasecmp(path + len - 4, ".svg") == 0) {
 		return load_svg_via_rsvg(path);
 	}
-	return load_png_as_wlr_buffer(path);
+	return load_png_as_wlr_buffer_max(path, 64, 64);
 #else
 	(void)path;
 	return NULL;
@@ -2603,7 +2700,7 @@ static void *worker_thread_main(void *arg) {
 				task->payload = NULL;
 			}
 			if (!ss_ok && out_path[0]) {
-				usleep(60000);
+				usleep(120000);
 				char geom[64];
 				snprintf(geom, sizeof(geom), "%.63s", task->cmd);
 				pid_t gpid = fork();
@@ -3838,6 +3935,7 @@ static int anim_timer_cb(void *data) {
 			sync_fullscreen_bar_nodes(server);
 			struct wm_toplevel *ft = focused_wm_toplevel(server);
 			if (ft) focus_toplevel(ft);
+			if (!any_output_fullscreen(server)) malloc_trim(0);
 		}
 	}
 
@@ -4038,6 +4136,7 @@ static int anim_timer_cb(void *data) {
 					wlr_scene_node_destroy(&server->launcher_tree->node);
 					server->launcher_tree = NULL;
 				}
+				if (!any_output_fullscreen(server)) malloc_trim(0);
 			}
 		}
 	}
@@ -4153,6 +4252,7 @@ static int anim_timer_cb(void *data) {
 					server->cc_tree = NULL;
 					server->cc_buf = NULL;
 				}
+				if (!any_output_fullscreen(server)) malloc_trim(0);
 			}
 		}
 		if (server->cc_active && !server->cc_closing) {
@@ -5696,14 +5796,15 @@ static void hide_screenshot_ui(struct wm_server *server) {
 			wlr_scene_node_destroy(&out->ss_freeze_node->node);
 			out->ss_freeze_node = NULL;
 		}
-		free(out->ss_freeze_raw);
-		out->ss_freeze_raw = NULL;
+		if (out->ss_freeze_buf) { wlr_buffer_drop(out->ss_freeze_buf); out->ss_freeze_buf = NULL; out->ss_freeze_raw = NULL; }
+		else { free(out->ss_freeze_raw); out->ss_freeze_raw = NULL; }
 		out->ss_freeze_w = 0;
 		out->ss_freeze_h = 0;
 	}
 	memset(server->ss_dim, 0, sizeof(server->ss_dim));
 	memset(server->ss_bdr, 0, sizeof(server->ss_bdr));
 	wlr_cursor_set_xcursor(server->cursor, server->cursor_mgr, "default");
+	if (!any_output_fullscreen(server)) malloc_trim(0);
 }
 
 static void update_screenshot_ui(struct wm_server *server) {
@@ -5725,6 +5826,13 @@ static void update_screenshot_ui(struct wm_server *server) {
 		for (int i = 0; i < 4; i++) wlr_scene_node_set_enabled(&server->ss_bdr[i]->node, false);
 		return;
 	}
+
+	if (sx < ob.x) { sw -= (ob.x - sx); sx = ob.x; }
+	if (sy < ob.y) { sh -= (ob.y - sy); sy = ob.y; }
+	if (sx + sw > ob.x + ob.width) sw = (ob.x + ob.width) - sx;
+	if (sy + sh > ob.y + ob.height) sh = (ob.y + ob.height) - sy;
+	if (sw < 1) sw = 1;
+	if (sh < 1) sh = 1;
 
 	wlr_scene_node_set_position(&server->ss_dim[0]->node, ob.x, ob.y);
 	wlr_scene_rect_set_size(server->ss_dim[0], ob.width, sy > ob.y ? sy - ob.y : 0);
@@ -9942,6 +10050,16 @@ static void render_lock_screen(struct wm_server *server) {
 	if (server->lock_wp_buf && strcmp(server->cur_lock_wp_path, lwp) != 0) {
 		wlr_buffer_drop(server->lock_wp_buf);
 		server->lock_wp_buf = NULL;
+	}
+	if (!server->lock_wp_buf && lwp[0]) {
+		struct wm_output *wout;
+		wl_list_for_each(wout, &server->outputs, link) {
+			if (wout->wp_buf && !wout->cur_wp_blur && strcmp(wout->cur_wp_path, lwp) == 0) {
+				server->lock_wp_buf = wlr_buffer_lock(wout->wp_buf);
+				snprintf(server->cur_lock_wp_path, sizeof(server->cur_lock_wp_path), "%s", lwp);
+				break;
+			}
+		}
 	}
 	if (!server->lock_wp_buf && lwp[0]) {
 		if (!server->lock_wp_loading || strcmp(server->loading_lock_wp_path, lwp) != 0) {
@@ -14635,21 +14753,17 @@ static void ss_freeze_apply_idle(void *data) {
 	wl_list_for_each(out, &server->outputs, link) {
 		if (!out->ss_freeze_raw || out->ss_freeze_node) continue;
 		int bw = out->ss_freeze_w, bh = out->ss_freeze_h;
-		size_t sz = (size_t)bw * (size_t)bh * 4;
-		uint8_t *copy = malloc(sz);
-		if (!copy) continue;
-		memcpy(copy, out->ss_freeze_raw, sz);
 		struct wm_pixel_buffer *pbuf = calloc(1, sizeof(*pbuf));
-		if (!pbuf) { free(copy); continue; }
+		if (!pbuf) continue;
 		wlr_buffer_init(&pbuf->base, &pixel_buffer_impl, bw, bh);
-		pbuf->data = copy;
+		pbuf->data = out->ss_freeze_raw;
 		pbuf->width = bw;
 		pbuf->height = bh;
 		pbuf->stride = (size_t)bw * 4;
+		out->ss_freeze_buf = &pbuf->base;
 		struct wlr_box ob = {0};
 		wlr_output_layout_get_box(server->output_layout, out->wlr_output, &ob);
-		out->ss_freeze_node = wlr_scene_buffer_create(&server->scene->tree, &pbuf->base);
-		wlr_buffer_drop(&pbuf->base);
+		out->ss_freeze_node = wlr_scene_buffer_create(&server->scene->tree, out->ss_freeze_buf);
 		if (out->ss_freeze_node) {
 			wlr_scene_node_set_position(&out->ss_freeze_node->node, ob.x, ob.y);
 			if (ob.width > 0 && ob.height > 0) {
@@ -14731,8 +14845,8 @@ static void output_destroy(struct wl_listener *listener, void *data) {
 	wl_list_remove(&output->request_state.link);
 	wl_list_remove(&output->destroy.link);
 	if (output->ss_freeze_node) wlr_scene_node_destroy(&output->ss_freeze_node->node);
-	free(output->ss_freeze_raw);
-	output->ss_freeze_raw = NULL;
+	if (output->ss_freeze_buf) { wlr_buffer_drop(output->ss_freeze_buf); output->ss_freeze_buf = NULL; output->ss_freeze_raw = NULL; }
+	else { free(output->ss_freeze_raw); output->ss_freeze_raw = NULL; }
 	if (output->warmth_rect) wlr_scene_node_destroy(&output->warmth_rect->node);
 	if (output->bar_node) wlr_scene_node_destroy(&output->bar_node->node);
 	if (output->ws_canvas_tree) wlr_scene_node_destroy(&output->ws_canvas_tree->node);
@@ -15664,6 +15778,8 @@ int main(int argc, char *argv[]) {
 	sa.sa_flags = SA_NOCLDWAIT;
 	sigaction(SIGCHLD, &sa, NULL);
 	setpriority(PRIO_PROCESS, 0, -5);
+	mallopt(M_ARENA_MAX, 2);
+	mallopt(M_TRIM_THRESHOLD, 64 * 1024);
 
 	struct wm_server *server = calloc(1, sizeof(*server));
 	if (!server) return 1;
