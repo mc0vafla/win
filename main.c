@@ -384,6 +384,7 @@ struct wm_server {
 	bool ov_closing;
 	bool screenshot_mode;
 	bool ss_freeze_idle_pending;
+	bool ss_cursor_hidden;
 	bool color_picker_mode;
 	bool cp_done;
 	int cp_r, cp_g, cp_b;
@@ -2647,6 +2648,7 @@ static void *worker_thread_main(void *arg) {
 				char ts[64];
 				strftime(ts, sizeof(ts), "%Y-%m-%d_%H-%M-%S", &tm_now);
 				snprintf(out_path, sizeof(out_path), "%s/sc-%s.png", dir2, ts);
+				usleep(50000);
 				snprintf(geom, sizeof(geom), "%.63s", task->cmd);
 				pid_t gpid = fork();
 				if (gpid == 0) {
@@ -5835,6 +5837,11 @@ static void hide_screenshot_ui(struct wm_server *server) {
 	}
 	memset(server->ss_dim, 0, sizeof(server->ss_dim));
 	memset(server->ss_bdr, 0, sizeof(server->ss_bdr));
+	server->ss_cursor_hidden = false;
+	if (server->warmth_tree && server->cfg.color_temp > 0 && server->cfg.color_temp < 6500) {
+		wlr_scene_node_set_enabled(&server->warmth_tree->node, true);
+		wlr_scene_node_raise_to_top(&server->warmth_tree->node);
+	}
 	wlr_cursor_set_xcursor(server->cursor, server->cursor_mgr, "default");
 	if (!any_output_fullscreen(server)) malloc_trim(0);
 }
@@ -5919,6 +5926,8 @@ static void start_screenshot_mode(struct wm_server *server) {
 	}
 	wlr_scene_node_set_enabled(&server->ss_tree->node, false);
 	wlr_scene_node_raise_to_top(&server->ss_tree->node);
+	server->ss_cursor_hidden = true;
+	if (server->warmth_tree) wlr_scene_node_set_enabled(&server->warmth_tree->node, false);
 	wlr_cursor_unset_image(server->cursor);
 	struct wm_output *out;
 	wl_list_for_each(out, &server->outputs, link) {
@@ -5931,6 +5940,11 @@ static void start_screenshot_mode(struct wm_server *server) {
 
 static int ss_cursor_restore_cb(void *data) {
 	struct wm_server *server = data;
+	server->ss_cursor_hidden = false;
+	if (server->warmth_tree && server->cfg.color_temp > 0 && server->cfg.color_temp < 6500) {
+		wlr_scene_node_set_enabled(&server->warmth_tree->node, true);
+		wlr_scene_node_raise_to_top(&server->warmth_tree->node);
+	}
 	if (!server->screenshot_mode && server->cursor_mode == CURSOR_PASSTHROUGH) {
 		wlr_cursor_set_xcursor(server->cursor, server->cursor_mgr, "default");
 	}
@@ -5996,6 +6010,8 @@ static void execute_screenshot(struct wm_server *server, bool copy_to_clipboard)
 	}
 
 	hide_screenshot_ui(server);
+	server->ss_cursor_hidden = true;
+	if (!crop_px && server->warmth_tree) wlr_scene_node_set_enabled(&server->warmth_tree->node, false);
 	wlr_cursor_unset_image(server->cursor);
 	if (!server->ss_cursor_timer) {
 		server->ss_cursor_timer = wl_event_loop_add_timer(
@@ -6035,6 +6051,8 @@ static void take_fullscreen_screenshot(struct wm_server *server) {
 	struct wlr_box ob = {0};
 	if (co) wlr_output_layout_get_box(server->output_layout, co->wlr_output, &ob);
 	if (ob.width <= 0 || ob.height <= 0) return;
+	server->ss_cursor_hidden = true;
+	if (server->warmth_tree) wlr_scene_node_set_enabled(&server->warmth_tree->node, false);
 	wlr_cursor_unset_image(server->cursor);
 	if (!server->ss_cursor_timer) {
 		server->ss_cursor_timer = wl_event_loop_add_timer(
@@ -6043,7 +6061,7 @@ static void take_fullscreen_screenshot(struct wm_server *server) {
 		);
 	}
 	if (server->ss_cursor_timer) {
-		wl_event_source_timer_update(server->ss_cursor_timer, 200);
+		wl_event_source_timer_update(server->ss_cursor_timer, 250);
 	}
 	if (co && co->wlr_output) wlr_output_schedule_frame(co->wlr_output);
 	struct wm_task *t = calloc(1, sizeof(*t));
@@ -14590,7 +14608,7 @@ static void seat_request_cursor(struct wl_listener *listener, void *data) {
 	struct wlr_seat_pointer_request_set_cursor_event *event = data;
 	struct wlr_seat_client *focused_client = server->seat->pointer_state.focused_client;
 
-	if (focused_client == event->seat_client && server->cursor_mode == CURSOR_PASSTHROUGH && !server->color_picker_mode && !server->screenshot_mode) {
+	if (focused_client == event->seat_client && server->cursor_mode == CURSOR_PASSTHROUGH && !server->color_picker_mode && !server->screenshot_mode && !server->ss_cursor_hidden) {
 		wlr_cursor_set_surface(server->cursor, event->surface, event->hotspot_x, event->hotspot_y);
 	}
 }
@@ -14599,7 +14617,7 @@ static void seat_request_set_cursor_shape(struct wl_listener *listener, void *da
 	struct wm_server *server = wl_container_of(listener, server, request_set_cursor_shape);
 	struct wlr_cursor_shape_manager_v1_request_set_shape_event *event = data;
 	if (event->seat_client == server->seat->pointer_state.focused_client &&
-	    server->cursor_mode == CURSOR_PASSTHROUGH && !server->color_picker_mode && !server->screenshot_mode) {
+	    server->cursor_mode == CURSOR_PASSTHROUGH && !server->color_picker_mode && !server->screenshot_mode && !server->ss_cursor_hidden) {
 		wlr_cursor_set_xcursor(
 			server->cursor,
 			server->cursor_mgr,
@@ -14810,6 +14828,11 @@ static void ss_freeze_apply_idle(void *data) {
 		wlr_scene_node_set_enabled(&server->ss_tree->node, true);
 		wlr_scene_node_raise_to_top(&server->ss_tree->node);
 		update_screenshot_ui(server);
+	}
+	server->ss_cursor_hidden = false;
+	if (server->warmth_tree && server->cfg.color_temp > 0 && server->cfg.color_temp < 6500) {
+		wlr_scene_node_set_enabled(&server->warmth_tree->node, true);
+		wlr_scene_node_raise_to_top(&server->warmth_tree->node);
 	}
 	wlr_cursor_set_xcursor(server->cursor, server->cursor_mgr, "crosshair");
 }
