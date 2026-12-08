@@ -24,6 +24,7 @@
 #include <sys/eventfd.h>
 #include <sys/inotify.h>
 #include <sys/resource.h>
+#include <sys/prctl.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -478,6 +479,9 @@ struct wm_server {
 	int64_t cached_ram_ms;
 	xkb_layout_index_t kb_layout;
 	pid_t xwayland_pid;
+	pid_t child_pids[128];
+	int child_pid_count;
+	pthread_mutex_t child_pid_mutex;
 
 	void *sdbus_dl;
 	void *tray_bus;
@@ -2105,6 +2109,20 @@ static void *worker_thread_main(void *arg) {
 					execl("/bin/sh", "sh", "-c", task->cmd, (char *)NULL);
 				}
 				_exit(127);
+			} else if (pid > 0) {
+				pthread_mutex_lock(&server->child_pid_mutex);
+				int write_idx = 0;
+				for (int ci = 0; ci < server->child_pid_count; ci++) {
+					pid_t cp = server->child_pids[ci];
+					if (cp > 1 && kill(cp, 0) == 0) {
+						server->child_pids[write_idx++] = cp;
+					}
+				}
+				server->child_pid_count = write_idx;
+				if (server->child_pid_count < 128) {
+					server->child_pids[server->child_pid_count++] = pid;
+				}
+				pthread_mutex_unlock(&server->child_pid_mutex);
 			}
 			uint64_t one = 1;
 			ssize_t ignored = write(server->notify_fd, &one, sizeof(one));
@@ -15732,6 +15750,97 @@ static void print_usage(const char *prog) {
 	);
 }
 
+static void kill_proc_children_reaped(pid_t self_pid, int sig) {
+	DIR *pd = opendir("/proc");
+	if (!pd) return;
+	struct dirent *de;
+	while ((de = readdir(pd)) != NULL) {
+		if (de->d_name[0] < '0' || de->d_name[0] > '9') continue;
+		pid_t p = (pid_t)atoi(de->d_name);
+		if (p <= 1 || p == self_pid) continue;
+		char spath[64];
+		snprintf(spath, sizeof(spath), "/proc/%d/stat", (int)p);
+		FILE *sf = fopen(spath, "r");
+		if (!sf) continue;
+		char line[512];
+		bool is_child = false;
+		if (fgets(line, sizeof(line), sf)) {
+			char *rp = strrchr(line, ')');
+			if (rp) {
+				char st = 0;
+				int ppid = 0;
+				if (sscanf(rp + 2, "%c %d", &st, &ppid) == 2 && ppid == (int)self_pid) {
+					is_child = true;
+				}
+			}
+		}
+		fclose(sf);
+		if (is_child) {
+			kill(-p, sig);
+			kill(p, sig);
+		}
+	}
+	closedir(pd);
+}
+
+static void cleanup_session_processes(struct wm_server *server) {
+	if (!server) return;
+	pid_t self_pid = getpid();
+
+	struct wm_toplevel *t;
+	wl_list_for_each(t, &server->toplevels, link) {
+		if (t->xdg_toplevel) wlr_xdg_toplevel_send_close(t->xdg_toplevel);
+	}
+	wl_display_flush_clients(server->wl_display);
+
+	struct wl_list *clist = wl_display_get_client_list(server->wl_display);
+	struct wl_client *client;
+	wl_client_for_each(client, clist) {
+		pid_t cpid = 0;
+		wl_client_get_credentials(client, &cpid, NULL, NULL);
+		if (cpid > 1 && cpid != self_pid) {
+			kill(-cpid, SIGTERM);
+			kill(cpid, SIGTERM);
+		}
+	}
+
+	if (server->xwayland_pid > 1) {
+		kill(-server->xwayland_pid, SIGTERM);
+		kill(server->xwayland_pid, SIGTERM);
+	}
+
+	pthread_mutex_lock(&server->child_pid_mutex);
+	for (int i = 0; i < server->child_pid_count; i++) {
+		pid_t cp = server->child_pids[i];
+		if (cp > 1 && cp != self_pid) {
+			kill(-cp, SIGTERM);
+			kill(cp, SIGTERM);
+		}
+	}
+	pthread_mutex_unlock(&server->child_pid_mutex);
+
+	kill_proc_children_reaped(self_pid, SIGTERM);
+	usleep(120000);
+
+	if (server->xwayland_pid > 1 && kill(server->xwayland_pid, 0) == 0) {
+		kill(-server->xwayland_pid, SIGKILL);
+		kill(server->xwayland_pid, SIGKILL);
+	}
+	pthread_mutex_lock(&server->child_pid_mutex);
+	for (int i = 0; i < server->child_pid_count; i++) {
+		pid_t cp = server->child_pids[i];
+		if (cp > 1 && cp != self_pid && kill(cp, 0) == 0) {
+			kill(-cp, SIGKILL);
+			kill(cp, SIGKILL);
+		}
+	}
+	server->child_pid_count = 0;
+	pthread_mutex_unlock(&server->child_pid_mutex);
+
+	kill_proc_children_reaped(self_pid, SIGKILL);
+	while (waitpid(-1, NULL, WNOHANG) > 0) {}
+}
+
 int main(int argc, char *argv[]) {
 	bool test_mode = false;
 	if (argc == 2 && (strcmp(argv[1], "help") == 0 || strcmp(argv[1], "--help") == 0 || strcmp(argv[1], "-h") == 0)) {
@@ -15797,10 +15906,12 @@ int main(int argc, char *argv[]) {
 	setpriority(PRIO_PROCESS, 0, -5);
 	mallopt(M_ARENA_MAX, 2);
 	mallopt(M_TRIM_THRESHOLD, 64 * 1024);
+	prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0);
 
 	struct wm_server *server = calloc(1, sizeof(*server));
 	if (!server) return 1;
 	server->tiling_mode = true;
+	pthread_mutex_init(&server->child_pid_mutex, NULL);
 	server->notify_fd = -1;
 	server->sc_notify_fd = -1;
 	server->bar_vol = -1;
@@ -16139,6 +16250,7 @@ int main(int argc, char *argv[]) {
 
 	wl_display_run(server->wl_display);
 
+	cleanup_session_processes(server);
 	hide_switcher(server);
 	if (server->corner_arc_active) wlr_buffer_drop(server->corner_arc_active);
 	if (server->lock_wp_buf) wlr_buffer_drop(server->lock_wp_buf);
@@ -16176,6 +16288,8 @@ int main(int argc, char *argv[]) {
 	if (server->ln_repeat_timer) wl_event_source_remove(server->ln_repeat_timer);
 	if (server->anim_timer) wl_event_source_remove(server->anim_timer);
 	if (server->resize_timer) wl_event_source_remove(server->resize_timer);
+	if (server->ss_cursor_timer) wl_event_source_remove(server->ss_cursor_timer);
+	pthread_mutex_destroy(&server->child_pid_mutex);
 	wl_display_destroy_clients(server->wl_display);
 	wlr_scene_node_destroy(&server->scene->tree.node);
 	wlr_xcursor_manager_destroy(server->cursor_mgr);
