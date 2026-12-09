@@ -149,6 +149,17 @@ enum bind_action {
 	ACT_MOVE_MONITOR_RIGHT,
 	ACT_TOGGLE_LAUNCHER,
 	ACT_TOGGLE_OVERVIEW,
+	ACT_TOGGLE_DESKTOP_ICONS,
+	ACT_DESKTOP_ICON_SIZE_INC,
+	ACT_DESKTOP_ICON_SIZE_DEC,
+	ACT_DESKTOP_COPY,
+	ACT_DESKTOP_CUT,
+	ACT_DESKTOP_PASTE,
+	ACT_DESKTOP_DELETE,
+	ACT_DESKTOP_RENAME,
+	ACT_DESKTOP_NEW_FOLDER,
+	ACT_SHOW_DESKTOP,
+	ACT_DESKTOP_NEW_FILE,
 	ACT_SCREENSHOT,
 	ACT_SCREENSHOT_FULL,
 	ACT_COLOR_PICKER,
@@ -237,6 +248,11 @@ struct wm_config {
 	int repeat_delay;
 	char wallpaper[512];
 	char lock_wallpaper[512];
+	char desktop_folder[512];
+	int desktop_icon_size;
+	bool desktop_icons_enabled;
+	bool desktop_grid;
+	bool desktop_trash;
 
 	int output_w;
 	int output_h;
@@ -322,6 +338,7 @@ struct wm_server {
 	struct wlr_scene *scene;
 	struct wlr_scene_output_layout *scene_layout;
 	struct wlr_scene_tree *bg_tree;
+	struct wlr_scene_tree *desktop_tree;
 	struct wlr_scene_tree *warmth_tree;
 
 	struct wlr_xdg_shell *xdg_shell;
@@ -381,6 +398,7 @@ struct wm_server {
 	struct wlr_scene_tree *switcher_tree;
 	bool switcher_active;
 	int switcher_index;
+	uint32_t switcher_mod_mask;
 	double sw_anim_y, sw_target_y, sw_vel_y;
 	bool sw_animating;
 	bool overview_mode;
@@ -402,6 +420,60 @@ struct wm_server {
 	struct wlr_scene_tree *ss_tree;
 	struct wl_event_source *ss_cursor_timer;
 	struct wl_event_source *ss_freeze_timer;
+	struct {
+		char name[256];
+		char full_path[768];
+		bool is_dir;
+		bool is_trash;
+		bool selected;
+		int x, y;
+		int cell_w, cell_h;
+		struct wlr_scene_tree *tree;
+		struct wlr_scene_rect *sel_bg;
+		struct wlr_scene_rect *sel_bdr[4];
+		struct wlr_scene_buffer *buf;
+	} desktop_items[256];
+	int desktop_item_count;
+	bool desktop_icons_hidden;
+	int desktop_ws;
+	struct wlr_scene_tree *desktop_ws_trees[MAX_WORKSPACES];
+	int desktop_ws_stride;
+	bool desktop_thumb_pending;
+	int desktop_drop_hover_idx;
+	int desktop_drag_orig_x[256];
+	int desktop_drag_orig_y[256];
+	int desktop_drag_start_ws;
+	struct wlr_scene_buffer *desktop_drag_previews[256];
+	bool show_desktop_active;
+	bool desktop_dragging;
+	bool desktop_rubber_banding;
+	double desktop_drag_last_x, desktop_drag_last_y;
+	double desktop_drag_acc_x, desktop_drag_acc_y;
+	int desktop_rb_x1, desktop_rb_y1, desktop_rb_x2, desktop_rb_y2;
+	struct wlr_scene_rect *desktop_rb_fill;
+	struct wlr_scene_rect *desktop_rb_bdr[4];
+	int desktop_last_click_idx;
+	int64_t desktop_last_click_ms;
+	struct wl_event_source *desktop_poll_timer;
+	time_t desktop_dir_mtime;
+	char desktop_clip_paths[256][768];
+	int desktop_clip_count;
+	bool desktop_clip_cut;
+	bool desktop_menu_active;
+	bool desktop_menu_on_item;
+	int desktop_menu_x, desktop_menu_y, desktop_menu_w, desktop_menu_h;
+	int desktop_menu_sel;
+	int desktop_menu_count;
+	char desktop_menu_labels[8][32];
+	bool desktop_menu_enabled[8];
+	int desktop_menu_actions[8];
+	struct wlr_scene_tree *desktop_menu_tree;
+	bool desktop_rename_active;
+	bool desktop_rename_sel_all;
+	int desktop_rename_idx;
+	char desktop_rename_buf[256];
+	int desktop_rename_x, desktop_rename_y, desktop_rename_w, desktop_rename_h;
+	struct wlr_scene_tree *desktop_rename_tree;
 	struct wlr_scene_rect *ss_dim[4];
 	struct wlr_scene_rect *ss_bdr[4];
 	bool ov_animating_scale;
@@ -784,6 +856,7 @@ struct wm_toplevel {
 	int workspace;
 	bool active;
 	bool minimized;
+	bool hidden_by_show_desktop;
 	bool maximized;
 	bool is_fullscreen;
 	bool closing;
@@ -1135,6 +1208,35 @@ static struct wlr_buffer *load_png_as_wlr_buffer(const char *path) {
 	return load_png_as_wlr_buffer_max(path, 1920, 1080);
 }
 
+static struct wlr_buffer *load_svg_via_rsvg_sized(const char *path, int sz) {
+	if (sz < 16) sz = 16;
+	if (sz > 256) sz = 256;
+	char sz_str[16];
+	snprintf(sz_str, sizeof(sz_str), "%d", sz);
+	int pipefd[2];
+	if (pipe(pipefd) != 0) return NULL;
+
+	pid_t pid = fork();
+	if (pid == 0) {
+		close(pipefd[0]);
+		dup2(pipefd[1], STDOUT_FILENO);
+		close(pipefd[1]);
+		execlp("rsvg-convert", "rsvg-convert", "-w", sz_str, "-h", sz_str, path, (char *)NULL);
+		_exit(127);
+	}
+	close(pipefd[1]);
+	if (pid < 0) {
+		close(pipefd[0]);
+		return NULL;
+	}
+	FILE *fp = fdopen(pipefd[0], "rb");
+	struct wlr_buffer *b = fp ? load_png_from_fp(fp) : NULL;
+	if (fp) fclose(fp);
+	else close(pipefd[0]);
+	waitpid(pid, NULL, 0);
+	return b;
+}
+
 static struct wlr_buffer *load_svg_via_rsvg(const char *path) {
 	int pipefd[2];
 	if (pipe(pipefd) != 0) return NULL;
@@ -1173,6 +1275,24 @@ static struct wlr_buffer *try_load_icon_file(const char *path) {
 	return load_png_as_wlr_buffer_max(path, 64, 64);
 #else
 	(void)path;
+	return NULL;
+#endif
+}
+
+static struct wlr_buffer *try_load_icon_file_sized(const char *path, int sz) {
+	if (access(path, R_OK) != 0) return NULL;
+#ifdef HAVE_GDK_PIXBUF
+	(void)sz;
+	return load_image_via_pixbuf(path);
+#elif defined(HAVE_LIBPNG)
+	size_t len = strlen(path);
+	if (len > 4 && strcasecmp(path + len - 4, ".svg") == 0) {
+		return load_svg_via_rsvg_sized(path, sz);
+	}
+	return load_png_as_wlr_buffer_max(path, sz, sz);
+#else
+	(void)path;
+	(void)sz;
 	return NULL;
 #endif
 }
@@ -1357,6 +1477,317 @@ static struct wlr_buffer *load_app_icon_buffer(const char *app_id) {
 	return NULL;
 }
 
+static struct wlr_buffer *load_papirus_icon_by_names(
+	const char *category,
+	const char * const *names,
+	size_t name_count,
+	int icon_sz
+) {
+	const char *home = getenv("HOME");
+	char user_papirus[512] = "";
+	char user_papirus_dark[512] = "";
+	if (home && home[0]) {
+		snprintf(user_papirus, sizeof(user_papirus), "%s/.local/share/icons/Papirus", home);
+		snprintf(user_papirus_dark, sizeof(user_papirus_dark), "%s/.local/share/icons/Papirus-Dark", home);
+	}
+	const char *themes[5] = {
+		user_papirus,
+		user_papirus_dark,
+		"/usr/share/icons/Papirus",
+		"/usr/share/icons/Papirus-Dark",
+		"/usr/share/icons/Papirus-Light",
+	};
+	const char *sizes[5] = {"64x64", "48x48", "scalable", "32x32", "128x128"};
+	if (icon_sz <= 36) {
+		sizes[0] = "32x32"; sizes[1] = "48x48"; sizes[2] = "64x64"; sizes[3] = "scalable"; sizes[4] = "128x128";
+	} else if (icon_sz <= 52) {
+		sizes[0] = "48x48"; sizes[1] = "64x64"; sizes[2] = "scalable"; sizes[3] = "32x32"; sizes[4] = "128x128";
+	}
+	const char *exts[2] = {".svg", ".png"};
+	char candidate[1024];
+
+	for (size_t n = 0; n < name_count; n++) {
+		if (!names[n] || !names[n][0]) continue;
+		for (size_t t = 0; t < 5; t++) {
+			if (!themes[t][0]) continue;
+			for (size_t s = 0; s < 5; s++) {
+				for (size_t e = 0; e < 2; e++) {
+					snprintf(candidate, sizeof(candidate), "%s/%s/%s/%s%s",
+						themes[t], sizes[s], category, names[n], exts[e]);
+					struct wlr_buffer *b = try_load_icon_file_sized(candidate, icon_sz);
+					if (b) return b;
+				}
+			}
+		}
+	}
+	return NULL;
+}
+
+
+static void desktop_md5_hex(const char *msg, char out_hex[33]) {
+	static const uint32_t k[64] = {
+		0xd76aa478,0xe8c7b756,0x242070db,0xc1bdceee,0xf57c0faf,0x4787c62a,0xa8304613,0xfd469501,
+		0x698098d8,0x8b44f7af,0xffff5bb1,0x895cd7be,0x6b901122,0xfd987193,0xa679438e,0x49b40821,
+		0xf61e2562,0xc040b340,0x265e5a51,0xe9b6c7aa,0xd62f105d,0x02441453,0xd8a1e681,0xe7d3fbc8,
+		0x21e1cde6,0xc33707d6,0xf4d50d87,0x455a14ed,0xa9e3e905,0xfcefa3f8,0x676f02d9,0x8d2a4c8a,
+		0xfffa3942,0x8771f681,0x6d9d6122,0xfde5380c,0xa4beea44,0x4bdecfa9,0xf6bb4b60,0xbebfbc70,
+		0x289b7ec6,0xeaa127fa,0xd4ef3085,0x04881d05,0xd9d4d039,0xe6db99e5,0x1fa27cf8,0xc4ac5665,
+		0xf4292244,0x432aff97,0xab9423a7,0xfc93a039,0x655b59c3,0x8f0ccc92,0xffeff47d,0x85845dd1,
+		0x6fa87e4f,0xfe2ce6e0,0xa3014314,0x4e0811a1,0xf7537e82,0xbd3af235,0x2ad7d2bb,0xeb86d391
+	};
+	static const uint32_t r[64] = {
+		7,12,17,22,7,12,17,22,7,12,17,22,7,12,17,22,
+		5,9,14,20,5,9,14,20,5,9,14,20,5,9,14,20,
+		4,11,16,23,4,11,16,23,4,11,16,23,4,11,16,23,
+		6,10,15,21,6,10,15,21,6,10,15,21,6,10,15,21
+	};
+	size_t mlen = strlen(msg);
+	size_t new_len = (((mlen + 8) / 64) + 1) * 64;
+	uint8_t *buf = calloc(1, new_len);
+	if (!buf) { out_hex[0] = '\0'; return; }
+	memcpy(buf, msg, mlen);
+	buf[mlen] = 0x80;
+	uint64_t bits = (uint64_t)mlen * 8;
+	memcpy(buf + new_len - 8, &bits, 8);
+	uint32_t h0 = 0x67452301, h1 = 0xefcdab89, h2 = 0x98badcfe, h3 = 0x10325476;
+	for (size_t off = 0; off < new_len; off += 64) {
+		uint32_t w[16];
+		memcpy(w, buf + off, 64);
+		uint32_t a = h0, b = h1, c = h2, d = h3;
+		for (int i = 0; i < 64; i++) {
+			uint32_t f, g;
+			if (i < 16) { f = (b & c) | ((~b) & d); g = (uint32_t)i; }
+			else if (i < 32) { f = (d & b) | ((~d) & c); g = (uint32_t)((5 * i + 1) % 16); }
+			else if (i < 48) { f = b ^ c ^ d; g = (uint32_t)((3 * i + 5) % 16); }
+			else { f = c ^ (b | (~d)); g = (uint32_t)((7 * i) % 16); }
+			uint32_t tmp = d;
+			d = c; c = b;
+			uint32_t x = a + f + k[i] + w[g];
+			b = b + ((x << r[i]) | (x >> (32 - r[i])));
+			a = tmp;
+		}
+		h0 += a; h1 += b; h2 += c; h3 += d;
+	}
+	free(buf);
+	uint8_t digest[16];
+	memcpy(digest, &h0, 4); memcpy(digest + 4, &h1, 4);
+	memcpy(digest + 8, &h2, 4); memcpy(digest + 12, &h3, 4);
+	static const char hx[] = "0123456789abcdef";
+	for (int i = 0; i < 16; i++) {
+		out_hex[i * 2] = hx[(digest[i] >> 4) & 0xf];
+		out_hex[i * 2 + 1] = hx[digest[i] & 0xf];
+	}
+	out_hex[32] = '\0';
+}
+
+static void desktop_build_file_uri(const char *path, char *out, size_t out_sz) {
+	static const char hx[] = "0123456789ABCDEF";
+	size_t j = (size_t)snprintf(out, out_sz, "file://");
+	for (size_t i = 0; path[i] && j + 4 < out_sz; i++) {
+		unsigned char c = (unsigned char)path[i];
+		if (isalnum(c) || c == '/' || c == '-' || c == '_' || c == '.' || c == '~') {
+			out[j++] = (char)c;
+		} else {
+			out[j++] = '%';
+			out[j++] = hx[(c >> 4) & 0xf];
+			out[j++] = hx[c & 0xf];
+		}
+	}
+	out[j] = '\0';
+}
+
+static const char *desktop_guess_mime(const char *name) {
+	const char *dot = name ? strrchr(name, '.') : NULL;
+	if (!dot || !dot[1]) return NULL;
+	const char *ext = dot + 1;
+	if (strcasecmp(ext, "png") == 0) return "image/png";
+	if (strcasecmp(ext, "jpg") == 0 || strcasecmp(ext, "jpeg") == 0) return "image/jpeg";
+	if (strcasecmp(ext, "webp") == 0) return "image/webp";
+	if (strcasecmp(ext, "gif") == 0) return "image/gif";
+	if (strcasecmp(ext, "bmp") == 0) return "image/bmp";
+	if (strcasecmp(ext, "svg") == 0) return "image/svg+xml";
+	if (strcasecmp(ext, "mp4") == 0) return "video/mp4";
+	if (strcasecmp(ext, "mkv") == 0) return "video/x-matroska";
+	if (strcasecmp(ext, "webm") == 0) return "video/webm";
+	if (strcasecmp(ext, "avi") == 0) return "video/x-msvideo";
+	if (strcasecmp(ext, "mov") == 0) return "video/quicktime";
+	if (strcasecmp(ext, "pdf") == 0) return "application/pdf";
+	return NULL;
+}
+
+static void desktop_request_tumbler(const char *uri, const char *mime) {
+	if (!uri || !mime) return;
+	pid_t pid = fork();
+	if (pid == 0) {
+		if (fork() != 0) _exit(0);
+		int devnull = open("/dev/null", O_RDWR);
+		if (devnull >= 0) {
+			dup2(devnull, STDIN_FILENO);
+			dup2(devnull, STDOUT_FILENO);
+			dup2(devnull, STDERR_FILENO);
+			close(devnull);
+		}
+		char arg_uri[1200], arg_mime[128];
+		snprintf(arg_uri, sizeof(arg_uri), "array:string:%s", uri);
+		snprintf(arg_mime, sizeof(arg_mime), "array:string:%s", mime);
+		execlp("dbus-send", "dbus-send", "--session", "--type=method_call",
+		       "--dest=org.freedesktop.thumbnails.Thumbnailer1",
+		       "/org/freedesktop/thumbnails/Thumbnailer1",
+		       "org.freedesktop.thumbnails.Thumbnailer1.Queue",
+		       arg_uri, arg_mime, "string:large", "string:default", "uint32:0",
+		       (char *)NULL);
+		_exit(127);
+	} else if (pid > 0) {
+		waitpid(pid, NULL, 0);
+	}
+}
+
+static struct wlr_buffer *desktop_try_tumbler_thumb(
+	struct wm_server *server,
+	const char *name,
+	const char *full_path,
+	int icon_sz
+) {
+	if (!full_path || full_path[0] != '/') return NULL;
+	const char *mime = desktop_guess_mime(name);
+	if (!mime) return NULL;
+	char uri[1100];
+	desktop_build_file_uri(full_path, uri, sizeof(uri));
+	char md5[33];
+	desktop_md5_hex(uri, md5);
+	if (!md5[0]) return NULL;
+	const char *home = getenv("HOME");
+	if (home && home[0]) {
+		const char *sub[4] = {
+			".cache/thumbnails/large",
+			".cache/thumbnails/normal",
+			".thumbnails/large",
+			".thumbnails/normal"
+		};
+		char tpath[1024];
+		for (int i = 0; i < 4; i++) {
+			snprintf(tpath, sizeof(tpath), "%s/%s/%s.png", home, sub[i], md5);
+			struct wlr_buffer *b = try_load_icon_file_sized(tpath, icon_sz);
+			if (b) return b;
+		}
+	}
+	desktop_request_tumbler(uri, mime);
+	if (server) server->desktop_thumb_pending = true;
+	const char *dot = name ? strrchr(name, '.') : NULL;
+	if (dot && strcasecmp(dot + 1, "png") == 0) {
+		return try_load_icon_file_sized(full_path, icon_sz);
+	}
+	return NULL;
+}
+
+static struct wlr_buffer *load_papirus_desktop_icon(
+	const char *name,
+	const char *full_path,
+	bool is_dir,
+	int icon_sz
+) {
+	if (full_path && strncmp(full_path, "__TRASH__", 9) == 0) {
+		if (strcmp(full_path, "__TRASH__FULL") == 0) {
+			const char *t_names[] = {"user-trash-full", "user-trash"};
+			return load_papirus_icon_by_names("places", t_names, 2, icon_sz);
+		}
+		const char *t_names[] = {"user-trash"};
+		return load_papirus_icon_by_names("places", t_names, 1, icon_sz);
+	}
+	if (is_dir) {
+		const char *dir_names[] = {"folder", "inode-directory"};
+		return load_papirus_icon_by_names("places", dir_names, 2, icon_sz);
+	}
+
+	const char *dot = name ? strrchr(name, '.') : NULL;
+	if (dot && strcasecmp(dot, ".desktop") == 0 && full_path && full_path[0]) {
+		char dicon[256] = "";
+		if (extract_icon_from_desktop(full_path, "", dicon, sizeof(dicon), false)) {
+			if (dicon[0] == '/') {
+				struct wlr_buffer *b = try_load_icon_file_sized(dicon, icon_sz);
+				if (b) return b;
+			} else {
+				const char *app_names[] = {dicon};
+				struct wlr_buffer *b = load_papirus_icon_by_names("apps", app_names, 1, icon_sz);
+				if (b) return b;
+				b = load_app_icon_buffer(dicon);
+				if (b) return b;
+			}
+		}
+	}
+
+	const char *cands[6] = {NULL, NULL, NULL, NULL, NULL, NULL};
+	size_t cc = 0;
+	if (dot && dot[1]) {
+		const char *ext = dot + 1;
+		if (strcasecmp(ext, "png") == 0 || strcasecmp(ext, "jpg") == 0 ||
+		    strcasecmp(ext, "jpeg") == 0 || strcasecmp(ext, "webp") == 0 ||
+		    strcasecmp(ext, "gif") == 0 || strcasecmp(ext, "bmp") == 0 ||
+		    strcasecmp(ext, "svg") == 0 || strcasecmp(ext, "ico") == 0) {
+			cands[cc++] = "image-x-generic";
+		} else if (strcasecmp(ext, "mp4") == 0 || strcasecmp(ext, "mkv") == 0 ||
+		           strcasecmp(ext, "webm") == 0 || strcasecmp(ext, "avi") == 0 ||
+		           strcasecmp(ext, "mov") == 0) {
+			cands[cc++] = "video-x-generic";
+		} else if (strcasecmp(ext, "mp3") == 0 || strcasecmp(ext, "wav") == 0 ||
+		           strcasecmp(ext, "flac") == 0 || strcasecmp(ext, "ogg") == 0 ||
+		           strcasecmp(ext, "opus") == 0 || strcasecmp(ext, "m4a") == 0) {
+			cands[cc++] = "audio-x-generic";
+		} else if (strcasecmp(ext, "pdf") == 0) {
+			cands[cc++] = "application-pdf";
+		} else if (strcasecmp(ext, "zip") == 0 || strcasecmp(ext, "tar") == 0 ||
+		           strcasecmp(ext, "gz") == 0 || strcasecmp(ext, "xz") == 0 ||
+		           strcasecmp(ext, "bz2") == 0 || strcasecmp(ext, "7z") == 0 ||
+		           strcasecmp(ext, "rar") == 0 || strcasecmp(ext, "zst") == 0) {
+			cands[cc++] = "application-x-archive";
+			cands[cc++] = "package-x-generic";
+		} else if (strcasecmp(ext, "c") == 0 || strcasecmp(ext, "h") == 0) {
+			cands[cc++] = "text-x-csrc";
+			cands[cc++] = "text-x-script";
+		} else if (strcasecmp(ext, "cpp") == 0 || strcasecmp(ext, "hpp") == 0) {
+			cands[cc++] = "text-x-c++src";
+			cands[cc++] = "text-x-script";
+		} else if (strcasecmp(ext, "py") == 0) {
+			cands[cc++] = "text-x-python";
+			cands[cc++] = "text-x-script";
+		} else if (strcasecmp(ext, "sh") == 0) {
+			cands[cc++] = "application-x-shellscript";
+			cands[cc++] = "text-x-script";
+		} else if (strcasecmp(ext, "js") == 0 || strcasecmp(ext, "ts") == 0) {
+			cands[cc++] = "application-javascript";
+			cands[cc++] = "text-x-script";
+		} else if (strcasecmp(ext, "json") == 0) {
+			cands[cc++] = "application-json";
+		} else if (strcasecmp(ext, "html") == 0 || strcasecmp(ext, "htm") == 0) {
+			cands[cc++] = "text-html";
+		} else if (strcasecmp(ext, "md") == 0) {
+			cands[cc++] = "text-x-markdown";
+			cands[cc++] = "text-plain";
+		} else if (strcasecmp(ext, "txt") == 0 || strcasecmp(ext, "log") == 0 ||
+		           strcasecmp(ext, "ini") == 0 || strcasecmp(ext, "conf") == 0 ||
+		           strcasecmp(ext, "cfg") == 0) {
+			cands[cc++] = "text-plain";
+		} else if (strcasecmp(ext, "doc") == 0 || strcasecmp(ext, "docx") == 0 ||
+		           strcasecmp(ext, "odt") == 0 || strcasecmp(ext, "rtf") == 0) {
+			cands[cc++] = "x-office-document";
+			cands[cc++] = "application-msword";
+		} else if (strcasecmp(ext, "xls") == 0 || strcasecmp(ext, "xlsx") == 0 ||
+		           strcasecmp(ext, "ods") == 0 || strcasecmp(ext, "csv") == 0) {
+			cands[cc++] = "x-office-spreadsheet";
+		} else if (strcasecmp(ext, "ppt") == 0 || strcasecmp(ext, "pptx") == 0 ||
+		           strcasecmp(ext, "odp") == 0) {
+			cands[cc++] = "x-office-presentation";
+		} else if (strcasecmp(ext, "AppImage") == 0 || strcasecmp(ext, "exe") == 0 ||
+		           strcasecmp(ext, "bin") == 0) {
+			cands[cc++] = "application-x-executable";
+		}
+	}
+	cands[cc++] = "text-x-generic";
+	cands[cc++] = "application-octet-stream";
+	cands[cc++] = "unknown";
+	return load_papirus_icon_by_names("mimetypes", cands, cc, icon_sz);
+}
+
 static void init_default_animations(struct wm_animations_cfg *a) {
 	a->screenshot_ui_open = (struct wm_anim_spec){
 		.kind = ANIM_EASE_OUT_QUAD, .duration_ms = 100
@@ -1471,6 +1902,9 @@ static void add_default_binds(struct wm_config *cfg) {
 		{WLR_MODIFIER_CTRL, true, XKB_KEY_d, ACT_MOVE_COL_RIGHT, ""},
 		{0, true, XKB_KEY_v, ACT_TOGGLE_LAUNCHER, ""},
 		{0, true, XKB_KEY_Tab, ACT_TOGGLE_OVERVIEW, ""},
+		{WLR_MODIFIER_SHIFT, true, XKB_KEY_i, ACT_TOGGLE_DESKTOP_ICONS, ""},
+		{0, true, XKB_KEY_equal, ACT_DESKTOP_ICON_SIZE_INC, ""},
+		{0, true, XKB_KEY_minus, ACT_DESKTOP_ICON_SIZE_DEC, ""},
 		{WLR_MODIFIER_ALT, false, XKB_KEY_1, ACT_SCREENSHOT, ""},
 		{0, false, XKB_KEY_Print, ACT_SCREENSHOT_FULL, ""},
 		{WLR_MODIFIER_ALT, false, XKB_KEY_4, ACT_COLOR_PICKER, ""},
@@ -1556,6 +1990,17 @@ static void write_default_config(const char *path) {
 		"Mod+Ctrl+d = move_column_right\n"
 		"v = toggle_launcher\n"
 		"Tab = toggle_overview\n"
+		"Shift+i = toggle_desktop_icons\n"
+		"equal = desktop_icon_size_inc\n"
+		"minus = desktop_icon_size_dec\n"
+		"Mod+Shift+c = desktop_copy\n"
+		"Mod+Shift+x = desktop_cut\n"
+		"Mod+Shift+v = desktop_paste\n"
+		"Mod+Delete = desktop_delete\n"
+		"Mod+F2 = desktop_rename\n"
+		"Mod+Shift+n = desktop_new_folder\n"
+		"Mod+Shift+d = show_desktop\n"
+		"Mod+Alt+n = desktop_new_file\n"
 		"Alt+1 = screenshot\n"
 		"Print = screenshot_full\n"
 		"Alt+4 = color_picker\n"
@@ -1573,6 +2018,12 @@ static void write_default_config(const char *path) {
 		"# rule = app_id:l-term proportion=0.5\n"
 		"# rule = app_id:mpv float\n"
 		"r = reload\n"
+		"\n[desktop]\n"
+		"desktop_folder = ~/Desktop\n"
+		"desktop_icon_size = 48\n"
+		"desktop_icons = true\n"
+		"desktop_grid = true\n"
+		"desktop_trash = false\n"
 		"\n[lock]\n"
 		"# wallpaper = ~/Pictures/lock.png\n"
 	);
@@ -1637,14 +2088,46 @@ static void ensure_config_defaults(const char *path) {
 	bool need_ss_full = (strstr(content, "screenshot_full") == NULL);
 	bool need_cp = (strstr(content, "color_picker") == NULL);
 	bool need_cc = (strstr(content, "[control_center]") == NULL);
-	if (!need_ss_full && !need_cp && !need_cc) {
+	bool need_desk_sec = (strstr(content, "[desktop]") == NULL);
+	bool need_desk_folder = (strstr(content, "desktop_folder") == NULL);
+	bool need_desk_size = (strstr(content, "desktop_icon_size") == NULL);
+	bool need_desk_grid = (strstr(content, "desktop_grid") == NULL);
+	bool need_desk_trash = (strstr(content, "desktop_trash") == NULL);
+	bool need_desk_toggle = (strstr(content, "toggle_desktop_icons") == NULL);
+	bool need_desk_inc = (strstr(content, "desktop_icon_size_inc") == NULL);
+	bool need_desk_dec = (strstr(content, "desktop_icon_size_dec") == NULL);
+	bool need_desk_copy = (strstr(content, "desktop_copy") == NULL);
+	bool need_desk_cut = (strstr(content, "desktop_cut") == NULL);
+	bool need_desk_paste = (strstr(content, "desktop_paste") == NULL);
+	bool need_desk_del = (strstr(content, "desktop_delete") == NULL);
+	bool need_desk_ren = (strstr(content, "desktop_rename") == NULL);
+	bool need_desk_newf = (strstr(content, "desktop_new_folder") == NULL);
+	bool need_show_desk = (strstr(content, "show_desktop") == NULL);
+	bool need_desk_newfile = (strstr(content, "desktop_new_file") == NULL);
+	if (!need_ss_full && !need_cp && !need_cc && !need_desk_sec &&
+	    !need_desk_folder && !need_desk_size && !need_desk_grid &&
+	    !need_desk_toggle && !need_desk_inc && !need_desk_dec &&
+	    !need_desk_copy && !need_desk_cut && !need_desk_paste &&
+	    !need_desk_del && !need_desk_ren && !need_desk_newf &&
+	    !need_show_desk && !need_desk_newfile) {
 		free(content);
 		return;
 	}
 
-	char binds_add[256] = "";
+	char binds_add[1024] = "";
 	if (need_ss_full) strcat(binds_add, "Print = screenshot_full\n");
 	if (need_cp) strcat(binds_add, "Alt+4 = color_picker\n");
+	if (need_desk_toggle) strcat(binds_add, "Shift+i = toggle_desktop_icons\n");
+	if (need_desk_inc) strcat(binds_add, "equal = desktop_icon_size_inc\n");
+	if (need_desk_dec) strcat(binds_add, "minus = desktop_icon_size_dec\n");
+	if (need_desk_copy) strcat(binds_add, "Mod+Shift+c = desktop_copy\n");
+	if (need_desk_cut) strcat(binds_add, "Mod+Shift+x = desktop_cut\n");
+	if (need_desk_paste) strcat(binds_add, "Mod+Shift+v = desktop_paste\n");
+	if (need_desk_del) strcat(binds_add, "Mod+Delete = desktop_delete\n");
+	if (need_desk_ren) strcat(binds_add, "Mod+F2 = desktop_rename\n");
+	if (need_desk_newf) strcat(binds_add, "Mod+Shift+n = desktop_new_folder\n");
+	if (need_show_desk) strcat(binds_add, "Mod+Shift+d = show_desktop\n");
+	if (need_desk_newfile) strcat(binds_add, "Mod+Alt+n = desktop_new_file\n");
 
 	FILE *wf = fopen(path, "w");
 	if (!wf) { free(content); return; }
@@ -1671,6 +2154,20 @@ static void ensure_config_defaults(const char *path) {
 	}
 	if (need_cc) {
 		fputs("\n[control_center]\nwidth = 360\nheight = 420\nwarm_temp = 4500\ndnd = false\nnotif_timeout = 5000\n", wf);
+	}
+	if (need_desk_sec) {
+		fputs("\n[desktop]\n", wf);
+		if (need_desk_folder) fputs("desktop_folder = ~/Desktop\n", wf);
+		if (need_desk_size) fputs("desktop_icon_size = 48\n", wf);
+		fputs("desktop_icons = true\n", wf);
+		if (need_desk_grid) fputs("desktop_grid = true\n", wf);
+		if (need_desk_trash) fputs("desktop_trash = false\n", wf);
+	} else if (need_desk_folder || need_desk_size || need_desk_grid || need_desk_trash) {
+		fputs("\n# desktop defaults\n", wf);
+		if (need_desk_folder) fputs("desktop_folder = ~/Desktop\n", wf);
+		if (need_desk_size) fputs("desktop_icon_size = 48\n", wf);
+		if (need_desk_grid) fputs("desktop_grid = true\n", wf);
+		if (need_desk_trash) fputs("desktop_trash = false\n", wf);
 	}
 	fclose(wf);
 	free(content);
@@ -1700,8 +2197,17 @@ static void load_config(struct wm_server *server) {
 	cfg->cc_warm_temp = 4500;
 	cfg->cc_dnd = false;
 	cfg->cc_notif_timeout = 5000;
+	snprintf(cfg->desktop_folder, sizeof(cfg->desktop_folder), "~/Desktop");
+	cfg->desktop_icon_size = 48;
+	cfg->desktop_icons_enabled = true;
+	cfg->desktop_grid = true;
+	cfg->desktop_trash = false;
 	init_default_animations(&cfg->anims);
 	add_default_binds(cfg);
+	bool is_default_bind[MAX_BINDS] = {0};
+	for (int bi = 0; bi < cfg->bind_count && bi < MAX_BINDS; bi++) {
+		is_default_bind[bi] = true;
+	}
 
 	const char *home = getenv("HOME");
 	if (!home || !home[0]) {
@@ -1768,6 +2274,17 @@ static void load_config(struct wm_server *server) {
 				if (v >= 0 && v <= 24) cfg->corner_radius = v;
 			} else if (strcasecmp(key, "blur_wallpaper") == 0) {
 				cfg->blur_wallpaper = (strcasecmp(val, "true") == 0 || strcmp(val, "1") == 0);
+			} else if (strcasecmp(key, "desktop_folder") == 0) {
+				snprintf(cfg->desktop_folder, sizeof(cfg->desktop_folder), "%s", val);
+			} else if (strcasecmp(key, "desktop_icon_size") == 0) {
+				int sz = atoi(val);
+				if (sz >= 24 && sz <= 128) cfg->desktop_icon_size = sz;
+			} else if (strcasecmp(key, "desktop_icons") == 0) {
+				cfg->desktop_icons_enabled = (strcasecmp(val, "true") == 0 || strcmp(val, "1") == 0);
+			} else if (strcasecmp(key, "desktop_grid") == 0) {
+				cfg->desktop_grid = (strcasecmp(val, "true") == 0 || strcmp(val, "1") == 0);
+			} else if (strcasecmp(key, "desktop_trash") == 0) {
+				cfg->desktop_trash = (strcasecmp(val, "true") == 0 || strcmp(val, "1") == 0);
 			} else if (strcasecmp(key, "accent_color") == 0) {
 				parse_hex_color(val, cfg->accent_color, 0.90f);
 				if (!cfg->has_border_color) memcpy(cfg->border_color, cfg->accent_color, sizeof(cfg->border_color));
@@ -1860,6 +2377,19 @@ static void load_config(struct wm_server *server) {
 			} else if (strcasecmp(key, "bar") == 0) {
 				cfg->output_bar = (strcasecmp(val, "true") == 0 || strcmp(val, "1") == 0 || strcasecmp(val, "b") == 0 || strcasecmp(val, "bar") == 0);
 			}
+		} else if (strcasecmp(section, "desktop") == 0) {
+			if (strcasecmp(key, "desktop_folder") == 0 || strcasecmp(key, "folder") == 0) {
+				snprintf(cfg->desktop_folder, sizeof(cfg->desktop_folder), "%s", val);
+			} else if (strcasecmp(key, "desktop_icon_size") == 0 || strcasecmp(key, "icon_size") == 0) {
+				int sz = atoi(val);
+				if (sz >= 24 && sz <= 128) cfg->desktop_icon_size = sz;
+			} else if (strcasecmp(key, "desktop_icons") == 0 || strcasecmp(key, "enabled") == 0) {
+				cfg->desktop_icons_enabled = (strcasecmp(val, "true") == 0 || strcmp(val, "1") == 0);
+			} else if (strcasecmp(key, "desktop_grid") == 0 || strcasecmp(key, "grid") == 0) {
+				cfg->desktop_grid = (strcasecmp(val, "true") == 0 || strcmp(val, "1") == 0);
+			} else if (strcasecmp(key, "desktop_trash") == 0 || strcasecmp(key, "trash") == 0) {
+				cfg->desktop_trash = (strcasecmp(val, "true") == 0 || strcmp(val, "1") == 0);
+			}
 		} else if (strcasecmp(section, "lock") == 0) {
 			if (strcasecmp(key, "wallpaper") == 0) {
 				snprintf(cfg->lock_wallpaper, sizeof(cfg->lock_wallpaper), "%s", val);
@@ -1875,70 +2405,117 @@ static void load_config(struct wm_server *server) {
 			xkb_keysym_t sym = XKB_KEY_NoSymbol;
 			if (!parse_bind_key(key, &bmods, &uses_mod, &sym)) continue;
 
-			struct wm_bind *b = NULL;
+			enum bind_action parsed_act = ACT_SPAWN;
+			char parsed_arg[256] = "";
+			bool unbind = false;
+
+			if (strcasecmp(val, "none") == 0 || strcasecmp(val, "unbind") == 0) unbind = true;
+			else if (strncasecmp(val, "spawn:", 6) == 0) {
+				parsed_act = ACT_SPAWN;
+				snprintf(parsed_arg, sizeof(parsed_arg), "%s", trim_str(val + 6));
+			} else if (strncasecmp(val, "fish:", 5) == 0) {
+				parsed_act = ACT_SPAWN;
+				snprintf(parsed_arg, sizeof(parsed_arg), "fish:%s", trim_str(val + 5));
+			} else if (strncasecmp(val, "sh:", 3) == 0) {
+				parsed_act = ACT_SPAWN;
+				snprintf(parsed_arg, sizeof(parsed_arg), "%s", trim_str(val + 3));
+			} else if (strcasecmp(val, "close") == 0) parsed_act = ACT_CLOSE;
+			else if (strcasecmp(val, "maximize") == 0) parsed_act = ACT_MAXIMIZE;
+			else if (strcasecmp(val, "toggle_window_floating") == 0 || strcasecmp(val, "toggle_floating") == 0) parsed_act = ACT_TOGGLE_WINDOW_FLOATING;
+			else if (strcasecmp(val, "minimize") == 0) parsed_act = ACT_MINIMIZE;
+			else if (strcasecmp(val, "next_window") == 0) parsed_act = ACT_NEXT_WINDOW;
+			else if (strcasecmp(val, "toggle_launcher") == 0) parsed_act = ACT_TOGGLE_LAUNCHER;
+			else if (strcasecmp(val, "toggle_overview") == 0) parsed_act = ACT_TOGGLE_OVERVIEW;
+			else if (strcasecmp(val, "toggle_desktop_icons") == 0) parsed_act = ACT_TOGGLE_DESKTOP_ICONS;
+			else if (strcasecmp(val, "desktop_icon_size_inc") == 0) parsed_act = ACT_DESKTOP_ICON_SIZE_INC;
+			else if (strcasecmp(val, "desktop_icon_size_dec") == 0) parsed_act = ACT_DESKTOP_ICON_SIZE_DEC;
+			else if (strcasecmp(val, "desktop_copy") == 0) parsed_act = ACT_DESKTOP_COPY;
+			else if (strcasecmp(val, "desktop_cut") == 0) parsed_act = ACT_DESKTOP_CUT;
+			else if (strcasecmp(val, "desktop_paste") == 0) parsed_act = ACT_DESKTOP_PASTE;
+			else if (strcasecmp(val, "desktop_delete") == 0) parsed_act = ACT_DESKTOP_DELETE;
+			else if (strcasecmp(val, "desktop_rename") == 0) parsed_act = ACT_DESKTOP_RENAME;
+			else if (strcasecmp(val, "desktop_new_folder") == 0) parsed_act = ACT_DESKTOP_NEW_FOLDER;
+			else if (strcasecmp(val, "show_desktop") == 0) parsed_act = ACT_SHOW_DESKTOP;
+			else if (strcasecmp(val, "desktop_new_file") == 0) parsed_act = ACT_DESKTOP_NEW_FILE;
+			else if (strcasecmp(val, "screenshot") == 0) parsed_act = ACT_SCREENSHOT;
+			else if (strcasecmp(val, "screenshot_full") == 0) parsed_act = ACT_SCREENSHOT_FULL;
+			else if (strcasecmp(val, "color_picker") == 0) parsed_act = ACT_COLOR_PICKER;
+			else if (strcasecmp(val, "focus_workspace_up") == 0) parsed_act = ACT_WS_UP;
+			else if (strcasecmp(val, "focus_workspace_down") == 0) parsed_act = ACT_WS_DOWN;
+			else if (strcasecmp(val, "move_window_workspace_up") == 0) parsed_act = ACT_MOVE_WS_UP;
+			else if (strcasecmp(val, "move_window_workspace_down") == 0) parsed_act = ACT_MOVE_WS_DOWN;
+			else if (strcasecmp(val, "toggle_tiling") == 0) parsed_act = ACT_TOGGLE_TILING;
+			else if (strcasecmp(val, "toggle_minimized_menu") == 0 || strcasecmp(val, "minimized_menu") == 0) parsed_act = ACT_TOGGLE_MINIMIZED_MENU;
+			else if (strcasecmp(val, "col_width_dec") == 0) parsed_act = ACT_COL_WIDTH_DEC;
+			else if (strcasecmp(val, "col_width_inc") == 0) parsed_act = ACT_COL_WIDTH_INC;
+			else if (strcasecmp(val, "col_width_full") == 0) parsed_act = ACT_COL_WIDTH_FULL;
+			else if (strcasecmp(val, "center_window") == 0 || strcasecmp(val, "center") == 0) parsed_act = ACT_CENTER_WINDOW;
+			else if (strcasecmp(val, "focus_monitor_left") == 0) parsed_act = ACT_FOCUS_MONITOR_LEFT;
+			else if (strcasecmp(val, "focus_monitor_right") == 0) parsed_act = ACT_FOCUS_MONITOR_RIGHT;
+			else if (strcasecmp(val, "move_monitor_left") == 0) parsed_act = ACT_MOVE_MONITOR_LEFT;
+			else if (strcasecmp(val, "move_monitor_right") == 0) parsed_act = ACT_MOVE_MONITOR_RIGHT;
+			else if (strcasecmp(val, "focus_column_left") == 0) parsed_act = ACT_FOCUS_COL_LEFT;
+			else if (strcasecmp(val, "focus_column_right") == 0) parsed_act = ACT_FOCUS_COL_RIGHT;
+			else if (strcasecmp(val, "move_column_left") == 0) parsed_act = ACT_MOVE_COL_LEFT;
+			else if (strcasecmp(val, "move_column_right") == 0) parsed_act = ACT_MOVE_COL_RIGHT;
+			else if (strcasecmp(val, "toggle_control_center") == 0 || strcasecmp(val, "control_center") == 0) parsed_act = ACT_TOGGLE_CC;
+			else if (strcasecmp(val, "switch_layout") == 0 || strcasecmp(val, "next_layout") == 0 || strcasecmp(val, "toggle_layout") == 0) parsed_act = ACT_SWITCH_LAYOUT;
+			else if (strcasecmp(val, "reload") == 0) parsed_act = ACT_RELOAD;
+			else if (strcasecmp(val, "power_menu") == 0 || strcasecmp(val, "session_menu") == 0) parsed_act = ACT_POWER_MENU;
+			else if (strcasecmp(val, "lock_screen") == 0 || strcasecmp(val, "lock") == 0) parsed_act = ACT_LOCK_SCREEN;
+			else if (strcasecmp(val, "exit") == 0) parsed_act = ACT_EXIT;
+			else continue;
+
+			if (unbind) {
+				for (int bi = 0; bi < cfg->bind_count; ) {
+					if (cfg->binds[bi].sym == sym &&
+					    cfg->binds[bi].mods == bmods &&
+					    cfg->binds[bi].uses_mod == uses_mod) {
+						for (int bj = bi; bj < cfg->bind_count - 1; bj++) {
+							cfg->binds[bj] = cfg->binds[bj + 1];
+							is_default_bind[bj] = is_default_bind[bj + 1];
+						}
+						cfg->bind_count--;
+					} else {
+						bi++;
+					}
+				}
+				continue;
+			}
+
+			for (int bi = 0; bi < cfg->bind_count; ) {
+				if (is_default_bind[bi] && cfg->binds[bi].action == parsed_act &&
+				    (parsed_act != ACT_SPAWN || strcmp(cfg->binds[bi].arg, parsed_arg) == 0)) {
+					for (int bj = bi; bj < cfg->bind_count - 1; bj++) {
+						cfg->binds[bj] = cfg->binds[bj + 1];
+						is_default_bind[bj] = is_default_bind[bj + 1];
+					}
+					cfg->bind_count--;
+				} else {
+					bi++;
+				}
+			}
+
+			int bidx = -1;
 			for (int bi = 0; bi < cfg->bind_count; bi++) {
 				if (cfg->binds[bi].sym == sym &&
 				    cfg->binds[bi].mods == bmods &&
 				    cfg->binds[bi].uses_mod == uses_mod) {
-					b = &cfg->binds[bi];
+					bidx = bi;
 					break;
 				}
 			}
-			if (!b) {
+			if (bidx < 0) {
 				if (cfg->bind_count >= MAX_BINDS) continue;
-				b = &cfg->binds[cfg->bind_count];
+				bidx = cfg->bind_count++;
 			}
+			struct wm_bind *b = &cfg->binds[bidx];
 			b->mods = bmods;
 			b->uses_mod = uses_mod;
 			b->sym = sym;
-			b->arg[0] = '\0';
-
-			if (strncasecmp(val, "spawn:", 6) == 0) {
-				b->action = ACT_SPAWN;
-				snprintf(b->arg, sizeof(b->arg), "%s", trim_str(val + 6));
-			} else if (strncasecmp(val, "fish:", 5) == 0) {
-				b->action = ACT_SPAWN;
-				snprintf(b->arg, sizeof(b->arg), "fish:%s", trim_str(val + 5));
-			} else if (strncasecmp(val, "sh:", 3) == 0) {
-				b->action = ACT_SPAWN;
-				snprintf(b->arg, sizeof(b->arg), "%s", trim_str(val + 3));
-			} else if (strcasecmp(val, "close") == 0) b->action = ACT_CLOSE;
-			else if (strcasecmp(val, "maximize") == 0) b->action = ACT_MAXIMIZE;
-			else if (strcasecmp(val, "toggle_window_floating") == 0 || strcasecmp(val, "toggle_floating") == 0) b->action = ACT_TOGGLE_WINDOW_FLOATING;
-			else if (strcasecmp(val, "minimize") == 0) b->action = ACT_MINIMIZE;
-			else if (strcasecmp(val, "next_window") == 0) b->action = ACT_NEXT_WINDOW;
-			else if (strcasecmp(val, "toggle_launcher") == 0) b->action = ACT_TOGGLE_LAUNCHER;
-			else if (strcasecmp(val, "toggle_overview") == 0) b->action = ACT_TOGGLE_OVERVIEW;
-			else if (strcasecmp(val, "screenshot") == 0) b->action = ACT_SCREENSHOT;
-			else if (strcasecmp(val, "screenshot_full") == 0) b->action = ACT_SCREENSHOT_FULL;
-			else if (strcasecmp(val, "color_picker") == 0) b->action = ACT_COLOR_PICKER;
-			else if (strcasecmp(val, "focus_workspace_up") == 0) b->action = ACT_WS_UP;
-			else if (strcasecmp(val, "focus_workspace_down") == 0) b->action = ACT_WS_DOWN;
-			else if (strcasecmp(val, "move_window_workspace_up") == 0) b->action = ACT_MOVE_WS_UP;
-			else if (strcasecmp(val, "move_window_workspace_down") == 0) b->action = ACT_MOVE_WS_DOWN;
-			else if (strcasecmp(val, "toggle_tiling") == 0) b->action = ACT_TOGGLE_TILING;
-			else if (strcasecmp(val, "toggle_minimized_menu") == 0 || strcasecmp(val, "minimized_menu") == 0) b->action = ACT_TOGGLE_MINIMIZED_MENU;
-			else if (strcasecmp(val, "col_width_dec") == 0) b->action = ACT_COL_WIDTH_DEC;
-			else if (strcasecmp(val, "col_width_inc") == 0) b->action = ACT_COL_WIDTH_INC;
-			else if (strcasecmp(val, "col_width_full") == 0) b->action = ACT_COL_WIDTH_FULL;
-			else if (strcasecmp(val, "center_window") == 0 || strcasecmp(val, "center") == 0) b->action = ACT_CENTER_WINDOW;
-			else if (strcasecmp(val, "focus_monitor_left") == 0) b->action = ACT_FOCUS_MONITOR_LEFT;
-			else if (strcasecmp(val, "focus_monitor_right") == 0) b->action = ACT_FOCUS_MONITOR_RIGHT;
-			else if (strcasecmp(val, "move_monitor_left") == 0) b->action = ACT_MOVE_MONITOR_LEFT;
-			else if (strcasecmp(val, "move_monitor_right") == 0) b->action = ACT_MOVE_MONITOR_RIGHT;
-			else if (strcasecmp(val, "focus_column_left") == 0) b->action = ACT_FOCUS_COL_LEFT;
-			else if (strcasecmp(val, "focus_column_right") == 0) b->action = ACT_FOCUS_COL_RIGHT;
-			else if (strcasecmp(val, "move_column_left") == 0) b->action = ACT_MOVE_COL_LEFT;
-			else if (strcasecmp(val, "move_column_right") == 0) b->action = ACT_MOVE_COL_RIGHT;
-			else if (strcasecmp(val, "toggle_control_center") == 0 || strcasecmp(val, "control_center") == 0) b->action = ACT_TOGGLE_CC;
-			else if (strcasecmp(val, "switch_layout") == 0 || strcasecmp(val, "next_layout") == 0 || strcasecmp(val, "toggle_layout") == 0) b->action = ACT_SWITCH_LAYOUT;
-			else if (strcasecmp(val, "reload") == 0) b->action = ACT_RELOAD;
-			else if (strcasecmp(val, "power_menu") == 0 || strcasecmp(val, "session_menu") == 0) b->action = ACT_POWER_MENU;
-			else if (strcasecmp(val, "lock_screen") == 0 || strcasecmp(val, "lock") == 0) b->action = ACT_LOCK_SCREEN;
-			else if (strcasecmp(val, "exit") == 0) b->action = ACT_EXIT;
-			else continue;
-
-			if (b == &cfg->binds[cfg->bind_count]) cfg->bind_count++;
+			b->action = parsed_act;
+			snprintf(b->arg, sizeof(b->arg), "%s", parsed_arg);
+			is_default_bind[bidx] = false;
 		} else if (strcasecmp(section, "control_center") == 0) {
 			if (strcasecmp(key, "width") == 0) {
 				int v = atoi(val);
@@ -2981,6 +3558,7 @@ static void *worker_thread_main(void *arg) {
 }
 
 static void tray_redraw_bars(struct wm_server *server);
+static void desktop_sync_visibility(struct wm_server *server);
 static void poll_mixer_async(struct wm_server *server);
 static void render_notif_toasts(struct wm_server *server);
 static void render_control_center_ui(struct wm_server *server);
@@ -2991,6 +3569,13 @@ static void hide_polkit_modal(struct wm_server *server);
 static void finish_polkit_auth(struct wm_server *server, bool ok);
 static void finish_lock_auth(struct wm_server *server, bool ok);
 static void focus_toplevel(struct wm_toplevel *toplevel);
+static int desktop_current_ws(struct wm_server *server);
+static void clear_window_focus(struct wm_server *server);
+static struct wm_toplevel *find_last_focused_on_active_ws(
+	struct wm_server *server,
+	struct wm_output *out,
+	struct wm_toplevel *exclude
+);
 static struct wm_output *current_cursor_output(struct wm_server *server);
 static void toggle_control_center(struct wm_server *server);
 static void render_lock_screen(struct wm_server *server);
@@ -3567,7 +4152,7 @@ static void layout_tiling(struct wm_server *server, struct wm_toplevel *focused_
 			bool target_in_view = !(final_tx + actual_fw <= out_box.x || final_tx >= out_box.x + out_box.width);
 			bool in_view = !(tx + actual_fw <= out_box.x || tx >= out_box.x + out_box.width) || cur_in_view || target_in_view;
 			if (!t->hiding_after_anim) {
-				wlr_scene_node_set_enabled(&t->scene_tree->node, in_view);
+				wlr_scene_node_set_enabled(&t->scene_tree->node, in_view && !t->hidden_by_show_desktop);
 			}
 			if (in_view && (t->animating_alpha || t->anim_alpha < 0.999)) apply_toplevel_opacity(t);
 			if (fabs(t->anim_x - tx) > 0.5 || fabs(t->anim_y - ty) > 0.5) {
@@ -3786,22 +4371,25 @@ static struct wlr_buffer *render_bar_buffer(struct wm_server *server, struct wm_
 			struct wm_pixel_buffer *pb = wl_container_of(ib, pb, base);
 			const uint8_t *src_px = pb->data;
 			for (int dy = 0; dy < 16; dy++) {
-				int sy = (dy * pb->height) / 16;
+				int px_y = iy0 + dy;
+				if (px_y < 0 || px_y >= h) continue;
+				int sy = (dy * pb->height) >> 4;
+				const uint8_t *srow = src_px + (size_t)sy * pb->stride;
+				uint32_t *drow = px + (size_t)px_y * w;
 				for (int dx = 0; dx < 16; dx++) {
-					int sx = (dx * pb->width) / 16;
-					const uint8_t *sp = src_px + (size_t)sy * pb->stride + (size_t)sx * 4;
+					int px_x = ix0 + dx;
+					if (px_x < 0 || px_x >= w) continue;
+					int sx = (dx * pb->width) >> 4;
+					const uint8_t *sp = srow + (size_t)sx * 4;
 					uint8_t sa = sp[3];
 					if (sa == 0) continue;
-					int px_x = ix0 + dx, px_y = iy0 + dy;
-					if (px_x < 0 || px_x >= w || px_y < 0 || px_y >= h) continue;
-					uint32_t dst = px[px_y * w + px_x];
-					uint8_t da = (dst >> 24) & 0xFF, dr = (dst >> 16) & 0xFF, dg = (dst >> 8) & 0xFF, db = dst & 0xFF;
-					uint8_t inv = (uint8_t)(255 - sa);
-					uint8_t or_ = (uint8_t)(sp[2] + (dr * inv) / 255);
-					uint8_t og_ = (uint8_t)(sp[1] + (dg * inv) / 255);
-					uint8_t ob_ = (uint8_t)(sp[0] + (db * inv) / 255);
-					uint8_t oa_ = (uint8_t)(sa + (da * inv) / 255);
-					px[px_y * w + px_x] = ((uint32_t)oa_ << 24) | ((uint32_t)or_ << 16) | ((uint32_t)og_ << 8) | ob_;
+					uint32_t dst = drow[px_x];
+					uint32_t inv = 255U - sa;
+					uint32_t oa = sa + ((((dst >> 24) & 0xFFU) * inv * 257U) >> 16);
+					uint32_t or_ = sp[2] + ((((dst >> 16) & 0xFFU) * inv * 257U) >> 16);
+					uint32_t og = sp[1] + ((((dst >> 8) & 0xFFU) * inv * 257U) >> 16);
+					uint32_t ob_ = sp[0] + (((dst & 0xFFU) * inv * 257U) >> 16);
+					drow[px_x] = (oa << 24) | (or_ << 16) | (og << 8) | ob_;
 				}
 			}
 		} else {
@@ -3821,22 +4409,25 @@ static struct wlr_buffer *render_bar_buffer(struct wm_server *server, struct wm_
 			struct wm_pixel_buffer *pb = wl_container_of(ib, pb, base);
 			const uint8_t *src_px = pb->data;
 			for (int dy = 0; dy < 16; dy++) {
-				int sy = (dy * pb->height) / 16;
+				int px_y = iy0 + dy;
+				if (px_y < 0 || px_y >= h) continue;
+				int sy = (dy * pb->height) >> 4;
+				const uint8_t *srow = src_px + (size_t)sy * pb->stride;
+				uint32_t *drow = px + (size_t)px_y * w;
 				for (int dx = 0; dx < 16; dx++) {
-					int sx = (dx * pb->width) / 16;
-					const uint8_t *sp = src_px + (size_t)sy * pb->stride + (size_t)sx * 4;
+					int px_x = ix0 + dx;
+					if (px_x < 0 || px_x >= w) continue;
+					int sx = (dx * pb->width) >> 4;
+					const uint8_t *sp = srow + (size_t)sx * 4;
 					uint8_t sa = sp[3];
 					if (sa == 0) continue;
-					int px_x = ix0 + dx, px_y = iy0 + dy;
-					if (px_x < 0 || px_x >= w || px_y < 0 || px_y >= h) continue;
-					uint32_t dst = px[px_y * w + px_x];
-					uint8_t da = (dst >> 24) & 0xFF, dr = (dst >> 16) & 0xFF, dg = (dst >> 8) & 0xFF, db = dst & 0xFF;
-					uint8_t inv = (uint8_t)(255 - sa);
-					uint8_t or_ = (uint8_t)(sp[2] + (dr * inv) / 255);
-					uint8_t og_ = (uint8_t)(sp[1] + (dg * inv) / 255);
-					uint8_t ob_ = (uint8_t)(sp[0] + (db * inv) / 255);
-					uint8_t oa_ = (uint8_t)(sa + (da * inv) / 255);
-					px[px_y * w + px_x] = ((uint32_t)oa_ << 24) | ((uint32_t)or_ << 16) | ((uint32_t)og_ << 8) | ob_;
+					uint32_t dst = drow[px_x];
+					uint32_t inv = 255U - sa;
+					uint32_t oa = sa + ((((dst >> 24) & 0xFFU) * inv * 257U) >> 16);
+					uint32_t or_ = sp[2] + ((((dst >> 16) & 0xFFU) * inv * 257U) >> 16);
+					uint32_t og = sp[1] + ((((dst >> 8) & 0xFFU) * inv * 257U) >> 16);
+					uint32_t ob_ = sp[0] + (((dst & 0xFFU) * inv * 257U) >> 16);
+					drow[px_x] = (oa << 24) | (or_ << 16) | (og << 8) | ob_;
 				}
 			}
 		} else {
@@ -3856,7 +4447,7 @@ static struct wlr_buffer *render_bar_buffer(struct wm_server *server, struct wm_
 }
 
 static void update_output_bar(struct wm_server *server, struct wm_output *out) {
-	if (output_has_fullscreen(server, out) || server->lock_active) {
+	if (output_has_fullscreen(server, out) || (server->lock_active && !server->lock_closing)) {
 		if (out->bar_node) wlr_scene_node_set_enabled(&out->bar_node->node, false);
 		return;
 	}
@@ -3882,6 +4473,9 @@ static void update_output_bar(struct wm_server *server, struct wm_output *out) {
 	wlr_scene_node_set_position(&out->bar_node->node, ob.x, ob.y);
 	wlr_scene_node_place_above(&out->bar_node->node, &server->bg_tree->node);
 	if (server->overview_tree) wlr_scene_node_place_above(&out->bar_node->node, &server->overview_tree->node);
+	if (server->lock_closing && server->lock_tree) {
+		wlr_scene_node_place_above(&out->bar_node->node, &server->lock_tree->node);
+	}
 }
 
 static void apply_output_warmth(struct wm_server *server, struct wm_output *out);
@@ -3925,7 +4519,7 @@ static int bar_timer_cb(void *data) {
 	bool any_bar = false;
 	struct wm_output *out;
 	wl_list_for_each(out, &server->outputs, link) {
-		if (out->bar_enabled && !output_has_fullscreen(server, out) && !server->lock_active) {
+		if (out->bar_enabled && !output_has_fullscreen(server, out) && (!server->lock_active || server->lock_closing)) {
 			any_bar = true;
 			if (need_bar_redraw) update_output_bar(server, out);
 		}
@@ -3937,7 +4531,7 @@ static int bar_timer_cb(void *data) {
 	if (server->vol_active && server->vol_drag_row < 0 && !server->vol_cmd_pending &&
 	    (monotonic_ms() - server->vol_last_cmd_ms >= 300) && (server->bar_tick % 2 == 0)) {
 		poll_mixer_async(server);
-	} else if (any_bar && !all_outputs_fullscreen(server) && !server->lock_active && !server->vol_cmd_pending && (monotonic_ms() - server->vol_last_cmd_ms >= 300) && (server->bar_tick % 2 == 0)) {
+	} else if (any_bar && !all_outputs_fullscreen(server) && (!server->lock_active || server->lock_closing) && !server->vol_cmd_pending && (monotonic_ms() - server->vol_last_cmd_ms >= 300) && (server->bar_tick % 2 == 0)) {
 		struct wm_task *t = calloc(1, sizeof(*t));
 		if (t) {
 			t->type = TASK_POLL_VOL;
@@ -4014,6 +4608,23 @@ static int anim_timer_cb(void *data) {
 				wlr_output_layout_get_box(server->output_layout, out->wlr_output, &ob);
 				wlr_scene_node_set_position(&out->ws_canvas_tree->node, ob.x, ob.y - (int)llround(out->ws_scroll_y));
 			}
+			if (server->desktop_tree && !wl_list_empty(&server->outputs)) {
+				struct wm_output *first_o = wl_container_of(server->outputs.next, first_o, link);
+				if (out == first_o) {
+					int sy_px = (int)llround(out->ws_scroll_y);
+					wlr_scene_node_set_position(&server->desktop_tree->node, 0, -sy_px);
+					if (server->desktop_dragging) {
+						int ws_off = desktop_current_ws(server) * server->desktop_ws_stride - sy_px;
+						for (int di = 0; di < server->desktop_item_count; di++) {
+							if (server->desktop_items[di].selected && server->desktop_items[di].tree) {
+								wlr_scene_node_set_position(&server->desktop_items[di].tree->node,
+									server->desktop_items[di].x,
+									server->desktop_items[di].y - ws_off);
+							}
+						}
+					}
+				}
+			}
 			if (out->ws_scroll_animating) any_active = true;
 		}
 		if (out->scroll_animating) {
@@ -4073,9 +4684,12 @@ static int anim_timer_cb(void *data) {
 			struct wlr_box out_box;
 			effective_output_box(server, out, &out_box);
 			int count = 0;
-			struct wm_toplevel *t;
+			struct wm_toplevel *t, *first_t = NULL;
 			wl_list_for_each(t, &server->tile_order, tile_link) {
-				if (!t->minimized && !t->closing && !t->force_floating && !t->is_fullscreen && !t->maximized && output_for_toplevel(t) == out && t->workspace == out->active_ws) count++;
+				if (!t->minimized && !t->closing && !t->force_floating && !t->is_fullscreen && !t->maximized && output_for_toplevel(t) == out && t->workspace == out->active_ws) {
+					if (!first_t) first_t = t;
+					count++;
+				}
 			}
 			if (count == 0) continue;
 			int col_w = (int)llround((out_box.width - 2 * TILING_GAP) * 0.6) - 2 * TILING_ACTIVE_BORDER_PX;
@@ -4083,19 +4697,14 @@ static int anim_timer_cb(void *data) {
 			int full_col_w = col_w + 2 * TILING_ACTIVE_BORDER_PX;
 
 			double cur_x = 0.0;
-			if (count == 1) {
-				wl_list_for_each(t, &server->tile_order, tile_link) {
-					if (!t->minimized && !t->closing && !t->force_floating && !t->is_fullscreen && !t->maximized && output_for_toplevel(t) == out && t->workspace == out->active_ws) {
-						int w = (t->tile_width > 0) ? t->tile_width : col_w;
-						int max_w = out_box.width - 2 * TILING_GAP - 2 * TILING_ACTIVE_BORDER_PX;
-						if (w < 120) w = 120;
-						if (w > max_w) w = max_w;
-						int fw = w + 2 * TILING_ACTIVE_BORDER_PX;
-						double view_w = out_box.width - 2 * TILING_GAP;
-						if (fw < view_w) cur_x = (view_w - fw) / 2.0;
-						break;
-					}
-				}
+			if (count == 1 && first_t) {
+				int w = (first_t->tile_width > 0) ? first_t->tile_width : col_w;
+				int max_w = out_box.width - 2 * TILING_GAP - 2 * TILING_ACTIVE_BORDER_PX;
+				if (w < 120) w = 120;
+				if (w > max_w) w = max_w;
+				int fw = w + 2 * TILING_ACTIVE_BORDER_PX;
+				double view_w = out_box.width - 2 * TILING_GAP;
+				if (fw < view_w) cur_x = (view_w - fw) / 2.0;
 			}
 			int max_w = out_box.width - 2 * TILING_GAP - 2 * TILING_ACTIVE_BORDER_PX;
 			wl_list_for_each(t, &server->tile_order, tile_link) {
@@ -4113,7 +4722,7 @@ static int anim_timer_cb(void *data) {
 					t->animating_pos = false;
 					int actual_fw = (t->frame_w > fw) ? t->frame_w : fw;
 					bool in_view = !(t->anim_x + actual_fw <= out_box.x || t->anim_x >= out_box.x + out_box.width);
-					if (!t->hiding_after_anim) wlr_scene_node_set_enabled(&t->scene_tree->node, in_view);
+					if (!t->hiding_after_anim) wlr_scene_node_set_enabled(&t->scene_tree->node, in_view && !t->hidden_by_show_desktop);
 					wlr_scene_node_set_position(&t->scene_tree->node, (int)llround(t->anim_x), (int)llround(t->anim_y));
 					clip_toplevel_to_output(t, out, &out_box);
 					if (in_view && (t->animating_alpha || t->anim_alpha < 0.999)) apply_toplevel_opacity(t);
@@ -4124,8 +4733,10 @@ static int anim_timer_cb(void *data) {
 		}
 	}
 
-	for (int i = 0; i < 4; i++) {
-		if (server->resize_borders[i]) wlr_scene_rect_set_color(server->resize_borders[i], server->cfg.accent_color);
+	if (server->resize_outline && server->resize_outline->node.enabled) {
+		for (int i = 0; i < 4; i++) {
+			if (server->resize_borders[i]) wlr_scene_rect_set_color(server->resize_borders[i], server->cfg.accent_color);
+		}
 	}
 	struct wm_toplevel *t;
 	wl_list_for_each(t, &server->toplevels, link) {
@@ -4160,7 +4771,7 @@ static int anim_timer_cb(void *data) {
 				struct wlr_box ob;
 				effective_output_box(server, tout, &ob);
 				int check_fw = t->frame_w > 0 ? t->frame_w : 120;
-				bool in_view = !(nx + check_fw <= ob.x || nx >= ob.x + ob.width);
+				bool in_view = !(nx + check_fw <= ob.x || nx >= ob.x + ob.width) && !t->hidden_by_show_desktop;
 				wlr_scene_node_set_enabled(&t->scene_tree->node, in_view);
 				if (in_view) clip_toplevel_to_output(t, tout, &ob);
 			}
@@ -5446,6 +6057,1685 @@ static struct wm_raw_pixels load_wallpaper_raw(const char *raw_path, bool blur) 
 	return rp;
 }
 
+static void set_rect_color_premul(struct wlr_scene_rect *rect, const float col[4]);
+
+static void desktop_expand_path(const char *in, char *out, size_t out_sz) {
+	if (!in || !in[0]) {
+		const char *home = getenv("HOME");
+		snprintf(out, out_sz, "%s/Desktop", (home && home[0]) ? home : "/tmp");
+		return;
+	}
+	if (in[0] == '~' && (in[1] == '/' || in[1] == '\0')) {
+		const char *home = getenv("HOME");
+		if (home && home[0]) {
+			snprintf(out, out_sz, "%s%s", home, in + 1);
+			return;
+		}
+	}
+	snprintf(out, out_sz, "%s", in);
+}
+
+static int desktop_current_ws(struct wm_server *server) {
+	if (!server) return 0;
+	if (server->desktop_ws >= 0 && server->desktop_ws < MAX_WORKSPACES) {
+		return server->desktop_ws;
+	}
+	return 0;
+}
+
+static void desktop_get_ws_dir_for(struct wm_server *server, int ws, char *out, size_t out_sz) {
+	char base[512];
+	desktop_expand_path(server->cfg.desktop_folder, base, sizeof(base));
+	if (ws <= 0) {
+		snprintf(out, out_sz, "%s", base);
+	} else {
+		mkdir(base, 0755);
+		snprintf(out, out_sz, "%.490s/.ws_%d", base, ws);
+	}
+}
+
+static void desktop_get_ws_dir(struct wm_server *server, char *out, size_t out_sz) {
+	desktop_get_ws_dir_for(server, desktop_current_ws(server), out, out_sz);
+}
+
+static void desktop_save_positions(struct wm_server *server) {
+	const char *home = getenv("HOME");
+	if (!home || !home[0]) return;
+	char path[512];
+	int ws = desktop_current_ws(server);
+	if (ws <= 0) {
+		snprintf(path, sizeof(path), "%s/.config/win/desktop_positions.txt", home);
+	} else {
+		snprintf(path, sizeof(path), "%s/.config/win/desktop_positions_ws%d.txt", home, ws);
+	}
+	FILE *f = fopen(path, "w");
+	if (!f) return;
+	for (int i = 0; i < server->desktop_item_count; i++) {
+		const char *key = server->desktop_items[i].is_trash ? "__TRASH__" : server->desktop_items[i].name;
+		fprintf(f, "%s\t%d\t%d\n",
+			key,
+			server->desktop_items[i].x,
+			server->desktop_items[i].y);
+	}
+	fclose(f);
+}
+
+struct desktop_saved_pos_entry {
+	char name[512];
+	int x;
+	int y;
+};
+
+struct desktop_saved_pos_table {
+	struct desktop_saved_pos_entry entries[260];
+	int count;
+};
+
+static void desktop_load_saved_pos_table(int ws, struct desktop_saved_pos_table *tbl) {
+	tbl->count = 0;
+	const char *home = getenv("HOME");
+	if (!home || !home[0]) return;
+	char path[512];
+	if (ws <= 0) {
+		snprintf(path, sizeof(path), "%s/.config/win/desktop_positions.txt", home);
+	} else {
+		snprintf(path, sizeof(path), "%s/.config/win/desktop_positions_ws%d.txt", home, ws);
+	}
+	FILE *f = fopen(path, "r");
+	if (!f) return;
+	char line[512];
+	while (fgets(line, sizeof(line), f) && tbl->count < 260) {
+		char *t1 = strchr(line, '\t');
+		if (!t1) continue;
+		*t1 = '\0';
+		char *t2 = strchr(t1 + 1, '\t');
+		if (!t2) continue;
+		*t2 = '\0';
+		struct desktop_saved_pos_entry *e = &tbl->entries[tbl->count++];
+		snprintf(e->name, sizeof(e->name), "%s", line);
+		e->x = atoi(t1 + 1);
+		e->y = atoi(t2 + 1);
+	}
+	fclose(f);
+}
+
+static bool desktop_lookup_saved_pos(const struct desktop_saved_pos_table *tbl, const char *name, int *out_x, int *out_y) {
+	if (!tbl || !name || !name[0]) return false;
+	for (int i = 0; i < tbl->count; i++) {
+		if (strcmp(tbl->entries[i].name, name) == 0) {
+			*out_x = tbl->entries[i].x;
+			*out_y = tbl->entries[i].y;
+			return true;
+		}
+	}
+	return false;
+}
+
+static void desktop_update_item_selection(struct wm_server *server, int idx) {
+	if (idx < 0 || idx >= server->desktop_item_count || server->desktop_items[idx].is_trash) return;
+	bool sel = server->desktop_items[idx].selected;
+	if (server->desktop_items[idx].sel_bg) {
+		wlr_scene_node_set_enabled(&server->desktop_items[idx].sel_bg->node, sel);
+	}
+	for (int b = 0; b < 4; b++) {
+		if (server->desktop_items[idx].sel_bdr[b]) {
+			wlr_scene_node_set_enabled(&server->desktop_items[idx].sel_bdr[b]->node, sel);
+		}
+	}
+	(void)server;
+}
+
+static struct wlr_buffer *render_desktop_item_buf(
+	struct wm_server *server,
+	const char *name,
+	const char *full_path,
+	bool is_dir,
+	int icon_sz,
+	int cell_w,
+	int cell_h
+) {
+#ifdef HAVE_PANGO
+	cairo_surface_t *surf = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, cell_w, cell_h);
+	cairo_t *cr = cairo_create(surf);
+	cairo_set_operator(cr, CAIRO_OPERATOR_SOURCE);
+	cairo_set_source_rgba(cr, 0, 0, 0, 0);
+	cairo_paint(cr);
+	cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
+
+	double ix = (cell_w - icon_sz) * 0.5;
+	double iy = 8.0;
+	double s = (double)icon_sz;
+
+	struct wlr_buffer *papirus_buf = !is_dir ? desktop_try_tumbler_thumb(server, name, full_path, icon_sz) : NULL;
+	if (!papirus_buf) papirus_buf = load_papirus_desktop_icon(name, full_path, is_dir, icon_sz);
+	bool drew_papirus = false;
+	if (papirus_buf) {
+		void *sdata = NULL;
+		uint32_t sfmt = 0;
+		size_t sstride = 0;
+		if (wlr_buffer_begin_data_ptr_access(papirus_buf, WLR_BUFFER_DATA_PTR_ACCESS_READ, &sdata, &sfmt, &sstride) && sdata) {
+			cairo_surface_t *isurf = cairo_image_surface_create_for_data(
+				(unsigned char *)sdata, CAIRO_FORMAT_ARGB32, papirus_buf->width, papirus_buf->height, (int)sstride);
+			if (cairo_surface_status(isurf) == CAIRO_STATUS_SUCCESS && papirus_buf->width > 0 && papirus_buf->height > 0) {
+				double scx = s / (double)papirus_buf->width;
+				double scy = s / (double)papirus_buf->height;
+				double sc = scx < scy ? scx : scy;
+				double dw = papirus_buf->width * sc;
+				double dh = papirus_buf->height * sc;
+				cairo_save(cr);
+				cairo_translate(cr, ix + (s - dw) * 0.5, iy + (s - dh) * 0.5);
+				cairo_scale(cr, sc, sc);
+				cairo_set_source_surface(cr, isurf, 0, 0);
+				cairo_paint(cr);
+				cairo_restore(cr);
+				drew_papirus = true;
+			}
+			cairo_surface_destroy(isurf);
+			wlr_buffer_end_data_ptr_access(papirus_buf);
+		}
+		wlr_buffer_drop(papirus_buf);
+	}
+
+	if (drew_papirus) {
+	} else if (is_dir) {
+		double r = s * 0.10;
+		double tab_w = s * 0.42;
+		double tab_h = s * 0.16;
+		double body_y = iy + tab_h * 0.65;
+		double body_h = s * 0.72;
+		cairo_set_source_rgba(cr, 0.78, 0.56, 0.24, 0.96);
+		cairo_rectangle(cr, ix + s * 0.04, iy + s * 0.08, tab_w, tab_h + r);
+		cairo_fill(cr);
+		cairo_set_source_rgba(cr, 0.93, 0.70, 0.32, 0.98);
+		cairo_new_sub_path(cr);
+		cairo_arc(cr, ix + s - r, body_y + r, r, -M_PI / 2, 0);
+		cairo_arc(cr, ix + s - r, body_y + body_h - r, r, 0, M_PI / 2);
+		cairo_arc(cr, ix + r, body_y + body_h - r, r, M_PI / 2, M_PI);
+		cairo_arc(cr, ix + r, body_y + r, r, M_PI, 3 * M_PI / 2);
+		cairo_close_path(cr);
+		cairo_fill_preserve(cr);
+		cairo_set_source_rgba(cr, 1.0, 0.86, 0.56, 0.55);
+		cairo_set_line_width(cr, 1.2);
+		cairo_stroke(cr);
+	} else {
+		double fx = ix + s * 0.14;
+		double fy = iy + s * 0.06;
+		double fw = s * 0.72;
+		double fh = s * 0.88;
+		double fold = s * 0.20;
+		cairo_set_source_rgba(cr, 0.92, 0.93, 0.95, 0.96);
+		cairo_move_to(cr, fx, fy);
+		cairo_line_to(cr, fx + fw - fold, fy);
+		cairo_line_to(cr, fx + fw, fy + fold);
+		cairo_line_to(cr, fx + fw, fy + fh);
+		cairo_line_to(cr, fx, fy + fh);
+		cairo_close_path(cr);
+		cairo_fill_preserve(cr);
+		cairo_set_source_rgba(cr, 0.25, 0.27, 0.32, 0.55);
+		cairo_set_line_width(cr, 1.2);
+		cairo_stroke(cr);
+
+		cairo_set_source_rgba(cr, 0.76, 0.78, 0.82, 0.95);
+		cairo_move_to(cr, fx + fw - fold, fy);
+		cairo_line_to(cr, fx + fw - fold, fy + fold);
+		cairo_line_to(cr, fx + fw, fy + fold);
+		cairo_close_path(cr);
+		cairo_fill(cr);
+
+		const char *dot = strrchr(name, '.');
+		if (dot && dot[1] && strlen(dot + 1) <= 5) {
+			char ext[8];
+			size_t elen = strlen(dot + 1);
+			for (size_t k = 0; k < elen && k < 5; k++) {
+				ext[k] = (char)toupper((unsigned char)dot[1 + k]);
+			}
+			ext[elen < 5 ? elen : 5] = '\0';
+			PangoLayout *el = pango_cairo_create_layout(cr);
+			PangoFontDescription *ed = pango_font_description_from_string("Sans Bold 7");
+			pango_layout_set_font_description(el, ed);
+			pango_layout_set_text(el, ext, -1);
+			int ew = 0, eh = 0;
+			pango_layout_get_pixel_size(el, &ew, &eh);
+			cairo_set_source_rgba(cr, server->cfg.accent_color[0], server->cfg.accent_color[1], server->cfg.accent_color[2], 0.92);
+			cairo_rectangle(cr, fx + (fw - ew - 8) * 0.5, fy + fh * 0.56, ew + 8, eh + 4);
+			cairo_fill(cr);
+			cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, 0.98);
+			cairo_move_to(cr, fx + (fw - ew) * 0.5, fy + fh * 0.56 + 2);
+			pango_cairo_show_layout(cr, el);
+			pango_font_description_free(ed);
+			g_object_unref(el);
+		}
+	}
+
+	PangoLayout *layout = pango_cairo_create_layout(cr);
+	PangoFontDescription *desc = pango_font_description_from_string("Sans 11.5");
+	pango_layout_set_font_description(layout, desc);
+	pango_layout_set_width(layout, (cell_w - 8) * PANGO_SCALE);
+	pango_layout_set_wrap(layout, PANGO_WRAP_WORD_CHAR);
+	pango_layout_set_ellipsize(layout, PANGO_ELLIPSIZE_END);
+	pango_layout_set_height(layout, -2);
+	pango_layout_set_alignment(layout, PANGO_ALIGN_CENTER);
+	pango_layout_set_text(layout, name, -1);
+
+	double ty = iy + s + 4.0;
+	cairo_set_source_rgba(cr, 0.0, 0.0, 0.0, 0.78);
+	cairo_move_to(cr, 5.0, ty + 1.0);
+	pango_cairo_show_layout(cr, layout);
+	cairo_set_source_rgba(cr, 0.96, 0.96, 0.97, 0.98);
+	cairo_move_to(cr, 4.0, ty);
+	pango_cairo_show_layout(cr, layout);
+
+	pango_font_description_free(desc);
+	g_object_unref(layout);
+	struct wlr_buffer *buf = wlr_buffer_from_cairo(surf);
+	cairo_destroy(cr);
+	cairo_surface_destroy(surf);
+	return buf;
+#else
+	size_t stride = (size_t)cell_w * 4;
+	uint8_t *raw = calloc((size_t)cell_h, stride);
+	if (!raw) return NULL;
+	uint32_t *px = (uint32_t *)raw;
+	int ix = (cell_w - icon_sz) / 2;
+	int iy = 8;
+	struct wlr_buffer *papirus_buf = !is_dir ? desktop_try_tumbler_thumb(server, name, full_path, icon_sz) : NULL;
+	if (!papirus_buf) papirus_buf = load_papirus_desktop_icon(name, full_path, is_dir, icon_sz);
+	bool drew_papirus = false;
+	if (papirus_buf) {
+		void *sdata = NULL;
+		uint32_t sfmt = 0;
+		size_t sstride = 0;
+		if (wlr_buffer_begin_data_ptr_access(papirus_buf, WLR_BUFFER_DATA_PTR_ACCESS_READ, &sdata, &sfmt, &sstride) && sdata &&
+		    papirus_buf->width > 0 && papirus_buf->height > 0) {
+			int sw = papirus_buf->width;
+			int sh = papirus_buf->height;
+			int dw = icon_sz;
+			int dh = icon_sz;
+			if (sw * dh > sh * dw) {
+				dh = (sh * dw) / sw;
+			} else if (sh * dw > sw * dh) {
+				dw = (sw * dh) / sh;
+			}
+			if (dw < 1) dw = 1;
+			if (dh < 1) dh = 1;
+			int ox = ix + (icon_sz - dw) / 2;
+			int oy = iy + (icon_sz - dh) / 2;
+			const uint8_t *sb = (const uint8_t *)sdata;
+			for (int y = 0; y < dh; y++) {
+				int dy = oy + y;
+				if (dy < 0 || dy >= cell_h) continue;
+				int sy_i = (y * sh) / dh;
+				if (sy_i >= sh) sy_i = sh - 1;
+				const uint32_t *srow = (const uint32_t *)(sb + (size_t)sy_i * sstride);
+				uint32_t *drow = px + (size_t)dy * cell_w;
+				for (int x = 0; x < dw; x++) {
+					int dx = ox + x;
+					if (dx < 0 || dx >= cell_w) continue;
+					int sx_i = (x * sw) / dw;
+					if (sx_i >= sw) sx_i = sw - 1;
+					drow[dx] = srow[sx_i];
+				}
+			}
+			drew_papirus = true;
+			wlr_buffer_end_data_ptr_access(papirus_buf);
+		}
+		wlr_buffer_drop(papirus_buf);
+	}
+	if (drew_papirus) {
+	} else if (is_dir) {
+		int tab_w = (icon_sz * 42) / 100;
+		int tab_h = (icon_sz * 16) / 100;
+		int body_y = iy + (tab_h * 65) / 100;
+		int body_h = (icon_sz * 72) / 100;
+		for (int y = iy + 2; y < iy + 2 + tab_h && y < cell_h; y++) {
+			for (int x = ix + 2; x < ix + 2 + tab_w && x < cell_w; x++) px[y * cell_w + x] = 0xFFC78F3D;
+		}
+		for (int y = body_y; y < body_y + body_h && y < cell_h; y++) {
+			for (int x = ix; x < ix + icon_sz && x < cell_w; x++) px[y * cell_w + x] = 0xFFEDB352;
+		}
+	} else {
+		int fx = ix + (icon_sz * 14) / 100;
+		int fy = iy + (icon_sz * 6) / 100;
+		int fw = (icon_sz * 72) / 100;
+		int fh = (icon_sz * 88) / 100;
+		int fold = (icon_sz * 20) / 100;
+		for (int y = fy; y < fy + fh && y < cell_h; y++) {
+			int row_w = (y - fy < fold) ? (fw - fold + (y - fy)) : fw;
+			for (int x = fx; x < fx + row_w && x < cell_w; x++) {
+				bool is_fold = (y - fy < fold) && (x >= fx + fw - fold);
+				px[y * cell_w + x] = is_fold ? 0xFFC2C6CE : 0xFFEAECEF;
+			}
+		}
+	}
+	char l1[32], l2[32];
+	l1[0] = '\0';
+	l2[0] = '\0';
+	size_t nlen = strlen(name);
+	int max_chars = (cell_w - 8) / 12;
+	if (max_chars < 6) max_chars = 6;
+	if (max_chars > 24) max_chars = 24;
+	if ((int)nlen <= max_chars) {
+		memcpy(l1, name, nlen);
+		l1[nlen] = '\0';
+	} else {
+		memcpy(l1, name, (size_t)max_chars);
+		l1[max_chars] = '\0';
+		const char *rest = name + max_chars;
+		size_t rlen = strlen(rest);
+		if ((int)rlen > max_chars) {
+			memcpy(l2, rest, (size_t)(max_chars - 2));
+			l2[max_chars - 2] = '.';
+			l2[max_chars - 1] = '.';
+			l2[max_chars] = '\0';
+		} else {
+			memcpy(l2, rest, rlen);
+			l2[rlen] = '\0';
+		}
+	}
+	int ty = iy + icon_sz + 6;
+	int tw1 = (int)strlen(l1) * 12;
+	int tx1 = (cell_w - tw1) / 2;
+	if (tx1 < 2) tx1 = 2;
+	fb_draw_text(px, cell_w, cell_w, cell_h, tx1 + 2, ty + 2, 2, 0xC8000000, l1);
+	fb_draw_text(px, cell_w, cell_w, cell_h, tx1, ty, 2, 0xFFF5F6F8, l1);
+	if (l2[0]) {
+		int tw2 = (int)strlen(l2) * 12;
+		int tx2 = (cell_w - tw2) / 2;
+		if (tx2 < 2) tx2 = 2;
+		int ty2 = ty + 18;
+		fb_draw_text(px, cell_w, cell_w, cell_h, tx2 + 2, ty2 + 2, 2, 0xC8000000, l2);
+		fb_draw_text(px, cell_w, cell_w, cell_h, tx2, ty2, 2, 0xFFF5F6F8, l2);
+	}
+	(void)server;
+	struct wm_pixel_buffer *pbuf = calloc(1, sizeof(*pbuf));
+	wlr_buffer_init(&pbuf->base, &pixel_buffer_impl, cell_w, cell_h);
+	pbuf->data = raw;
+	pbuf->width = cell_w;
+	pbuf->height = cell_h;
+	pbuf->stride = stride;
+	return &pbuf->base;
+#endif
+}
+
+static void desktop_sync_visibility(struct wm_server *server) {
+	if (!server->desktop_tree) return;
+	bool vis = !server->overview_mode &&
+	           server->cfg.desktop_icons_enabled &&
+	           !server->desktop_icons_hidden;
+	wlr_scene_node_set_enabled(&server->desktop_tree->node, vis);
+}
+
+static void desktop_clear_drag_previews(struct wm_server *server) {
+	for (int i = 0; i < 256; i++) {
+		if (server->desktop_drag_previews[i]) {
+			wlr_scene_node_destroy(&server->desktop_drag_previews[i]->node);
+			server->desktop_drag_previews[i] = NULL;
+		}
+	}
+}
+
+static void desktop_rebuild_drag_previews(struct wm_server *server) {
+	desktop_clear_drag_previews(server);
+	if (!server->drag_icon_tree) return;
+	wlr_scene_node_set_position(&server->drag_icon_tree->node, 0, 0);
+	for (int i = 0; i < server->desktop_item_count; i++) {
+		if (!server->desktop_items[i].selected || server->desktop_items[i].is_trash) continue;
+		if (server->desktop_items[i].buf && server->desktop_items[i].buf->buffer) {
+			server->desktop_drag_previews[i] = wlr_scene_buffer_create(
+				server->drag_icon_tree, server->desktop_items[i].buf->buffer);
+			if (server->desktop_drag_previews[i]) {
+				wlr_scene_buffer_set_opacity(server->desktop_drag_previews[i], 0.90f);
+				wlr_scene_node_set_position(&server->desktop_drag_previews[i]->node,
+					server->desktop_items[i].x, server->desktop_items[i].y);
+			}
+		}
+	}
+	wlr_scene_node_raise_to_top(&server->drag_icon_tree->node);
+}
+
+static void toggle_show_desktop(struct wm_server *server) {
+	if (!server) return;
+	if (!server->show_desktop_active) {
+		server->show_desktop_active = true;
+		struct wm_toplevel *t;
+		wl_list_for_each(t, &server->toplevels, link) {
+			if (!t->minimized && !t->closing && t->scene_tree) {
+				t->hidden_by_show_desktop = true;
+				wlr_scene_node_set_enabled(&t->scene_tree->node, false);
+			}
+		}
+		clear_window_focus(server);
+		if (server->overview_mode) layout_overview(server);
+	} else {
+		server->show_desktop_active = false;
+		struct wm_output *cur_out = current_cursor_output(server);
+		struct wm_toplevel *t, *best_focus = NULL, *fallback_focus = NULL;
+		wl_list_for_each(t, &server->toplevels, link) {
+			if (t->hidden_by_show_desktop) {
+				t->hidden_by_show_desktop = false;
+				if (!t->minimized && !t->closing && t->scene_tree) {
+					struct wm_output *tout = output_for_toplevel(t);
+					bool vis = server->overview_mode || (tout && t->workspace == tout->active_ws);
+					wlr_scene_node_set_enabled(&t->scene_tree->node, vis);
+					if (vis) {
+						if (!best_focus && (!cur_out || (tout == cur_out && t->workspace == cur_out->active_ws))) {
+							best_focus = t;
+						}
+						if (!fallback_focus) fallback_focus = t;
+					}
+				}
+			}
+		}
+		if (!best_focus) best_focus = fallback_focus;
+		if (!best_focus) best_focus = find_last_focused_on_active_ws(server, cur_out, NULL);
+		if (server->overview_mode) {
+			layout_overview(server);
+		} else {
+			layout_tiling(server, best_focus ? best_focus : focused_wm_toplevel(server));
+			if (best_focus) focus_toplevel(best_focus);
+		}
+	}
+}
+
+
+static void desktop_rescan_ws(struct wm_server *server, int ws) {
+	if (!server->desktop_tree || ws < 0 || ws >= MAX_WORKSPACES) return;
+	bool is_cur = (ws == desktop_current_ws(server));
+	char dir_path[512];
+	desktop_get_ws_dir_for(server, ws, dir_path, sizeof(dir_path));
+	mkdir(dir_path, 0755);
+
+	if (is_cur) {
+		struct stat dst;
+		if (stat(dir_path, &dst) == 0) {
+			server->desktop_dir_mtime = dst.st_mtime;
+		}
+		memset(server->desktop_items, 0, sizeof(server->desktop_items));
+		server->desktop_item_count = 0;
+		server->desktop_drop_hover_idx = -1;
+		server->desktop_rb_fill = NULL;
+		memset(server->desktop_rb_bdr, 0, sizeof(server->desktop_rb_bdr));
+	}
+
+	struct wlr_box ob = {0, 0, 1280, 720};
+	double scroll_y = 0.0;
+	if (!wl_list_empty(&server->outputs)) {
+		struct wm_output *first = wl_container_of(server->outputs.next, first, link);
+		if (first->wlr_output) {
+			wlr_output_layout_get_box(server->output_layout, first->wlr_output, &ob);
+		}
+		scroll_y = first->ws_scroll_y;
+	}
+	int ws_stride = ob.height + WS_DIVIDER_PX;
+	server->desktop_ws_stride = ws_stride;
+	wlr_scene_node_set_position(&server->desktop_tree->node, 0, -(int)llround(scroll_y));
+
+	if (server->desktop_ws_trees[ws]) {
+		wlr_scene_node_destroy(&server->desktop_ws_trees[ws]->node);
+	}
+	server->desktop_ws_trees[ws] = wlr_scene_tree_create(server->desktop_tree);
+	wlr_scene_node_set_position(&server->desktop_ws_trees[ws]->node, 0, ws * ws_stride);
+	struct wlr_scene_tree *target_tree = server->desktop_ws_trees[ws];
+
+	int icon_sz = server->cfg.desktop_icon_size;
+	if (icon_sz < 24) icon_sz = 24;
+	if (icon_sz > 128) icon_sz = 128;
+	int cell_w = icon_sz + 64;
+	if (cell_w < 108) cell_w = 108;
+	int cell_h = icon_sz + 58;
+
+	struct desktop_saved_pos_table pos_tbl;
+	desktop_load_saved_pos_table(ws, &pos_tbl);
+	int gx = ob.x + 24;
+	int gy = ob.y + BAR_H + 24;
+	int count = 0;
+	DIR *d = opendir(dir_path);
+	if (d) {
+		struct dirent *ent;
+		while ((ent = readdir(d)) != NULL && count < 256) {
+			if (ent->d_name[0] == '.') continue;
+			char fp[768];
+			snprintf(fp, sizeof(fp), "%s/%s", dir_path, ent->d_name);
+			struct stat st;
+			bool is_dir = (stat(fp, &st) == 0 && S_ISDIR(st.st_mode));
+
+			int sx = 0, sy = 0;
+			if (desktop_lookup_saved_pos(&pos_tbl, ent->d_name, &sx, &sy)) {
+				if (server->cfg.desktop_grid) {
+					int start_x = ob.x + 24;
+					int start_y = ob.y + BAR_H + 24;
+					int step_x = cell_w + 16;
+					int step_y = cell_h + 12;
+					int col = (int)llround((double)(sx - start_x) / (double)step_x);
+					int row = (int)llround((double)(sy - start_y) / (double)step_y);
+					if (col < 0) col = 0;
+					if (row < 0) row = 0;
+					sx = start_x + col * step_x;
+					sy = start_y + row * step_y;
+				}
+			} else {
+				sx = gx;
+				sy = gy;
+				gy += cell_h + 12;
+				if (gy + cell_h > ob.y + ob.height - 20) {
+					gy = ob.y + BAR_H + 24;
+					gx += cell_w + 16;
+				}
+			}
+
+			struct wlr_scene_tree *itree = wlr_scene_tree_create(target_tree);
+			wlr_scene_node_set_position(&itree->node, sx, sy);
+
+			if (is_cur) {
+				int idx = server->desktop_item_count++;
+				snprintf(server->desktop_items[idx].name, sizeof(server->desktop_items[idx].name), "%s", ent->d_name);
+				snprintf(server->desktop_items[idx].full_path, sizeof(server->desktop_items[idx].full_path), "%s", fp);
+				server->desktop_items[idx].is_dir = is_dir;
+				server->desktop_items[idx].cell_w = cell_w;
+				server->desktop_items[idx].cell_h = cell_h;
+				server->desktop_items[idx].x = sx;
+				server->desktop_items[idx].y = sy;
+				server->desktop_items[idx].tree = itree;
+
+				float sbg[4] = {server->cfg.accent_color[0], server->cfg.accent_color[1], server->cfg.accent_color[2], 0.28f};
+				float sbdr[4] = {server->cfg.accent_color[0], server->cfg.accent_color[1], server->cfg.accent_color[2], 0.85f};
+				server->desktop_items[idx].sel_bg = wlr_scene_rect_create(itree, cell_w, cell_h, sbg);
+				set_rect_color_premul(server->desktop_items[idx].sel_bg, sbg);
+				wlr_scene_node_set_enabled(&server->desktop_items[idx].sel_bg->node, false);
+
+				server->desktop_items[idx].sel_bdr[0] = wlr_scene_rect_create(itree, cell_w, 1, sbdr);
+				server->desktop_items[idx].sel_bdr[1] = wlr_scene_rect_create(itree, cell_w, 1, sbdr);
+				wlr_scene_node_set_position(&server->desktop_items[idx].sel_bdr[1]->node, 0, cell_h - 1);
+				server->desktop_items[idx].sel_bdr[2] = wlr_scene_rect_create(itree, 1, cell_h, sbdr);
+				server->desktop_items[idx].sel_bdr[3] = wlr_scene_rect_create(itree, 1, cell_h, sbdr);
+				wlr_scene_node_set_position(&server->desktop_items[idx].sel_bdr[3]->node, cell_w - 1, 0);
+				for (int b = 0; b < 4; b++) {
+					set_rect_color_premul(server->desktop_items[idx].sel_bdr[b], sbdr);
+					wlr_scene_node_set_enabled(&server->desktop_items[idx].sel_bdr[b]->node, false);
+				}
+			}
+
+			struct wlr_buffer *ibuf = render_desktop_item_buf(server, ent->d_name, fp, is_dir, icon_sz, cell_w, cell_h);
+			if (ibuf) {
+				struct wlr_scene_buffer *sb = wlr_scene_buffer_create(itree, ibuf);
+				if (is_cur) server->desktop_items[server->desktop_item_count - 1].buf = sb;
+				wlr_buffer_drop(ibuf);
+			}
+			count++;
+		}
+		closedir(d);
+	}
+
+	if (server->cfg.desktop_trash && count < 256) {
+		bool tfull = false;
+		const char *xdg_d = getenv("XDG_DATA_HOME");
+		char tdir[640];
+		if (xdg_d && xdg_d[0]) snprintf(tdir, sizeof(tdir), "%s/Trash/files", xdg_d);
+		else {
+			const char *hm = getenv("HOME");
+			snprintf(tdir, sizeof(tdir), "%s/.local/share/Trash/files", hm ? hm : "/tmp");
+		}
+		DIR *td = opendir(tdir);
+		if (td) {
+			struct dirent *te;
+			while ((te = readdir(td)) != NULL) {
+				if (strcmp(te->d_name, ".") != 0 && strcmp(te->d_name, "..") != 0) {
+					tfull = true;
+					break;
+				}
+			}
+			closedir(td);
+		}
+		const char *tpath = tfull ? "__TRASH__FULL" : "__TRASH__EMPTY";
+		int sx = 0, sy = 0;
+		if (desktop_lookup_saved_pos(&pos_tbl, "__TRASH__", &sx, &sy)) {
+			if (server->cfg.desktop_grid) {
+				int start_x = ob.x + 24;
+				int start_y = ob.y + BAR_H + 24;
+				int step_x = cell_w + 16;
+				int step_y = cell_h + 12;
+				int col = (int)llround((double)(sx - start_x) / (double)step_x);
+				int row = (int)llround((double)(sy - start_y) / (double)step_y);
+				if (col < 0) col = 0;
+				if (row < 0) row = 0;
+				sx = start_x + col * step_x;
+				sy = start_y + row * step_y;
+			}
+		} else {
+			sx = gx;
+			sy = gy;
+		}
+		struct wlr_scene_tree *itree = wlr_scene_tree_create(target_tree);
+		wlr_scene_node_set_position(&itree->node, sx, sy);
+		if (is_cur) {
+			int idx = server->desktop_item_count++;
+			snprintf(server->desktop_items[idx].name, sizeof(server->desktop_items[idx].name), "Trash");
+			snprintf(server->desktop_items[idx].full_path, sizeof(server->desktop_items[idx].full_path), "%s", tpath);
+			server->desktop_items[idx].is_dir = true;
+			server->desktop_items[idx].is_trash = true;
+			server->desktop_items[idx].cell_w = cell_w;
+			server->desktop_items[idx].cell_h = cell_h;
+			server->desktop_items[idx].x = sx;
+			server->desktop_items[idx].y = sy;
+			server->desktop_items[idx].tree = itree;
+			float sbg[4] = {server->cfg.accent_color[0], server->cfg.accent_color[1], server->cfg.accent_color[2], 0.28f};
+			float sbdr[4] = {server->cfg.accent_color[0], server->cfg.accent_color[1], server->cfg.accent_color[2], 0.85f};
+			server->desktop_items[idx].sel_bg = wlr_scene_rect_create(itree, cell_w, cell_h, sbg);
+			set_rect_color_premul(server->desktop_items[idx].sel_bg, sbg);
+			wlr_scene_node_set_enabled(&server->desktop_items[idx].sel_bg->node, false);
+			server->desktop_items[idx].sel_bdr[0] = wlr_scene_rect_create(itree, cell_w, 1, sbdr);
+			server->desktop_items[idx].sel_bdr[1] = wlr_scene_rect_create(itree, cell_w, 1, sbdr);
+			wlr_scene_node_set_position(&server->desktop_items[idx].sel_bdr[1]->node, 0, cell_h - 1);
+			server->desktop_items[idx].sel_bdr[2] = wlr_scene_rect_create(itree, 1, cell_h, sbdr);
+			server->desktop_items[idx].sel_bdr[3] = wlr_scene_rect_create(itree, 1, cell_h, sbdr);
+			wlr_scene_node_set_position(&server->desktop_items[idx].sel_bdr[3]->node, cell_w - 1, 0);
+			for (int b = 0; b < 4; b++) {
+				set_rect_color_premul(server->desktop_items[idx].sel_bdr[b], sbdr);
+				wlr_scene_node_set_enabled(&server->desktop_items[idx].sel_bdr[b]->node, false);
+			}
+		}
+		struct wlr_buffer *ibuf = render_desktop_item_buf(server, "Trash", tpath, false, icon_sz, cell_w, cell_h);
+		if (ibuf) {
+			struct wlr_scene_buffer *sb = wlr_scene_buffer_create(itree, ibuf);
+			if (is_cur) server->desktop_items[server->desktop_item_count - 1].buf = sb;
+			wlr_buffer_drop(ibuf);
+		}
+	}
+
+	if (is_cur) {
+		float rb_fill_c[4] = {server->cfg.accent_color[0], server->cfg.accent_color[1], server->cfg.accent_color[2], 0.22f};
+		float rb_bdr_c[4] = {server->cfg.accent_color[0], server->cfg.accent_color[1], server->cfg.accent_color[2], 0.85f};
+		server->desktop_rb_fill = wlr_scene_rect_create(target_tree, 1, 1, rb_fill_c);
+		set_rect_color_premul(server->desktop_rb_fill, rb_fill_c);
+		wlr_scene_node_set_enabled(&server->desktop_rb_fill->node, false);
+		for (int b = 0; b < 4; b++) {
+			server->desktop_rb_bdr[b] = wlr_scene_rect_create(target_tree, 1, 1, rb_bdr_c);
+			set_rect_color_premul(server->desktop_rb_bdr[b], rb_bdr_c);
+			wlr_scene_node_set_enabled(&server->desktop_rb_bdr[b]->node, false);
+		}
+		wlr_scene_node_place_above(&server->desktop_tree->node, &server->bg_tree->node);
+		desktop_sync_visibility(server);
+	}
+}
+
+static void desktop_rescan_and_render(struct wm_server *server) {
+	if (!server->desktop_tree) return;
+	int cur = desktop_current_ws(server);
+	for (int ws = 0; ws < MAX_WORKSPACES; ws++) {
+		if (ws == cur || !server->desktop_ws_trees[ws]) {
+			desktop_rescan_ws(server, ws);
+		}
+	}
+}
+
+
+struct desktop_drop_ctx {
+	struct wm_server *server;
+	struct wl_event_source *ev;
+	struct wlr_data_source *dnd_source;
+	struct wl_listener dnd_source_destroy;
+	char buf[16384];
+	size_t len;
+	bool is_move;
+	bool is_gnome_copied;
+	bool has_release;
+	uint32_t release_time;
+	uint32_t release_btn;
+	bool has_drop_pos;
+	int drop_x;
+	int drop_y;
+};
+
+static void desktop_drop_source_destroy(struct wl_listener *listener, void *data) {
+	(void)data;
+	struct desktop_drop_ctx *ctx = wl_container_of(listener, ctx, dnd_source_destroy);
+	wl_list_remove(&ctx->dnd_source_destroy.link);
+	ctx->dnd_source = NULL;
+}
+
+static void desktop_make_unique_path(const char *dir, const char *base, bool is_dir, char *out, size_t out_sz);
+static void desktop_shell_quote(const char *in, char *out, size_t out_sz);
+
+static int desktop_url_decode(const char *src, char *dst, size_t dst_sz) {
+	size_t j = 0;
+	for (size_t i = 0; src[i] && j + 1 < dst_sz; i++) {
+		if (src[i] == '%' && isxdigit((unsigned char)src[i+1]) && isxdigit((unsigned char)src[i+2])) {
+			char hex[3] = {src[i+1], src[i+2], '\0'};
+			dst[j++] = (char)strtol(hex, NULL, 16);
+			i += 2;
+		} else {
+			dst[j++] = src[i];
+		}
+	}
+	dst[j] = '\0';
+	return (int)j;
+}
+
+static int desktop_drop_pipe_cb(int fd, uint32_t mask, void *data) {
+	struct desktop_drop_ctx *ctx = data;
+	(void)mask;
+	while (ctx->len + 1 < sizeof(ctx->buf)) {
+		ssize_t r = read(fd, ctx->buf + ctx->len, sizeof(ctx->buf) - 1 - ctx->len);
+		if (r > 0) {
+			ctx->len += (size_t)r;
+		} else if (r == 0) {
+			break;
+		} else {
+			if (errno == EAGAIN || errno == EWOULDBLOCK) return 0;
+			break;
+		}
+	}
+	ctx->buf[ctx->len] = '\0';
+	if (ctx->ev) wl_event_source_remove(ctx->ev);
+	close(fd);
+
+	char dir_path[512];
+	desktop_get_ws_dir(ctx->server, dir_path, sizeof(dir_path));
+	mkdir(dir_path, 0755);
+
+	char *p = ctx->buf;
+	if (ctx->is_gnome_copied && p && *p) {
+		char *nl = strpbrk(p, "\r\n");
+		if (nl) *nl = '\0';
+		if (strcasecmp(p, "cut") == 0) ctx->is_move = true;
+		else if (strcasecmp(p, "copy") == 0) ctx->is_move = false;
+		p = nl ? nl + 1 : NULL;
+		while (p && (*p == '\r' || *p == '\n')) p++;
+	}
+
+	char dropped_paths[64][768];
+	int added = 0;
+	while (p && *p) {
+		char *nl = strpbrk(p, "\r\n");
+		if (nl) *nl = '\0';
+		if (p[0] != '#' && strncmp(p, "file://", 7) == 0) {
+			const char *uri_path = p + 7;
+			if (strncmp(uri_path, "localhost/", 10) == 0) uri_path += 9;
+			char decoded[1024];
+			desktop_url_decode(uri_path, decoded, sizeof(decoded));
+			size_t dlen = strlen(decoded);
+			while (dlen > 1 && decoded[dlen - 1] == '/') decoded[--dlen] = '\0';
+			if (decoded[0] == '/') {
+				struct stat st;
+				if (stat(decoded, &st) == 0) {
+					const char *slash = strrchr(decoded, '/');
+					const char *base = slash ? (slash + 1) : decoded;
+					if (base[0]) {
+						char dst_p[768];
+						desktop_make_unique_path(dir_path, base, S_ISDIR(st.st_mode), dst_p, sizeof(dst_p));
+						char qsrc[2100], qdst[1600], cmd[4000];
+						desktop_shell_quote(decoded, qsrc, sizeof(qsrc));
+						desktop_shell_quote(dst_p, qdst, sizeof(qdst));
+						snprintf(cmd, sizeof(cmd), "%s -- '%s' '%s'",
+							ctx->is_move ? "mv" : "cp -a", qsrc, qdst);
+						(void)!system(cmd);
+						if (added < 64) {
+							snprintf(dropped_paths[added], sizeof(dropped_paths[added]), "%s", dst_p);
+						}
+						added++;
+					}
+				}
+			}
+		}
+		p = nl ? nl + 1 : NULL;
+	}
+	if (added > 0) {
+		desktop_rescan_and_render(ctx->server);
+		if (ctx->has_drop_pos) {
+			struct wm_server *srv = ctx->server;
+			struct wlr_box ob = {0, 0, 1280, 720};
+			if (!wl_list_empty(&srv->outputs)) {
+				struct wm_output *first = wl_container_of(srv->outputs.next, first, link);
+				if (first->wlr_output) {
+					wlr_output_layout_get_box(srv->output_layout, first->wlr_output, &ob);
+				}
+			}
+			int dcnt = added < 64 ? added : 64;
+			int placed = 0;
+			for (int i = 0; i < srv->desktop_item_count; i++) {
+				srv->desktop_items[i].selected = false;
+				for (int k = 0; k < dcnt; k++) {
+					if (strcmp(srv->desktop_items[i].full_path, dropped_paths[k]) == 0) {
+						srv->desktop_items[i].selected = true;
+						int cw = srv->desktop_items[i].cell_w;
+						int ch = srv->desktop_items[i].cell_h;
+						int nx = ctx->drop_x - cw / 2;
+						int ny = ctx->drop_y - ch / 2 + placed * (ch + 12);
+						if (srv->cfg.desktop_grid) {
+							int start_x = ob.x + 24;
+							int start_y = ob.y + BAR_H + 24;
+							int step_x = cw + 16;
+							int step_y = ch + 12;
+							int col = (int)llround((double)(nx - start_x) / (double)step_x);
+							int row = (int)llround((double)(ny - start_y) / (double)step_y);
+							if (col < 0) col = 0;
+							if (row < 0) row = 0;
+							nx = start_x + col * step_x;
+							ny = start_y + row * step_y;
+						}
+						if (nx < ob.x + 8) nx = ob.x + 8;
+						if (nx > ob.x + ob.width - cw - 8) nx = ob.x + ob.width - cw - 8;
+						if (ny < ob.y + BAR_H + 8) ny = ob.y + BAR_H + 8;
+						if (ny > ob.y + ob.height - ch - 8) ny = ob.y + ob.height - ch - 8;
+						srv->desktop_items[i].x = nx;
+						srv->desktop_items[i].y = ny;
+						if (srv->desktop_items[i].tree) {
+							wlr_scene_node_set_position(&srv->desktop_items[i].tree->node, nx, ny);
+						}
+						placed++;
+						break;
+					}
+				}
+				desktop_update_item_selection(srv, i);
+			}
+			desktop_save_positions(srv);
+		}
+	}
+	if (ctx->dnd_source) {
+		wl_list_remove(&ctx->dnd_source_destroy.link);
+		wlr_data_source_dnd_finish(ctx->dnd_source);
+		ctx->dnd_source = NULL;
+	}
+	if (ctx->has_release && ctx->server && ctx->server->seat) {
+		wl_display_flush_clients(ctx->server->wl_display);
+		if (ctx->server->seat->drag) {
+			wlr_seat_pointer_notify_button(ctx->server->seat, ctx->release_time, ctx->release_btn, WL_POINTER_BUTTON_STATE_RELEASED);
+		}
+	}
+	free(ctx);
+	return 0;
+}
+
+static int desktop_poll_timer_cb(void *data) {
+	struct wm_server *server = data;
+	char dir_path[512];
+	desktop_get_ws_dir(server, dir_path, sizeof(dir_path));
+	struct stat st;
+	if (((stat(dir_path, &st) == 0 && st.st_mtime != server->desktop_dir_mtime) || server->desktop_thumb_pending) &&
+	    !server->desktop_dragging && !server->desktop_rubber_banding) {
+		server->desktop_thumb_pending = false;
+		desktop_rescan_ws(server, desktop_current_ws(server));
+	}
+	if (server->desktop_poll_timer) {
+		wl_event_source_timer_update(server->desktop_poll_timer, 1000);
+	}
+	return 0;
+}
+
+static void desktop_open_item(struct wm_server *server, const char *full_path) {
+	if (full_path && strncmp(full_path, "__TRASH__", 9) == 0) {
+		const char *xdg_d = getenv("XDG_DATA_HOME");
+		char tdir[640], tfiles[700];
+		if (xdg_d && xdg_d[0]) snprintf(tdir, sizeof(tdir), "%s/Trash", xdg_d);
+		else {
+			const char *hm = getenv("HOME");
+			snprintf(tdir, sizeof(tdir), "%s/.local/share/Trash", hm ? hm : "/tmp");
+		}
+		mkdir(tdir, 0700);
+		snprintf(tfiles, sizeof(tfiles), "%s/files", tdir);
+		mkdir(tfiles, 0700);
+		char cmd[800];
+		snprintf(cmd, sizeof(cmd), "xdg-open trash:/// 2>/dev/null || xdg-open '%s'", tfiles);
+		spawn_command_async(server, cmd);
+		return;
+	}
+	char escaped[1200];
+	size_t j = 0;
+	for (size_t i = 0; full_path[i] && j + 5 < sizeof(escaped); i++) {
+		if (full_path[i] == '\'') {
+			escaped[j++] = '\'';
+			escaped[j++] = '\\';
+			escaped[j++] = '\'';
+			escaped[j++] = '\'';
+		} else {
+			escaped[j++] = full_path[i];
+		}
+	}
+	escaped[j] = '\0';
+	char cmd[1280];
+	snprintf(cmd, sizeof(cmd), "xdg-open '%s'", escaped);
+	spawn_command_async(server, cmd);
+}
+
+static void desktop_update_rubber_band(struct wm_server *server) {
+	int x1 = server->desktop_rb_x1 < server->desktop_rb_x2 ? server->desktop_rb_x1 : server->desktop_rb_x2;
+	int y1 = server->desktop_rb_y1 < server->desktop_rb_y2 ? server->desktop_rb_y1 : server->desktop_rb_y2;
+	int x2 = server->desktop_rb_x1 > server->desktop_rb_x2 ? server->desktop_rb_x1 : server->desktop_rb_x2;
+	int y2 = server->desktop_rb_y1 > server->desktop_rb_y2 ? server->desktop_rb_y1 : server->desktop_rb_y2;
+	int rw = x2 - x1;
+	int rh = y2 - y1;
+	if (rw < 1) rw = 1;
+	if (rh < 1) rh = 1;
+	if (server->desktop_rb_fill) {
+		wlr_scene_node_set_position(&server->desktop_rb_fill->node, x1, y1);
+		wlr_scene_rect_set_size(server->desktop_rb_fill, rw, rh);
+		wlr_scene_node_set_enabled(&server->desktop_rb_fill->node, true);
+		wlr_scene_node_raise_to_top(&server->desktop_rb_fill->node);
+	}
+	if (server->desktop_rb_bdr[0]) {
+		wlr_scene_node_set_position(&server->desktop_rb_bdr[0]->node, x1, y1);
+		wlr_scene_rect_set_size(server->desktop_rb_bdr[0], rw, 1);
+		wlr_scene_node_set_position(&server->desktop_rb_bdr[1]->node, x1, y1 + rh - 1);
+		wlr_scene_rect_set_size(server->desktop_rb_bdr[1], rw, 1);
+		wlr_scene_node_set_position(&server->desktop_rb_bdr[2]->node, x1, y1);
+		wlr_scene_rect_set_size(server->desktop_rb_bdr[2], 1, rh);
+		wlr_scene_node_set_position(&server->desktop_rb_bdr[3]->node, x1 + rw - 1, y1);
+		wlr_scene_rect_set_size(server->desktop_rb_bdr[3], 1, rh);
+		for (int b = 0; b < 4; b++) {
+			wlr_scene_node_set_enabled(&server->desktop_rb_bdr[b]->node, true);
+			wlr_scene_node_raise_to_top(&server->desktop_rb_bdr[b]->node);
+		}
+	}
+	for (int i = 0; i < server->desktop_item_count; i++) {
+		int ix1 = server->desktop_items[i].x;
+		int iy1 = server->desktop_items[i].y;
+		int ix2 = ix1 + server->desktop_items[i].cell_w;
+		int iy2 = iy1 + server->desktop_items[i].cell_h;
+		bool hit = !(ix2 < x1 || ix1 > x2 || iy2 < y1 || iy1 > y2);
+		server->desktop_items[i].selected = hit;
+		desktop_update_item_selection(server, i);
+	}
+}
+
+
+enum {
+	DMENU_OPEN = 1,
+	DMENU_COPY,
+	DMENU_CUT,
+	DMENU_RENAME,
+	DMENU_DELETE,
+	DMENU_NEW_FOLDER,
+	DMENU_NEW_FILE,
+	DMENU_PASTE,
+	DMENU_REFRESH,
+	DMENU_EMPTY_TRASH
+};
+
+static void desktop_shell_quote(const char *in, char *out, size_t out_sz) {
+	size_t j = 0;
+	for (size_t i = 0; in[i] && j + 5 < out_sz; i++) {
+		if (in[i] == '\'') {
+			out[j++] = '\'';
+			out[j++] = '\\';
+			out[j++] = '\'';
+			out[j++] = '\'';
+		} else {
+			out[j++] = in[i];
+		}
+	}
+	out[j] = '\0';
+}
+
+static void desktop_make_unique_path(const char *dir, const char *base, bool is_dir, char *out, size_t out_sz) {
+	snprintf(out, out_sz, "%s/%s", dir, base);
+	if (access(out, F_OK) != 0) return;
+	const char *dot = is_dir ? NULL : strrchr(base, '.');
+	char stem[256];
+	char ext[64] = "";
+	if (dot && dot != base) {
+		size_t slen = (size_t)(dot - base);
+		if (slen >= sizeof(stem)) slen = sizeof(stem) - 1;
+		memcpy(stem, base, slen);
+		stem[slen] = '\0';
+		snprintf(ext, sizeof(ext), "%s", dot);
+	} else {
+		snprintf(stem, sizeof(stem), "%s", base);
+	}
+	for (int n = 2; n < 1000; n++) {
+		snprintf(out, out_sz, "%s/%s (%d)%s", dir, stem, n, ext);
+		if (access(out, F_OK) != 0) return;
+	}
+}
+
+struct desktop_clip_source {
+	struct wlr_data_source base;
+	char paths[256][768];
+	int count;
+	bool is_cut;
+};
+
+static void desktop_clip_source_send(struct wlr_data_source *wlr_src, const char *mime_type, int32_t fd) {
+	struct desktop_clip_source *src = wl_container_of(wlr_src, src, base);
+	if (!mime_type) { close(fd); return; }
+	bool is_gnome = (strcmp(mime_type, "x-special/gnome-copied-files") == 0);
+	bool is_uri = (strcmp(mime_type, "text/uri-list") == 0);
+	if (is_gnome) {
+		const char *hdr = src->is_cut ? "cut\n" : "copy\n";
+		ssize_t w = write(fd, hdr, strlen(hdr));
+		(void)w;
+	}
+	for (int i = 0; i < src->count; i++) {
+		char line[1200];
+		if (is_gnome || is_uri) {
+			char uri[1100];
+			desktop_build_file_uri(src->paths[i], uri, sizeof(uri));
+			int n = snprintf(line, sizeof(line), is_uri ? "%s\r\n" : "%s\n", uri);
+			if (n > 0) { ssize_t w = write(fd, line, (size_t)n); (void)w; }
+		} else {
+			int n = snprintf(line, sizeof(line), "%s\n", src->paths[i]);
+			if (n > 0) { ssize_t w = write(fd, line, (size_t)n); (void)w; }
+		}
+	}
+	close(fd);
+}
+
+static void desktop_clip_source_destroy(struct wlr_data_source *wlr_src) {
+	struct desktop_clip_source *src = wl_container_of(wlr_src, src, base);
+	free(src);
+}
+
+static const struct wlr_data_source_impl desktop_clip_source_impl = {
+	.send = desktop_clip_source_send,
+	.destroy = desktop_clip_source_destroy,
+};
+
+static void desktop_copy_selected(struct wm_server *server, bool is_cut) {
+	server->desktop_clip_count = 0;
+	server->desktop_clip_cut = is_cut;
+	for (int i = 0; i < server->desktop_item_count && server->desktop_clip_count < 256; i++) {
+		if (server->desktop_items[i].selected) {
+			snprintf(server->desktop_clip_paths[server->desktop_clip_count++], 768,
+				"%s", server->desktop_items[i].full_path);
+		}
+	}
+	if (server->desktop_clip_count > 0 && server->seat && server->wl_display) {
+		struct desktop_clip_source *csrc = calloc(1, sizeof(*csrc));
+		if (csrc) {
+			wlr_data_source_init(&csrc->base, &desktop_clip_source_impl);
+			csrc->count = server->desktop_clip_count;
+			csrc->is_cut = is_cut;
+			for (int i = 0; i < csrc->count; i++) {
+				snprintf(csrc->paths[i], sizeof(csrc->paths[i]), "%s", server->desktop_clip_paths[i]);
+			}
+			const char *mimes[4] = {"x-special/gnome-copied-files", "text/uri-list", "text/plain;charset=utf-8", "text/plain"};
+			for (int m = 0; m < 4; m++) {
+				char **slot = wl_array_add(&csrc->base.mime_types, sizeof(char *));
+				if (slot) *slot = strdup(mimes[m]);
+			}
+			wlr_seat_set_selection(server->seat, &csrc->base, wl_display_next_serial(server->wl_display));
+		}
+	}
+}
+
+static bool desktop_selection_has_files(struct wm_server *server, const char **out_mime, bool *out_gnome) {
+	if (!server || !server->seat || !server->seat->selection_source) return false;
+	struct wlr_data_source *src = server->seat->selection_source;
+	if (src->impl == &desktop_clip_source_impl) return false;
+	char **pmime;
+	wl_array_for_each(pmime, &src->mime_types) {
+		if (*pmime && strcmp(*pmime, "x-special/gnome-copied-files") == 0) {
+			if (out_mime) *out_mime = "x-special/gnome-copied-files";
+			if (out_gnome) *out_gnome = true;
+			return true;
+		}
+	}
+	wl_array_for_each(pmime, &src->mime_types) {
+		if (*pmime && strcmp(*pmime, "text/uri-list") == 0) {
+			if (out_mime) *out_mime = "text/uri-list";
+			if (out_gnome) *out_gnome = false;
+			return true;
+		}
+	}
+	return false;
+}
+
+static void desktop_paste(struct wm_server *server) {
+	if (server->desktop_clip_count <= 0) {
+		const char *mime = NULL;
+		bool is_gnome = false;
+		if (desktop_selection_has_files(server, &mime, &is_gnome) && server->wl_display) {
+			int pfd[2];
+			if (pipe(pfd) == 0) {
+				fcntl(pfd[0], F_SETFL, O_NONBLOCK);
+				struct desktop_drop_ctx *dctx = calloc(1, sizeof(*dctx));
+				if (dctx) {
+					dctx->server = server;
+					dctx->is_gnome_copied = is_gnome;
+					dctx->ev = wl_event_loop_add_fd(
+						wl_display_get_event_loop(server->wl_display), pfd[0],
+						WL_EVENT_READABLE, desktop_drop_pipe_cb, dctx);
+					wlr_data_source_send(server->seat->selection_source, mime, pfd[1]);
+					close(pfd[1]);
+				} else {
+					close(pfd[0]);
+					close(pfd[1]);
+				}
+			}
+		}
+		return;
+	}
+	char dir_path[512];
+	desktop_get_ws_dir(server, dir_path, sizeof(dir_path));
+	mkdir(dir_path, 0755);
+	for (int i = 0; i < server->desktop_clip_count; i++) {
+		const char *src_p = server->desktop_clip_paths[i];
+		const char *slash = strrchr(src_p, '/');
+		const char *base = slash ? (slash + 1) : src_p;
+		if (!base[0]) continue;
+		struct stat st;
+		if (stat(src_p, &st) != 0) continue;
+		bool is_dir = S_ISDIR(st.st_mode);
+		char dst_p[768];
+		desktop_make_unique_path(dir_path, base, is_dir, dst_p, sizeof(dst_p));
+		char qsrc[1200], qdst[1200], cmd[2600];
+		desktop_shell_quote(src_p, qsrc, sizeof(qsrc));
+		desktop_shell_quote(dst_p, qdst, sizeof(qdst));
+		if (server->desktop_clip_cut) {
+			snprintf(cmd, sizeof(cmd), "mv -- '%s' '%s'", qsrc, qdst);
+		} else {
+			snprintf(cmd, sizeof(cmd), "cp -a -- '%s' '%s'", qsrc, qdst);
+		}
+		(void)!system(cmd);
+	}
+	if (server->desktop_clip_cut) {
+		server->desktop_clip_count = 0;
+		server->desktop_clip_cut = false;
+	}
+	desktop_rescan_and_render(server);
+}
+
+static bool desktop_trash_path(const char *src_path) {
+	if (!src_path || !src_path[0] || strncmp(src_path, "__TRASH__", 9) == 0) return false;
+	const char *xdg_d = getenv("XDG_DATA_HOME");
+	char tbase[640], tfiles[700], tinfo[700];
+	if (xdg_d && xdg_d[0]) {
+		snprintf(tbase, sizeof(tbase), "%s/Trash", xdg_d);
+	} else {
+		const char *hm = getenv("HOME");
+		char local_share[600];
+		snprintf(local_share, sizeof(local_share), "%s/.local/share", hm ? hm : "/tmp");
+		mkdir(local_share, 0700);
+		snprintf(tbase, sizeof(tbase), "%s/Trash", local_share);
+	}
+	mkdir(tbase, 0700);
+	snprintf(tfiles, sizeof(tfiles), "%s/files", tbase);
+	snprintf(tinfo, sizeof(tinfo), "%s/info", tbase);
+	mkdir(tfiles, 0700);
+	mkdir(tinfo, 0700);
+
+	const char *slash = strrchr(src_path, '/');
+	const char *bname = slash ? slash + 1 : src_path;
+	if (!bname[0]) return false;
+
+	char dest_name[320];
+	snprintf(dest_name, sizeof(dest_name), "%s", bname);
+	char dest_file[1088], dest_info[1088];
+	for (int n = 1; n < 1000; n++) {
+		if (n == 1) {
+			snprintf(dest_name, sizeof(dest_name), "%s", bname);
+		} else {
+			snprintf(dest_name, sizeof(dest_name), "%s_%d", bname, n);
+		}
+		snprintf(dest_file, sizeof(dest_file), "%s/%s", tfiles, dest_name);
+		snprintf(dest_info, sizeof(dest_info), "%s/%s.trashinfo", tinfo, dest_name);
+		struct stat st;
+		if (lstat(dest_file, &st) != 0 && lstat(dest_info, &st) != 0) break;
+	}
+
+	FILE *fi = fopen(dest_info, "w");
+	if (fi) {
+		time_t now = time(NULL);
+		struct tm tm_now;
+		localtime_r(&now, &tm_now);
+		char dt[32];
+		strftime(dt, sizeof(dt), "%Y-%m-%dT%H:%M:%S", &tm_now);
+		fputs("[Trash Info]\nPath=", fi);
+		for (const unsigned char *p = (const unsigned char *)src_path; *p; p++) {
+			if ((*p >= 'A' && *p <= 'Z') || (*p >= 'a' && *p <= 'z') ||
+			    (*p >= '0' && *p <= '9') || *p == '/' || *p == '-' || *p == '_' || *p == '.' || *p == '~') {
+				fputc(*p, fi);
+			} else {
+				fprintf(fi, "%%%02X", *p);
+			}
+		}
+		fprintf(fi, "\nDeletionDate=%s\n", dt);
+		fclose(fi);
+	}
+
+	if (rename(src_path, dest_file) == 0) return true;
+	char qs[1200], qd[1200], cmd[2600];
+	desktop_shell_quote(src_path, qs, sizeof(qs));
+	desktop_shell_quote(dest_file, qd, sizeof(qd));
+	snprintf(cmd, sizeof(cmd), "mv -f -- '%s' '%s'", qs, qd);
+	if (system(cmd) == 0) return true;
+	unlink(dest_info);
+	return false;
+}
+
+static void desktop_empty_trash(struct wm_server *server) {
+	const char *xdg_d = getenv("XDG_DATA_HOME");
+	char tbase[640], qbase[1000], cmd[3200];
+	if (xdg_d && xdg_d[0]) snprintf(tbase, sizeof(tbase), "%s/Trash", xdg_d);
+	else {
+		const char *hm = getenv("HOME");
+		snprintf(tbase, sizeof(tbase), "%s/.local/share/Trash", hm ? hm : "/tmp");
+	}
+	desktop_shell_quote(tbase, qbase, sizeof(qbase));
+	snprintf(cmd, sizeof(cmd), "rm -rf -- '%s/files/'* '%s/files/'.[!.]* '%s/info/'* 2>/dev/null", qbase, qbase, qbase);
+	(void)!system(cmd);
+	desktop_rescan_and_render(server);
+}
+
+static void desktop_delete_selected(struct wm_server *server) {
+	bool any = false;
+	for (int i = 0; i < server->desktop_item_count; i++) {
+		if (!server->desktop_items[i].selected || server->desktop_items[i].is_trash) continue;
+		if (desktop_trash_path(server->desktop_items[i].full_path)) any = true;
+	}
+	if (any) desktop_rescan_and_render(server);
+}
+
+static void hide_desktop_menu(struct wm_server *server) {
+	server->desktop_menu_active = false;
+	server->desktop_menu_sel = -1;
+	if (server->desktop_menu_tree) {
+		wlr_scene_node_destroy(&server->desktop_menu_tree->node);
+		server->desktop_menu_tree = NULL;
+	}
+}
+
+static void render_desktop_menu_ui(struct wm_server *server) {
+	if (!server->desktop_menu_active) return;
+	if (server->desktop_menu_tree) {
+		wlr_scene_node_destroy(&server->desktop_menu_tree->node);
+		server->desktop_menu_tree = NULL;
+	}
+	int w = 180;
+	int h = 12 + server->desktop_menu_count * 28;
+	server->desktop_menu_w = w;
+	server->desktop_menu_h = h;
+	server->desktop_menu_tree = wlr_scene_tree_create(&server->scene->tree);
+	wlr_scene_node_set_position(&server->desktop_menu_tree->node, server->desktop_menu_x, server->desktop_menu_y);
+	wlr_scene_node_raise_to_top(&server->desktop_menu_tree->node);
+
+	struct wlr_buffer *buf = NULL;
+#ifdef HAVE_PANGO
+	cairo_surface_t *surf = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, w, h);
+	cairo_t *cr = cairo_create(surf);
+	cairo_set_source_rgba(cr, 0.11, 0.11, 0.13, 0.96);
+	cairo_rectangle(cr, 0, 0, w, h);
+	cairo_fill(cr);
+	cairo_set_source_rgba(cr, 0.35, 0.36, 0.40, 0.95);
+	cairo_set_line_width(cr, 1.0);
+	cairo_rectangle(cr, 0.5, 0.5, w - 1, h - 1);
+	cairo_stroke(cr);
+
+	PangoLayout *layout = pango_cairo_create_layout(cr);
+	PangoFontDescription *desc = pango_font_description_from_string("Sans 10");
+	pango_layout_set_font_description(layout, desc);
+	for (int i = 0; i < server->desktop_menu_count; i++) {
+		int ry = 6 + i * 28;
+		if (i == server->desktop_menu_sel && server->desktop_menu_enabled[i]) {
+			cairo_set_source_rgba(cr, server->cfg.accent_color[0], server->cfg.accent_color[1], server->cfg.accent_color[2], 0.38);
+			cairo_rectangle(cr, 5, ry, w - 10, 26);
+			cairo_fill(cr);
+		}
+		if (server->desktop_menu_enabled[i]) cairo_set_source_rgba(cr, 0.94, 0.94, 0.96, 1.0);
+		else cairo_set_source_rgba(cr, 0.52, 0.52, 0.56, 1.0);
+		pango_layout_set_text(layout, server->desktop_menu_labels[i], -1);
+		cairo_move_to(cr, 14, ry + 5);
+		pango_cairo_show_layout(cr, layout);
+	}
+	pango_font_description_free(desc);
+	g_object_unref(layout);
+	buf = wlr_buffer_from_cairo(surf);
+	cairo_destroy(cr);
+	cairo_surface_destroy(surf);
+#else
+	size_t stride = (size_t)w * 4;
+	uint8_t *raw = calloc((size_t)h, stride);
+	if (raw) {
+		uint32_t *px = (uint32_t *)raw;
+		for (int y = 0; y < h; y++) {
+			for (int x = 0; x < w; x++) {
+				bool bdr = (x == 0 || y == 0 || x == w - 1 || y == h - 1);
+				px[y * w + x] = bdr ? 0xFF5A5D66 : 0xF21D1E22;
+			}
+		}
+		for (int i = 0; i < server->desktop_menu_count; i++) {
+			int ry = 6 + i * 28;
+			if (i == server->desktop_menu_sel && server->desktop_menu_enabled[i]) {
+				for (int y = ry; y < ry + 26 && y < h - 1; y++) {
+					for (int x = 5; x < w - 5; x++) px[y * w + x] = 0xFF424A5C;
+				}
+			}
+			uint32_t tc = server->desktop_menu_enabled[i] ? 0xFFF0F0F4 : 0xFF80828A;
+			fb_draw_text(px, w, w, h, 14, ry + 6, 2, tc, server->desktop_menu_labels[i]);
+		}
+		struct wm_pixel_buffer *pbuf = calloc(1, sizeof(*pbuf));
+		wlr_buffer_init(&pbuf->base, &pixel_buffer_impl, w, h);
+		pbuf->data = raw;
+		pbuf->width = w;
+		pbuf->height = h;
+		pbuf->stride = stride;
+		buf = &pbuf->base;
+	}
+#endif
+	if (buf) {
+		wlr_scene_buffer_create(server->desktop_menu_tree, buf);
+		wlr_buffer_drop(buf);
+	}
+}
+
+static void show_desktop_menu(struct wm_server *server, int mx, int my, bool on_item) {
+	server->desktop_menu_active = true;
+	server->desktop_menu_on_item = on_item;
+	server->desktop_menu_sel = -1;
+	bool on_trash = false;
+	if (on_item) {
+		for (int i = 0; i < server->desktop_item_count; i++) {
+			if (server->desktop_items[i].selected && server->desktop_items[i].is_trash) {
+				on_trash = true;
+				break;
+			}
+		}
+	}
+	if (on_item && on_trash) {
+		server->desktop_menu_count = 2;
+		snprintf(server->desktop_menu_labels[0], 32, "Open");
+		server->desktop_menu_actions[0] = DMENU_OPEN;
+		server->desktop_menu_enabled[0] = true;
+		snprintf(server->desktop_menu_labels[1], 32, "Empty Trash");
+		server->desktop_menu_actions[1] = DMENU_EMPTY_TRASH;
+		server->desktop_menu_enabled[1] = true;
+	} else if (on_item) {
+		server->desktop_menu_count = 5;
+		snprintf(server->desktop_menu_labels[0], 32, "Open");
+		server->desktop_menu_actions[0] = DMENU_OPEN;
+		server->desktop_menu_enabled[0] = true;
+		snprintf(server->desktop_menu_labels[1], 32, "Copy");
+		server->desktop_menu_actions[1] = DMENU_COPY;
+		server->desktop_menu_enabled[1] = true;
+		snprintf(server->desktop_menu_labels[2], 32, "Cut");
+		server->desktop_menu_actions[2] = DMENU_CUT;
+		server->desktop_menu_enabled[2] = true;
+		snprintf(server->desktop_menu_labels[3], 32, "Rename");
+		server->desktop_menu_actions[3] = DMENU_RENAME;
+		server->desktop_menu_enabled[3] = true;
+		snprintf(server->desktop_menu_labels[4], 32, "Delete");
+		server->desktop_menu_actions[4] = DMENU_DELETE;
+		server->desktop_menu_enabled[4] = true;
+	} else {
+		server->desktop_menu_count = 4;
+		snprintf(server->desktop_menu_labels[0], 32, "New Folder");
+		server->desktop_menu_actions[0] = DMENU_NEW_FOLDER;
+		server->desktop_menu_enabled[0] = true;
+		snprintf(server->desktop_menu_labels[1], 32, "New File");
+		server->desktop_menu_actions[1] = DMENU_NEW_FILE;
+		server->desktop_menu_enabled[1] = true;
+		snprintf(server->desktop_menu_labels[2], 32, "Paste");
+		server->desktop_menu_actions[2] = DMENU_PASTE;
+		server->desktop_menu_enabled[2] = (server->desktop_clip_count > 0 || desktop_selection_has_files(server, NULL, NULL));
+		snprintf(server->desktop_menu_labels[3], 32, "Refresh");
+		server->desktop_menu_actions[3] = DMENU_REFRESH;
+		server->desktop_menu_enabled[3] = true;
+	}
+	int mh = 12 + server->desktop_menu_count * 28;
+	int mw = 180;
+	struct wlr_output *co = wlr_output_layout_output_at(server->output_layout, mx, my);
+	if (co) {
+		struct wlr_box ob;
+		wlr_output_layout_get_box(server->output_layout, co, &ob);
+		if (mx + mw > ob.x + ob.width - 4) mx = ob.x + ob.width - mw - 4;
+		if (my + mh > ob.y + ob.height - 4) my = ob.y + ob.height - mh - 4;
+		if (mx < ob.x + 4) mx = ob.x + 4;
+		if (my < ob.y + BAR_H + 4) my = ob.y + BAR_H + 4;
+	}
+	server->desktop_menu_x = mx;
+	server->desktop_menu_y = my;
+	render_desktop_menu_ui(server);
+}
+
+static void hide_desktop_rename(struct wm_server *server) {
+	server->desktop_rename_active = false;
+	server->desktop_rename_sel_all = false;
+	server->desktop_rename_idx = -1;
+	server->ln_repeat_kb = NULL;
+	if (server->ln_repeat_timer) wl_event_source_timer_update(server->ln_repeat_timer, 0);
+	if (server->desktop_rename_tree) {
+		wlr_scene_node_destroy(&server->desktop_rename_tree->node);
+		server->desktop_rename_tree = NULL;
+	}
+}
+
+static void render_desktop_rename_ui(struct wm_server *server) {
+	if (!server->desktop_rename_active) return;
+	if (server->desktop_rename_tree) {
+		wlr_scene_node_destroy(&server->desktop_rename_tree->node);
+		server->desktop_rename_tree = NULL;
+	}
+	int w = server->desktop_rename_w;
+	int h = server->desktop_rename_h;
+	server->desktop_rename_tree = wlr_scene_tree_create(&server->scene->tree);
+	wlr_scene_node_set_position(&server->desktop_rename_tree->node, server->desktop_rename_x, server->desktop_rename_y);
+	wlr_scene_node_raise_to_top(&server->desktop_rename_tree->node);
+
+	struct wlr_buffer *buf = NULL;
+	char txt[260];
+	if (server->desktop_rename_sel_all) {
+		snprintf(txt, sizeof(txt), "%s", server->desktop_rename_buf);
+	} else {
+		snprintf(txt, sizeof(txt), "%s_", server->desktop_rename_buf);
+	}
+#ifdef HAVE_PANGO
+	cairo_surface_t *surf = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, w, h);
+	cairo_t *cr = cairo_create(surf);
+	cairo_set_source_rgba(cr, 0.12, 0.13, 0.15, 0.98);
+	cairo_rectangle(cr, 0, 0, w, h);
+	cairo_fill(cr);
+	cairo_set_source_rgba(cr, server->cfg.accent_color[0], server->cfg.accent_color[1], server->cfg.accent_color[2], 0.95);
+	cairo_set_line_width(cr, 1.5);
+	cairo_rectangle(cr, 0.75, 0.75, w - 1.5, h - 1.5);
+	cairo_stroke(cr);
+	PangoLayout *layout = pango_cairo_create_layout(cr);
+	PangoFontDescription *desc = pango_font_description_from_string("Sans 10");
+	pango_layout_set_font_description(layout, desc);
+	pango_layout_set_text(layout, txt, -1);
+	if (server->desktop_rename_sel_all && txt[0]) {
+		int tw = 0, th = 0;
+		pango_layout_get_pixel_size(layout, &tw, &th);
+		if (tw > w - 16) tw = w - 16;
+		cairo_set_source_rgba(cr, server->cfg.accent_color[0], server->cfg.accent_color[1], server->cfg.accent_color[2], 0.45);
+		cairo_rectangle(cr, 7, 5, tw + 2, h - 10);
+		cairo_fill(cr);
+	}
+	cairo_set_source_rgba(cr, 0.96, 0.96, 0.98, 1.0);
+	cairo_move_to(cr, 8, 6);
+	pango_cairo_show_layout(cr, layout);
+	pango_font_description_free(desc);
+	g_object_unref(layout);
+	buf = wlr_buffer_from_cairo(surf);
+	cairo_destroy(cr);
+	cairo_surface_destroy(surf);
+#else
+	size_t stride = (size_t)w * 4;
+	uint8_t *raw = calloc((size_t)h, stride);
+	if (raw) {
+		uint32_t *px = (uint32_t *)raw;
+		for (int y = 0; y < h; y++) {
+			for (int x = 0; x < w; x++) {
+				bool bdr = (x == 0 || y == 0 || x == w - 1 || y == h - 1);
+				px[y * w + x] = bdr ? 0xFFDB6D6D : 0xF81E2024;
+			}
+		}
+		if (server->desktop_rename_sel_all && txt[0]) {
+			int sw = (int)strlen(txt) * 12;
+			if (sw > w - 16) sw = w - 16;
+			for (int sy = 5; sy < h - 5; sy++) {
+				for (int sx = 7; sx < 7 + sw + 2 && sx < w - 2; sx++) {
+					px[sy * w + sx] = 0xFF4A6FA5;
+				}
+			}
+		}
+		fb_draw_text(px, w, w, h, 8, 7, 2, 0xFFF5F6F8, txt);
+		struct wm_pixel_buffer *pbuf = calloc(1, sizeof(*pbuf));
+		wlr_buffer_init(&pbuf->base, &pixel_buffer_impl, w, h);
+		pbuf->data = raw;
+		pbuf->width = w;
+		pbuf->height = h;
+		pbuf->stride = stride;
+		buf = &pbuf->base;
+	}
+#endif
+	if (buf) {
+		wlr_scene_buffer_create(server->desktop_rename_tree, buf);
+		wlr_buffer_drop(buf);
+	}
+}
+
+static void desktop_start_rename(struct wm_server *server, int idx) {
+	if (idx < 0 || idx >= server->desktop_item_count) return;
+	hide_desktop_menu(server);
+	server->desktop_rename_active = true;
+	server->desktop_rename_sel_all = false;
+	server->desktop_rename_idx = idx;
+	snprintf(server->desktop_rename_buf, sizeof(server->desktop_rename_buf), "%s", server->desktop_items[idx].name);
+	server->desktop_rename_w = 220;
+	server->desktop_rename_h = 30;
+	server->desktop_rename_x = server->desktop_items[idx].x + (server->desktop_items[idx].cell_w - server->desktop_rename_w) / 2;
+	server->desktop_rename_y = server->desktop_items[idx].y + server->desktop_items[idx].cell_h - 24;
+	if (server->desktop_rename_x < 8) server->desktop_rename_x = 8;
+	if (server->desktop_rename_y < BAR_H + 8) server->desktop_rename_y = BAR_H + 8;
+	render_desktop_rename_ui(server);
+}
+
+static void desktop_commit_rename(struct wm_server *server) {
+	int idx = server->desktop_rename_idx;
+	if (!server->desktop_rename_active || idx < 0 || idx >= server->desktop_item_count) {
+		hide_desktop_rename(server);
+		return;
+	}
+	char *new_name = trim_str(server->desktop_rename_buf);
+	if (new_name[0] && strchr(new_name, '/') == NULL && strcmp(new_name, ".") != 0 && strcmp(new_name, "..") != 0 &&
+	    strcmp(new_name, server->desktop_items[idx].name) != 0) {
+		char dir_path[512];
+		desktop_get_ws_dir(server, dir_path, sizeof(dir_path));
+		char new_path[768];
+		snprintf(new_path, sizeof(new_path), "%s/%s", dir_path, new_name);
+		if (access(new_path, F_OK) != 0) {
+			int old_x = server->desktop_items[idx].x;
+			int old_y = server->desktop_items[idx].y;
+			if (rename(server->desktop_items[idx].full_path, new_path) == 0) {
+				snprintf(server->desktop_items[idx].name, sizeof(server->desktop_items[idx].name), "%s", new_name);
+				server->desktop_items[idx].x = old_x;
+				server->desktop_items[idx].y = old_y;
+				desktop_save_positions(server);
+			}
+		}
+	}
+	hide_desktop_rename(server);
+	desktop_rescan_and_render(server);
+}
+
+static void desktop_create_new_at(struct wm_server *server, bool is_dir, int cx, int cy) {
+	char dir_path[512];
+	desktop_get_ws_dir(server, dir_path, sizeof(dir_path));
+	mkdir(dir_path, 0755);
+	char new_path[768];
+	desktop_make_unique_path(dir_path, is_dir ? "New Folder" : "New File.txt", is_dir, new_path, sizeof(new_path));
+	if (is_dir) {
+		if (mkdir(new_path, 0755) != 0) return;
+	} else {
+		FILE *f = fopen(new_path, "w");
+		if (!f) return;
+		fclose(f);
+	}
+	desktop_rescan_and_render(server);
+	int target_idx = -1;
+	for (int i = 0; i < server->desktop_item_count; i++) {
+		bool match = (strcmp(server->desktop_items[i].full_path, new_path) == 0);
+		server->desktop_items[i].selected = match;
+		desktop_update_item_selection(server, i);
+		if (match) target_idx = i;
+	}
+	if (target_idx >= 0) {
+		int cw = server->desktop_items[target_idx].cell_w;
+		int ch = server->desktop_items[target_idx].cell_h;
+		int nx = cx - cw / 2;
+		int ny = cy - ch / 2;
+		struct wlr_box ob = {0, 0, 1280, 720};
+		if (!wl_list_empty(&server->outputs)) {
+			struct wm_output *first = wl_container_of(server->outputs.next, first, link);
+			if (first->wlr_output) wlr_output_layout_get_box(server->output_layout, first->wlr_output, &ob);
+		}
+		if (server->cfg.desktop_grid) {
+			int start_x = ob.x + 24;
+			int start_y = ob.y + BAR_H + 24;
+			int step_x = cw + 16;
+			int step_y = ch + 12;
+			int col = (int)llround((double)(nx - start_x) / (double)step_x);
+			int row = (int)llround((double)(ny - start_y) / (double)step_y);
+			if (col < 0) col = 0;
+			if (row < 0) row = 0;
+			nx = start_x + col * step_x;
+			ny = start_y + row * step_y;
+		}
+		if (nx < ob.x) nx = ob.x;
+		if (ny < ob.y + BAR_H) ny = ob.y + BAR_H;
+		server->desktop_items[target_idx].x = nx;
+		server->desktop_items[target_idx].y = ny;
+		if (server->desktop_items[target_idx].tree) {
+			wlr_scene_node_set_position(&server->desktop_items[target_idx].tree->node, nx, ny);
+		}
+		desktop_save_positions(server);
+		desktop_start_rename(server, target_idx);
+	}
+}
+
+static void desktop_create_new(struct wm_server *server, bool is_dir) {
+	int cx = server->cursor ? (int)llround(server->cursor->x) : 100;
+	int cy = server->cursor ? (int)llround(server->cursor->y) : 100;
+	desktop_create_new_at(server, is_dir, cx, cy);
+}
+
+static void desktop_execute_menu_action(struct wm_server *server, int act) {
+	hide_desktop_menu(server);
+	switch (act) {
+	case DMENU_OPEN:
+		for (int i = 0; i < server->desktop_item_count; i++) {
+			if (server->desktop_items[i].selected) {
+				desktop_open_item(server, server->desktop_items[i].full_path);
+				break;
+			}
+		}
+		break;
+	case DMENU_COPY:
+		desktop_copy_selected(server, false);
+		break;
+	case DMENU_CUT:
+		desktop_copy_selected(server, true);
+		break;
+	case DMENU_RENAME:
+		for (int i = 0; i < server->desktop_item_count; i++) {
+			if (server->desktop_items[i].selected) {
+				desktop_start_rename(server, i);
+				break;
+			}
+		}
+		break;
+	case DMENU_DELETE:
+		desktop_delete_selected(server);
+		break;
+	case DMENU_NEW_FOLDER:
+		desktop_create_new_at(server, true, server->desktop_menu_x, server->desktop_menu_y);
+		break;
+	case DMENU_NEW_FILE:
+		desktop_create_new_at(server, false, server->desktop_menu_x, server->desktop_menu_y);
+		break;
+	case DMENU_PASTE:
+		desktop_paste(server);
+		break;
+	case DMENU_REFRESH:
+		desktop_rescan_and_render(server);
+		break;
+	case DMENU_EMPTY_TRASH:
+		desktop_empty_trash(server);
+		break;
+	default:
+		break;
+	}
+}
+
 static void apply_output_wallpaper(struct wm_output *output) {
 	struct wm_server *server = output->server;
 	struct wlr_box out_box;
@@ -5787,6 +8077,7 @@ static void reload_runtime_config(struct wm_server *server) {
 		}
 	}
 	update_output_manager_config(server);
+	desktop_rescan_and_render(server);
 	struct wm_keyboard *kb;
 	wl_list_for_each(kb, &server->keyboards, link) {
 		wlr_keyboard_set_repeat_info(kb->wlr_keyboard, server->cfg.repeat_rate, server->cfg.repeat_delay);
@@ -6359,7 +8650,11 @@ static void show_switcher(struct wm_server *server) {
 		server->switcher_tree = NULL;
 	}
 
-	int count = wl_list_length(&server->toplevels);
+	int count = 0;
+	struct wm_toplevel *ct;
+	wl_list_for_each(ct, &server->toplevels, link) {
+		if (!ct->closing) count++;
+	}
 	if (count == 0) {
 		server->switcher_active = false;
 		return;
@@ -6418,6 +8713,7 @@ static void show_switcher(struct wm_server *server) {
 	int nitems = 0;
 	struct wm_toplevel *t;
 	wl_list_for_each(t, &server->toplevels, link) {
+		if (t->closing) continue;
 		if (nitems >= count) break;
 		items[nitems++] = t;
 	}
@@ -6502,11 +8798,20 @@ static void show_switcher(struct wm_server *server) {
 				struct wm_toplevel *wt;
 				wl_list_for_each(wt, &server->toplevels, link) {
 					if (output_for_toplevel(wt) == tout && !wt->minimized && !wt->closing) {
-						wlr_scene_node_set_enabled(&wt->scene_tree->node, wt->workspace == new_ws);
+						wlr_scene_node_set_enabled(&wt->scene_tree->node, wt->workspace == new_ws && !server->show_desktop_active && !wt->hidden_by_show_desktop);
 					}
 				}
+				server->desktop_ws = new_ws;
+				desktop_rescan_ws(server, new_ws);
 				update_output_bar(server, tout);
 			}
+			sel->hiding_after_anim = false;
+			sel->animating_alpha = false;
+			sel->anim_alpha = 1.0;
+			sel->target_alpha = 1.0;
+			wlr_scene_node_set_enabled(&sel->scene_tree->node, true);
+			wlr_scene_node_set_enabled(&sel->content_tree->node, true);
+			apply_toplevel_opacity(sel);
 			wlr_scene_node_raise_to_top(&sel->scene_tree->node);
 			if (server->overview_mode) layout_overview(server);
 			else layout_tiling(server, sel);
@@ -6789,6 +9094,9 @@ static void flush_pending_resize(struct wm_server *server) {
 	}
 	server->last_sent_w = server->pending_resize_w;
 	server->last_sent_h = server->pending_resize_h;
+	if (!server->overview_mode && toplevel_is_tiled(server->grabbed_toplevel)) {
+		server->grabbed_toplevel->tile_width = server->last_sent_w;
+	}
 
 	wlr_xdg_toplevel_set_size(
 		server->grabbed_toplevel->xdg_toplevel,
@@ -6822,6 +9130,16 @@ static void focus_toplevel_ex(struct wm_toplevel *toplevel, bool scroll_tiling) 
 			wlr_scene_node_set_enabled(&toplevel->scene_tree->node, true);
 		}
 		tray_redraw_bars(server);
+	}
+
+	if (!toplevel->closing && !toplevel->minimized && toplevel->scene_tree) {
+		toplevel->hiding_after_anim = false;
+		toplevel->animating_alpha = false;
+		toplevel->anim_alpha = 1.0;
+		toplevel->target_alpha = 1.0;
+		wlr_scene_node_set_enabled(&toplevel->scene_tree->node, true);
+		if (toplevel->content_tree) wlr_scene_node_set_enabled(&toplevel->content_tree->node, true);
+		apply_toplevel_opacity(toplevel);
 	}
 
 	struct wlr_seat *seat = server->seat;
@@ -6869,6 +9187,21 @@ static void focus_toplevel_ex(struct wm_toplevel *toplevel, bool scroll_tiling) 
 
 	wlr_scene_node_raise_to_top(&toplevel->scene_tree->node);
 	raise_overlays(server);
+	if (server->show_desktop_active) {
+		server->show_desktop_active = false;
+		struct wm_toplevel *ht;
+		wl_list_for_each(ht, &server->toplevels, link) {
+			if (ht->hidden_by_show_desktop) {
+				ht->hidden_by_show_desktop = false;
+				if (!ht->minimized && !ht->closing && ht->scene_tree) {
+					struct wm_output *hout = output_for_toplevel(ht);
+					bool hvis = server->overview_mode || (hout && ht->workspace == hout->active_ws);
+					wlr_scene_node_set_enabled(&ht->scene_tree->node, hvis);
+				}
+			}
+		}
+	}
+
 	wl_list_remove(&toplevel->link);
 	wl_list_insert(&server->toplevels, &toplevel->link);
 	wlr_xdg_toplevel_set_activated(toplevel->xdg_toplevel, true);
@@ -6895,12 +9228,48 @@ static void focus_toplevel(struct wm_toplevel *toplevel) {
 	focus_toplevel_ex(toplevel, true);
 }
 
+static void clear_window_focus(struct wm_server *server) {
+	if (!server) return;
+	struct wm_toplevel *at;
+	wl_list_for_each(at, &server->toplevels, link) {
+		if (at->active) {
+			if (at->xdg_toplevel) wlr_xdg_toplevel_set_activated(at->xdg_toplevel, false);
+			set_toplevel_deco_active(at, false);
+		}
+	}
+	wlr_seat_keyboard_notify_clear_focus(server->seat);
+}
+
 static struct wm_toplevel *find_prev_in_strip(struct wm_toplevel *t);
+
+static struct wm_toplevel *find_last_focused_on_active_ws(
+	struct wm_server *server,
+	struct wm_output *out,
+	struct wm_toplevel *exclude
+) {
+	if (!server) return NULL;
+	if (!out) out = current_cursor_output(server);
+	if (!out) return NULL;
+	int active_ws = out->active_ws;
+	struct wm_toplevel *cand;
+	wl_list_for_each(cand, &server->toplevels, link) {
+		if (cand == exclude) continue;
+		if (!cand->minimized && !cand->closing && !cand->hidden_by_show_desktop &&
+		    output_for_toplevel(cand) == out && cand->workspace == active_ws) {
+			return cand;
+		}
+	}
+	return NULL;
+}
 
 static void minimize_toplevel(struct wm_toplevel *toplevel) {
 	if (toplevel == NULL || toplevel->minimized) return;
 	struct wm_server *server = toplevel->server;
-	struct wm_toplevel *next = find_prev_in_strip(toplevel);
+	struct wm_output *out = output_for_toplevel(toplevel);
+	if (!out) out = current_cursor_output(server);
+	bool was_focused = (server->seat->keyboard_state.focused_surface ==
+	    toplevel->xdg_toplevel->base->surface);
+	struct wm_toplevel *next = find_last_focused_on_active_ws(server, out, toplevel);
 	toplevel->minimized = true;
 	toplevel->hiding_after_anim = true;
 	toplevel->animating_pos = false;
@@ -6909,8 +9278,7 @@ static void minimize_toplevel(struct wm_toplevel *toplevel) {
 	if (toplevel->scene_tree) wlr_scene_node_set_enabled(&toplevel->scene_tree->node, false);
 	set_toplevel_deco_active(toplevel, false);
 
-	if (server->seat->keyboard_state.focused_surface ==
-	    toplevel->xdg_toplevel->base->surface) {
+	if (was_focused) {
 		struct wm_toplevel *at;
 		wl_list_for_each(at, &server->toplevels, link) {
 			if (at->active) {
@@ -6919,12 +9287,12 @@ static void minimize_toplevel(struct wm_toplevel *toplevel) {
 			}
 		}
 		wlr_seat_keyboard_notify_clear_focus(server->seat);
+		if (next) {
+			focus_toplevel(next);
+		}
 	}
 
-	if (next) {
-		focus_toplevel(next);
-	}
-	layout_tiling(server, next);
+	layout_tiling(server, was_focused ? next : focused_wm_toplevel(server));
 	tray_redraw_bars(server);
 }
 
@@ -7172,6 +9540,56 @@ static void switch_workspace(struct wm_server *server, struct wm_output *out, in
 		out->ws_scroll_x[old_ws] = out->target_scroll_x;
 	}
 	out->active_ws = new_ws;
+	if (server->desktop_menu_active) hide_desktop_menu(server);
+	if (server->desktop_rename_active) hide_desktop_rename(server);
+	if (server->desktop_dragging && !server->overview_mode) {
+		char old_dir[512], new_dir[512];
+		desktop_get_ws_dir_for(server, old_ws, old_dir, sizeof(old_dir));
+		desktop_get_ws_dir_for(server, new_ws, new_dir, sizeof(new_dir));
+		mkdir(new_dir, 0755);
+		char moved_names[64][256];
+		int moved_x[64], moved_y[64];
+		int moved_ox[64], moved_oy[64];
+		int moved_cnt = 0;
+		for (int i = 0; i < server->desktop_item_count && moved_cnt < 64; i++) {
+			if (!server->desktop_items[i].selected || server->desktop_items[i].is_trash) continue;
+			char np[1024];
+			snprintf(np, sizeof(np), "%s/%s", new_dir, server->desktop_items[i].name);
+			if (rename(server->desktop_items[i].full_path, np) == 0) {
+				moved_x[moved_cnt] = server->desktop_items[i].x;
+				moved_y[moved_cnt] = server->desktop_items[i].y;
+				moved_ox[moved_cnt] = server->desktop_drag_orig_x[i];
+				moved_oy[moved_cnt] = server->desktop_drag_orig_y[i];
+				snprintf(moved_names[moved_cnt], 256, "%s", server->desktop_items[i].name);
+				moved_cnt++;
+			}
+		}
+		server->desktop_ws = new_ws;
+		desktop_rescan_ws(server, old_ws);
+		desktop_rescan_ws(server, new_ws);
+		int ws_off = new_ws * server->desktop_ws_stride - (int)llround(out->ws_scroll_y);
+		for (int i = 0; i < server->desktop_item_count; i++) {
+			for (int m = 0; m < moved_cnt; m++) {
+				if (!server->desktop_items[i].is_trash && strcmp(server->desktop_items[i].name, moved_names[m]) == 0) {
+					server->desktop_items[i].selected = true;
+					server->desktop_items[i].x = moved_x[m];
+					server->desktop_items[i].y = moved_y[m];
+					server->desktop_drag_orig_x[i] = moved_ox[m];
+					server->desktop_drag_orig_y[i] = moved_oy[m];
+					if (server->desktop_items[i].tree) {
+						wlr_scene_node_set_position(&server->desktop_items[i].tree->node,
+							moved_x[m], moved_y[m] - ws_off);
+						wlr_scene_node_raise_to_top(&server->desktop_items[i].tree->node);
+					}
+					desktop_update_item_selection(server, i);
+				}
+			}
+		}
+		desktop_rebuild_drag_previews(server);
+	} else {
+		server->desktop_ws = new_ws;
+		desktop_rescan_ws(server, new_ws);
+	}
 	out->scroll_x = out->ws_scroll_x[new_ws];
 	out->target_scroll_x = out->ws_scroll_x[new_ws];
 	out->scroll_vx = 0.0;
@@ -7187,7 +9605,23 @@ static void switch_workspace(struct wm_server *server, struct wm_output *out, in
 	}
 
 	if (server->overview_mode) {
-		if (new_focus) focus_toplevel(new_focus);
+		struct wlr_box full_box;
+		wlr_output_layout_get_box(server->output_layout, out->wlr_output, &full_box);
+		int ws_stride = full_box.height + WS_DIVIDER_PX;
+		out->target_ws_scroll_y = (double)new_ws * ws_stride;
+		out->ws_scroll_y = out->target_ws_scroll_y;
+		out->ws_scroll_vy = 0.0;
+		out->ws_scroll_animating = false;
+		if (out->ws_canvas_tree) {
+			wlr_scene_node_set_position(&out->ws_canvas_tree->node, full_box.x, full_box.y - (int)llround(out->ws_scroll_y));
+		}
+		if (server->desktop_tree && !wl_list_empty(&server->outputs)) {
+			struct wm_output *first_o = wl_container_of(server->outputs.next, first_o, link);
+			if (out == first_o) {
+				wlr_scene_node_set_position(&server->desktop_tree->node, 0, -(int)llround(out->ws_scroll_y));
+			}
+		}
+		if (new_focus && !server->show_desktop_active) focus_toplevel(new_focus);
 		else {
 		struct wm_toplevel *at;
 		wl_list_for_each(at, &server->toplevels, link) {
@@ -7240,6 +9674,12 @@ static void switch_workspace(struct wm_server *server, struct wm_output *out, in
 			t->animating_pos = true;
 		} else if (t->workspace == new_ws) {
 			t->hiding_after_anim = false;
+			if (server->show_desktop_active || t->hidden_by_show_desktop) {
+				t->hidden_by_show_desktop = true;
+				t->animating_pos = false;
+				wlr_scene_node_set_enabled(&t->scene_tree->node, false);
+				continue;
+			}
 			wlr_scene_node_set_enabled(&t->scene_tree->node, true);
 			int rest_x = (t->is_fullscreen || t->maximized) ? full_box.x : ((!out->tiling_mode && t->has_pre_tile_geo) ? t->pre_tile_geo.x : t->scene_tree->node.x);
 			int rest_y = (t->is_fullscreen || t->maximized) ? full_box.y : (out->tiling_mode ? (out_box.y + TILING_GAP) : (t->has_pre_tile_geo ? t->pre_tile_geo.y : (out_box.y + 40)));
@@ -7254,7 +9694,7 @@ static void switch_workspace(struct wm_server *server, struct wm_output *out, in
 			wlr_scene_node_set_position(&t->scene_tree->node, (int)llround(t->anim_x), (int)llround(t->anim_y));
 		}
 	}
-	if (new_focus) focus_toplevel(new_focus);
+	if (new_focus && !server->show_desktop_active) focus_toplevel(new_focus);
 	else {
 		struct wm_toplevel *at;
 		wl_list_for_each(at, &server->toplevels, link) {
@@ -7272,7 +9712,7 @@ static void switch_workspace(struct wm_server *server, struct wm_output *out, in
 		out->scroll_animating = false;
 		layout_tiling(server, new_focus);
 		wl_list_for_each(t, &server->toplevels, link) {
-			if (output_for_toplevel(t) == out && !t->minimized && t != dragged && t->workspace == new_ws) {
+			if (output_for_toplevel(t) == out && !t->minimized && t != dragged && t->workspace == new_ws && !server->show_desktop_active && !t->hidden_by_show_desktop) {
 				t->anim_x = t->target_x;
 				t->anim_y = t->target_y + dir * ws_stride;
 				t->vel_x = 0.0;
@@ -7438,6 +9878,37 @@ static void layout_overview(struct wm_server *server) {
 				wlr_scene_node_set_position(&cur_wm_out->ov_ws_bg_rects[ws]->node, start_x, wy);
 			}
 
+			if (server->cfg.desktop_icons_enabled && !server->desktop_icons_hidden &&
+			    ws >= 0 && ws < MAX_WORKSPACES && server->desktop_ws_trees[ws]) {
+				struct wlr_scene_node *dn;
+				wl_list_for_each(dn, &server->desktop_ws_trees[ws]->children, link) {
+					if (dn->type != WLR_SCENE_NODE_TREE) continue;
+					struct wlr_scene_tree *itree = wlr_scene_tree_from_node(dn);
+					struct wlr_scene_node *cn;
+					wl_list_for_each(cn, &itree->children, link) {
+						if (cn->type != WLR_SCENE_NODE_BUFFER) continue;
+						struct wlr_scene_buffer *sb = wlr_scene_buffer_from_node(cn);
+						if (!sb->buffer || sb->buffer->width <= 0 || sb->buffer->height <= 0) continue;
+						if (dn->x < full_box.x - 32 || dn->x >= full_box.x + full_box.width) continue;
+						int dx = start_x + (int)llround((double)(dn->x - out_box.x) * scale);
+						int dy = wy + (int)llround((double)(dn->y - out_box.y) * scale);
+						int dw = (int)llround((double)sb->buffer->width * scale);
+						int dh = (int)llround((double)sb->buffer->height * scale);
+						if (dw < 4) dw = 4;
+						if (dh < 4) dh = 4;
+						if (dx < start_x) dx = start_x;
+						if (dy < wy) dy = wy;
+						if (dx + dw > start_x + ws_w) dx = start_x + ws_w - dw;
+						if (dy + dh > wy + ws_h) dy = wy + ws_h - dh;
+						struct wlr_scene_buffer *ov_sb = wlr_scene_buffer_create(server->overview_tree, sb->buffer);
+						if (ov_sb) {
+							wlr_scene_buffer_set_dest_size(ov_sb, dw, dh);
+							wlr_scene_node_set_position(&ov_sb->node, dx, dy);
+						}
+					}
+				}
+			}
+
 			int gap_s = (int)llround(TILING_GAP * scale);
 			if (gap_s < 4) gap_s = 4;
 			double row_scale = scale;
@@ -7482,6 +9953,10 @@ static void layout_overview(struct wm_server *server) {
 				: gap_s;
 			wl_list_for_each(t, &server->tile_order, tile_link) {
 				if (t->minimized || t->closing || !t->xdg_toplevel || !t->xdg_toplevel->base || !t->content_tree || !t->scene_tree || output_for_toplevel(t) != cur_wm_out || t->workspace != ws) continue;
+				if (server->show_desktop_active || t->hidden_by_show_desktop) {
+					wlr_scene_node_set_enabled(&t->scene_tree->node, false);
+					continue;
+				}
 				struct wlr_box geo = t->xdg_toplevel->base->geometry;
 				int def_w = ov_tiling ? ((out_box.width - 3 * TILING_GAP) / 2 - 2 * TILING_ACTIVE_BORDER_PX) : 640;
 				int def_h = ov_tiling ? (out_box.height - 2 * TILING_GAP - 2 * TILING_ACTIVE_BORDER_PX) : 400;
@@ -7644,7 +10119,7 @@ static void toggle_overview(struct wm_server *server) {
 			apply_overview_scale(t, 1.0);
 			update_toplevel_decorations(t);
 			struct wm_output *out = output_for_toplevel(t);
-			bool vis = (!t->minimized && !t->closing && out && t->workspace == out->active_ws);
+			bool vis = (!t->minimized && !t->closing && !t->hidden_by_show_desktop && !server->show_desktop_active && out && t->workspace == out->active_ws);
 			wlr_scene_node_set_enabled(&t->content_tree->node, true);
 			wlr_scene_node_set_enabled(&t->scene_tree->node, vis);
 			t->anim_alpha = 0.25;
@@ -7726,6 +10201,29 @@ static void toggle_overview(struct wm_server *server) {
 			wlr_scene_node_raise_to_top(&grabbed->scene_tree->node);
 			raise_overlays(server);
 		}
+		if (!wl_list_empty(&server->outputs)) {
+			struct wm_output *first_o = wl_container_of(server->outputs.next, first_o, link);
+			if (!first_o->ws_scroll_animating) {
+				struct wlr_box fb = {0};
+				if (first_o->wlr_output) wlr_output_layout_get_box(server->output_layout, first_o->wlr_output, &fb);
+				int ws_stride = fb.height + WS_DIVIDER_PX;
+				first_o->target_ws_scroll_y = (double)first_o->active_ws * ws_stride;
+				first_o->ws_scroll_y = first_o->target_ws_scroll_y;
+				first_o->ws_scroll_vy = 0.0;
+				if (first_o->ws_canvas_tree) {
+					wlr_scene_node_set_position(&first_o->ws_canvas_tree->node, fb.x, fb.y - (int)llround(first_o->ws_scroll_y));
+				}
+				if (server->desktop_tree) {
+					wlr_scene_node_set_position(&server->desktop_tree->node, 0, -(int)llround(first_o->ws_scroll_y));
+				}
+			}
+			if (server->desktop_ws != first_o->active_ws) {
+				server->desktop_ws = first_o->active_ws;
+				desktop_rescan_ws(server, first_o->active_ws);
+			}
+		}
+		desktop_sync_visibility(server);
+		wl_display_flush_clients(server->wl_display);
 		start_anim_loop(server);
 		malloc_trim(0);
 		return;
@@ -7756,9 +10254,11 @@ static void toggle_overview(struct wm_server *server) {
 	server->ov_vel_alpha = 0.0;
 	server->ov_animating_scale = true;
 	wlr_seat_pointer_clear_focus(server->seat);
+	desktop_sync_visibility(server);
+	desktop_rescan_and_render(server);
 	layout_overview(server);
 	wl_list_for_each(t, &server->toplevels, link) {
-		if ((!server->ov_output || output_for_toplevel(t) == server->ov_output) && !t->minimized) {
+		if ((!server->ov_output || output_for_toplevel(t) == server->ov_output) && !t->minimized && !server->show_desktop_active && !t->hidden_by_show_desktop) {
 			if (t != grabbed) {
 				t->anim_x = t->target_x;
 				t->anim_y = t->target_y - 14;
@@ -7897,8 +10397,15 @@ static struct wm_toplevel *desktop_toplevel_at(
 	if (warmth_was_enabled) {
 		server->warmth_tree->node.enabled = false;
 	}
+	bool drag_was_enabled = server->drag_icon_tree && server->drag_icon_tree->node.enabled;
+	if (drag_was_enabled) {
+		server->drag_icon_tree->node.enabled = false;
+	}
 	struct wlr_scene_node *node =
 		wlr_scene_node_at(&server->scene->tree.node, lx, ly, sx, sy);
+	if (drag_was_enabled) {
+		server->drag_icon_tree->node.enabled = true;
+	}
 	if (warmth_was_enabled) {
 		server->warmth_tree->node.enabled = true;
 	}
@@ -7937,8 +10444,32 @@ static void reset_cursor_mode(struct wm_server *server) {
 		int drop_ws = (out && stride > 0) ? ((int)server->cursor->y - out->ov_start_y) / stride : t->workspace;
 		if (drop_ws < 0) drop_ws = 0;
 		if (drop_ws >= MAX_WORKSPACES) drop_ws = MAX_WORKSPACES - 1;
+		int old_ws = out ? out->active_ws : t->workspace;
 		t->workspace = drop_ws;
-		if (out) out->active_ws = drop_ws;
+		if (out) {
+			if (old_ws >= 0 && old_ws < MAX_WORKSPACES) out->ws_scroll_x[old_ws] = out->target_scroll_x;
+			out->active_ws = drop_ws;
+			out->scroll_x = out->ws_scroll_x[drop_ws];
+			out->target_scroll_x = out->ws_scroll_x[drop_ws];
+			out->scroll_vx = 0.0;
+			out->scroll_animating = false;
+			int ws_stride = out_box.height + WS_DIVIDER_PX;
+			out->target_ws_scroll_y = (double)drop_ws * ws_stride;
+			out->ws_scroll_y = out->target_ws_scroll_y;
+			out->ws_scroll_vy = 0.0;
+			out->ws_scroll_animating = false;
+			if (out->ws_canvas_tree) {
+				wlr_scene_node_set_position(&out->ws_canvas_tree->node, out_box.x, out_box.y - (int)llround(out->ws_scroll_y));
+			}
+			if (server->desktop_tree && !wl_list_empty(&server->outputs)) {
+				struct wm_output *first_o = wl_container_of(server->outputs.next, first_o, link);
+				if (out == first_o) {
+					server->desktop_ws = drop_ws;
+					desktop_rescan_ws(server, drop_ws);
+				}
+			}
+			update_output_bar(server, out);
+		}
 		if (out && out->tiling_mode) {
 			int drop_cx = t->scene_tree->node.x + t->frame_w / 2;
 			wl_list_remove(&t->tile_link);
@@ -8087,6 +10618,11 @@ static void begin_interactive(
 		raise_overlays(server);
 		wlr_cursor_set_xcursor(server->cursor, server->cursor_mgr, "fleur");
 	} else {
+		bool tiled_resize = (!server->overview_mode && toplevel_is_tiled(toplevel));
+		if (tiled_resize) {
+			edges &= ~(WLR_EDGE_TOP | WLR_EDGE_BOTTOM);
+			if (!(edges & (WLR_EDGE_LEFT | WLR_EDGE_RIGHT))) edges |= WLR_EDGE_RIGHT;
+		}
 		struct wlr_box geo_box = toplevel->xdg_toplevel->base->geometry;
 		struct wm_output *tout = output_for_toplevel(toplevel);
 		double sc = (server->overview_mode && tout && tout->ov_scale > 0.05) ? tout->ov_scale : 1.0;
@@ -8124,7 +10660,7 @@ static void begin_interactive(
 			toplevel->frame_w,
 			toplevel->frame_h
 		);
-		wlr_cursor_set_xcursor(server->cursor, server->cursor_mgr, "se-resize");
+		wlr_cursor_set_xcursor(server->cursor, server->cursor_mgr, tiled_resize ? "ew-resize" : "se-resize");
 	}
 }
 
@@ -8325,6 +10861,21 @@ static void process_cursor_resize(struct wm_server *server) {
 			if (new_right + bpx > ob.x + ob.width) new_right = ob.x + ob.width - bpx;
 			if (new_top - tbh < ob.y) new_top = ob.y + tbh;
 			if (new_bottom + bpx > ob.y + ob.height) new_bottom = ob.y + ob.height - bpx;
+		}
+	} else {
+		new_top = cur_y;
+		new_bottom = cur_y + server->grab_geobox.height;
+		struct wm_output *out = output_for_toplevel(server->grabbed_toplevel);
+		if (out) {
+			struct wlr_box ob;
+			effective_output_box(server, out, &ob);
+			int max_w = ob.width - 2 * TILING_GAP - 2 * TILING_ACTIVE_BORDER_PX;
+			if (max_w < 120) max_w = 120;
+			int w = new_right - new_left;
+			if (w < 120) w = 120;
+			if (w > max_w) w = max_w;
+			if (server->resize_edges & WLR_EDGE_LEFT) new_left = new_right - w;
+			else new_right = new_left + w;
 		}
 	}
 	int new_width = new_right - new_left;
@@ -8605,6 +11156,107 @@ static void process_cursor_motion(struct wm_server *server, uint32_t time) {
 		wlr_cursor_set_xcursor(server->cursor, server->cursor_mgr, "default");
 		return;
 	}
+	if (server->desktop_menu_active && server->desktop_menu_tree) {
+		int mx = (int)llround(server->cursor->x);
+		int my = (int)llround(server->cursor->y);
+		int nsel = -1;
+		if (mx >= server->desktop_menu_x && mx < server->desktop_menu_x + server->desktop_menu_w &&
+		    my >= server->desktop_menu_y + 6 && my < server->desktop_menu_y + server->desktop_menu_h - 6) {
+			int row = (my - (server->desktop_menu_y + 6)) / 28;
+			if (row >= 0 && row < server->desktop_menu_count && server->desktop_menu_enabled[row]) {
+				nsel = row;
+			}
+		}
+		if (nsel != server->desktop_menu_sel) {
+			server->desktop_menu_sel = nsel;
+			render_desktop_menu_ui(server);
+		}
+		wlr_cursor_set_xcursor(server->cursor, server->cursor_mgr, "default");
+		return;
+	}
+	if (server->desktop_dragging) {
+		double dx = server->cursor->x - server->desktop_drag_last_x;
+		double dy = server->cursor->y - server->desktop_drag_last_y;
+		server->desktop_drag_last_x = server->cursor->x;
+		server->desktop_drag_last_y = server->cursor->y;
+		server->desktop_drag_acc_x += dx;
+		server->desktop_drag_acc_y += dy;
+		int ix = (int)trunc(server->desktop_drag_acc_x);
+		int iy = (int)trunc(server->desktop_drag_acc_y);
+		if (ix != 0 || iy != 0) {
+			server->desktop_drag_acc_x -= ix;
+			server->desktop_drag_acc_y -= iy;
+			int ws_off = 0;
+			if (!wl_list_empty(&server->outputs)) {
+				struct wm_output *first_o = wl_container_of(server->outputs.next, first_o, link);
+				ws_off = desktop_current_ws(server) * server->desktop_ws_stride - (int)llround(first_o->ws_scroll_y);
+			}
+			for (int i = 0; i < server->desktop_item_count; i++) {
+				if (!server->desktop_items[i].selected) continue;
+				server->desktop_items[i].x += ix;
+				server->desktop_items[i].y += iy;
+				if (server->desktop_items[i].tree) {
+					wlr_scene_node_set_position(&server->desktop_items[i].tree->node,
+						server->desktop_items[i].x, server->desktop_items[i].y - ws_off);
+					wlr_scene_node_raise_to_top(&server->desktop_items[i].tree->node);
+				}
+			}
+		}
+		int mx = (int)llround(server->cursor->x);
+		int my = (int)llround(server->cursor->y);
+		int nhov = -1;
+		for (int i = server->desktop_item_count - 1; i >= 0; i--) {
+			if (server->desktop_items[i].selected || !server->desktop_items[i].is_dir) continue;
+			if (mx >= server->desktop_items[i].x &&
+			    mx < server->desktop_items[i].x + server->desktop_items[i].cell_w &&
+			    my >= server->desktop_items[i].y &&
+			    my < server->desktop_items[i].y + server->desktop_items[i].cell_h) {
+				nhov = i;
+				break;
+			}
+		}
+		double dsx, dsy;
+		struct wlr_surface *dsurf = NULL;
+		struct wm_toplevel *dtl = desktop_toplevel_at(server, server->cursor->x, server->cursor->y, &dsurf, &dsx, &dsy);
+		if (server->drag_icon_tree) {
+			wlr_scene_node_set_position(&server->drag_icon_tree->node, 0, 0);
+			for (int i = 0; i < server->desktop_item_count; i++) {
+				if (server->desktop_drag_previews[i]) {
+					wlr_scene_node_set_position(&server->desktop_drag_previews[i]->node,
+						server->desktop_items[i].x, server->desktop_items[i].y);
+				}
+			}
+			wlr_scene_node_raise_to_top(&server->drag_icon_tree->node);
+		}
+		if (dtl != NULL && dsurf != NULL) {
+			nhov = -1;
+			wlr_cursor_set_xcursor(server->cursor, server->cursor_mgr, "copy");
+		} else {
+			wlr_cursor_set_xcursor(server->cursor, server->cursor_mgr, "default");
+		}
+		if (nhov != server->desktop_drop_hover_idx) {
+			int prev = server->desktop_drop_hover_idx;
+			server->desktop_drop_hover_idx = nhov;
+			if (prev >= 0 && prev < server->desktop_item_count && !server->desktop_items[prev].selected) {
+				desktop_update_item_selection(server, prev);
+			}
+			if (nhov >= 0) {
+				if (server->desktop_items[nhov].sel_bg)
+					wlr_scene_node_set_enabled(&server->desktop_items[nhov].sel_bg->node, true);
+				for (int b = 0; b < 4; b++) {
+					if (server->desktop_items[nhov].sel_bdr[b])
+						wlr_scene_node_set_enabled(&server->desktop_items[nhov].sel_bdr[b]->node, true);
+				}
+			}
+		}
+		return;
+	}
+	if (server->desktop_rubber_banding) {
+		server->desktop_rb_x2 = (int)llround(server->cursor->x);
+		server->desktop_rb_y2 = (int)llround(server->cursor->y);
+		desktop_update_rubber_band(server);
+		return;
+	}
 	if (server->cursor_mode == CURSOR_MOVE) {
 		process_cursor_move(server);
 		return;
@@ -8654,10 +11306,37 @@ static void process_cursor_motion(struct wm_server *server, uint32_t time) {
 	if (!toplevel || !surface) {
 		wlr_cursor_set_xcursor(server->cursor, server->cursor_mgr, "default");
 	}
-	if (server->seat->drag && server->drag_icon_tree) {
-		wlr_scene_node_set_position(&server->drag_icon_tree->node,
-			(int)llround(server->cursor->x), (int)llround(server->cursor->y));
-		wlr_scene_node_raise_to_top(&server->drag_icon_tree->node);
+	if (server->seat->drag) {
+		if (server->drag_icon_tree) {
+			wlr_scene_node_set_position(&server->drag_icon_tree->node,
+				(int)llround(server->cursor->x), (int)llround(server->cursor->y));
+			wlr_scene_node_raise_to_top(&server->drag_icon_tree->node);
+		}
+		if (surface == NULL && toplevel == NULL && server->seat->drag->source &&
+		    server->cfg.desktop_icons_enabled && !server->desktop_icons_hidden) {
+			char **pmime;
+			bool has_uri = false;
+			wl_array_for_each(pmime, &server->seat->drag->source->mime_types) {
+				if (*pmime && strcmp(*pmime, "text/uri-list") == 0) {
+					has_uri = true;
+					break;
+				}
+			}
+			if (has_uri) {
+				wlr_seat_pointer_notify_clear_focus(server->seat);
+				wlr_data_source_accept(server->seat->drag->source, 0, "text/uri-list");
+				struct wlr_keyboard *dkb = wlr_seat_get_keyboard(server->seat);
+				uint32_t dmods = dkb ? wlr_keyboard_get_modifiers(dkb) : 0;
+				enum wl_data_device_manager_dnd_action dact =
+					((server->seat->drag->source->actions & WL_DATA_DEVICE_MANAGER_DND_ACTION_MOVE) &&
+					 (dmods & WLR_MODIFIER_SHIFT))
+					? WL_DATA_DEVICE_MANAGER_DND_ACTION_MOVE
+					: WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY;
+				wlr_data_source_dnd_action(server->seat->drag->source, dact);
+				wlr_cursor_set_xcursor(server->cursor, server->cursor_mgr, "copy");
+				return;
+			}
+		}
 	}
 	if (server->overview_mode) {
 		wlr_cursor_set_xcursor(server->cursor, server->cursor_mgr, "default");
@@ -9319,7 +11998,7 @@ static void render_notif_toasts(struct wm_server *server) {
 	for (int i = 0; i < server->notif_count; i++) {
 		if (server->notifs[i].toast_visible && (server->notifs[i].expire_ms <= 0 || now0 < server->notifs[i].expire_ms)) prev_vc++;
 	}
-	if (had_notif && (server->dnd || prev_vc == 0)) {
+	if (had_notif && (server->dnd || server->lock_active || server->lock_closing || prev_vc == 0)) {
 		server->notif_closing = true;
 		server->notif_target_x = 28.0;
 		server->notif_vel_x = 0.0;
@@ -9333,7 +12012,7 @@ static void render_notif_toasts(struct wm_server *server) {
 		wlr_scene_node_destroy(&server->notif_tree->node);
 		server->notif_tree = NULL;
 	}
-	if (server->dnd || wl_list_empty(&server->outputs)) return;
+	if (server->dnd || server->lock_active || server->lock_closing || wl_list_empty(&server->outputs)) return;
 	struct wm_output *out = current_cursor_output(server);
 	if (!out) return;
 	struct wlr_box ob;
@@ -10305,11 +12984,19 @@ static void sync_fullscreen_bar_nodes(struct wm_server *server) {
 	if (!server) return;
 	struct wm_output *out;
 	wl_list_for_each(out, &server->outputs, link) {
-		if (output_has_fullscreen(server, out) || server->lock_active) {
+		if (output_has_fullscreen(server, out) || (server->lock_active && !server->lock_closing)) {
 			if (out->bar_node) wlr_scene_node_set_enabled(&out->bar_node->node, false);
 		} else if (out->bar_enabled) {
-			if (out->bar_node) wlr_scene_node_set_enabled(&out->bar_node->node, true);
-			else update_output_bar(server, out);
+			if (out->bar_node) {
+				wlr_scene_node_set_enabled(&out->bar_node->node, true);
+				wlr_scene_node_place_above(&out->bar_node->node, &server->bg_tree->node);
+				if (server->overview_tree) wlr_scene_node_place_above(&out->bar_node->node, &server->overview_tree->node);
+				if (server->lock_closing && server->lock_tree) {
+					wlr_scene_node_place_above(&out->bar_node->node, &server->lock_tree->node);
+				}
+			} else {
+				update_output_bar(server, out);
+			}
 		}
 	}
 }
@@ -10587,6 +13274,7 @@ static void finish_lock_auth(struct wm_server *server, bool ok) {
 		server->lock_err[0] = '\0';
 		server->lock_closing = true;
 		server->lock_animating_alpha = true;
+		sync_fullscreen_bar_nodes(server);
 		start_anim_loop(server);
 	} else {
 		memset(server->lock_pw_buf, 0, sizeof(server->lock_pw_buf));
@@ -10621,6 +13309,15 @@ static void start_lock_screen(struct wm_server *server) {
 		if (server->sys_tree) { wlr_scene_node_destroy(&server->sys_tree->node); server->sys_tree = NULL; }
 	}
 	if (server->screenshot_mode) hide_screenshot_ui(server);
+	if (server->desktop_menu_active) hide_desktop_menu(server);
+	if (server->desktop_rename_active) hide_desktop_rename(server);
+	if (server->notif_tree) {
+		wlr_scene_node_destroy(&server->notif_tree->node);
+		server->notif_tree = NULL;
+		server->notif_closing = false;
+		server->notif_animating = false;
+		server->notif_animating_alpha = false;
+	}
 	server->color_picker_mode = false;
 
 	if (server->active_constraint) {
@@ -13500,6 +16197,23 @@ static void server_cursor_button(struct wl_listener *listener, void *data) {
 		hide_control_center(server);
 		return;
 	}
+	if (server->desktop_menu_active && event->state == WL_POINTER_BUTTON_STATE_PRESSED) {
+		int mx = (int)llround(server->cursor->x);
+		int my = (int)llround(server->cursor->y);
+		if (mx >= server->desktop_menu_x && mx < server->desktop_menu_x + server->desktop_menu_w &&
+		    my >= server->desktop_menu_y && my < server->desktop_menu_y + server->desktop_menu_h) {
+			int row = (my - (server->desktop_menu_y + 6)) / 28;
+			if (row >= 0 && row < server->desktop_menu_count && server->desktop_menu_enabled[row]) {
+				desktop_execute_menu_action(server, server->desktop_menu_actions[row]);
+			}
+			return;
+		}
+		hide_desktop_menu(server);
+		return;
+	}
+	if (server->desktop_rename_active && event->state == WL_POINTER_BUTTON_STATE_PRESSED) {
+		hide_desktop_rename(server);
+	}
 	if (server->tray_menu_active && event->state == WL_POINTER_BUTTON_STATE_PRESSED) {
 		int mx = (int)llround(server->cursor->x);
 		int my = (int)llround(server->cursor->y);
@@ -13679,11 +16393,184 @@ static void server_cursor_button(struct wl_listener *listener, void *data) {
 		return;
 	}
 	if (event->state == WL_POINTER_BUTTON_STATE_RELEASED) {
+		if (server->desktop_dragging) {
+			server->desktop_dragging = false;
+			desktop_clear_drag_previews(server);
+			wlr_cursor_set_xcursor(server->cursor, server->cursor_mgr, "default");
+			double dsx, dsy;
+			struct wlr_surface *dsurf = NULL;
+			struct wm_toplevel *dtl = desktop_toplevel_at(server, server->cursor->x, server->cursor->y, &dsurf, &dsx, &dsy);
+			if (dtl != NULL && dsurf != NULL) {
+				server->desktop_drop_hover_idx = -1;
+				int cur_ws = desktop_current_ws(server);
+				int orig_ws = server->desktop_drag_start_ws;
+				if (orig_ws >= 0 && orig_ws < MAX_WORKSPACES && orig_ws != cur_ws) {
+					char orig_dir[512];
+					desktop_get_ws_dir_for(server, orig_ws, orig_dir, sizeof(orig_dir));
+					mkdir(orig_dir, 0755);
+					for (int i = 0; i < server->desktop_item_count; i++) {
+						if (!server->desktop_items[i].selected || server->desktop_items[i].is_trash) continue;
+						char rp[768];
+						snprintf(rp, sizeof(rp), "%s/%s", orig_dir, server->desktop_items[i].name);
+						if (rename(server->desktop_items[i].full_path, rp) == 0) {
+							snprintf(server->desktop_items[i].full_path, sizeof(server->desktop_items[i].full_path), "%s", rp);
+						}
+					}
+					desktop_copy_selected(server, false);
+					desktop_rescan_ws(server, orig_ws);
+					desktop_rescan_ws(server, cur_ws);
+				} else {
+					for (int i = 0; i < server->desktop_item_count; i++) {
+						if (!server->desktop_items[i].selected) continue;
+						server->desktop_items[i].x = server->desktop_drag_orig_x[i];
+						server->desktop_items[i].y = server->desktop_drag_orig_y[i];
+						if (server->desktop_items[i].tree) {
+							wlr_scene_node_set_position(&server->desktop_items[i].tree->node,
+								server->desktop_items[i].x, server->desktop_items[i].y);
+						}
+					}
+					desktop_copy_selected(server, false);
+				}
+				focus_toplevel(dtl);
+				wlr_seat_pointer_notify_enter(server->seat, dsurf, dsx, dsy);
+				struct wlr_keyboard *pkb = wlr_seat_get_keyboard(server->seat);
+				if (pkb) {
+					struct wlr_keyboard_modifiers saved_mods = pkb->modifiers;
+					struct wlr_keyboard_modifiers ctrl_mods = saved_mods;
+					ctrl_mods.depressed |= WLR_MODIFIER_CTRL;
+					wlr_seat_keyboard_notify_modifiers(server->seat, &ctrl_mods);
+					wlr_seat_keyboard_notify_key(server->seat, event->time_msec, KEY_V, WL_KEYBOARD_KEY_STATE_PRESSED);
+					wlr_seat_keyboard_notify_key(server->seat, event->time_msec + 1, KEY_V, WL_KEYBOARD_KEY_STATE_RELEASED);
+					wlr_seat_keyboard_notify_modifiers(server->seat, &saved_mods);
+				}
+				return;
+			}
+			int drop_dir_idx = server->desktop_drop_hover_idx;
+			server->desktop_drop_hover_idx = -1;
+			if (drop_dir_idx >= 0 && drop_dir_idx < server->desktop_item_count &&
+			    server->desktop_items[drop_dir_idx].is_dir &&
+			    !server->desktop_items[drop_dir_idx].selected) {
+				int moved = 0;
+				if (server->desktop_items[drop_dir_idx].is_trash) {
+					for (int i = 0; i < server->desktop_item_count; i++) {
+						if (!server->desktop_items[i].selected || server->desktop_items[i].is_trash) continue;
+						if (desktop_trash_path(server->desktop_items[i].full_path)) moved++;
+					}
+				} else {
+					const char *dest_dir = server->desktop_items[drop_dir_idx].full_path;
+					for (int i = 0; i < server->desktop_item_count; i++) {
+						if (!server->desktop_items[i].selected || server->desktop_items[i].is_trash) continue;
+						char np[1024];
+						snprintf(np, sizeof(np), "%s/%s", dest_dir, server->desktop_items[i].name);
+						if (rename(server->desktop_items[i].full_path, np) == 0) {
+							moved++;
+						}
+					}
+				}
+				if (moved > 0) {
+					desktop_rescan_and_render(server);
+					return;
+				}
+			}
+			struct wlr_box ob = {0, 0, 1280, 720};
+			if (!wl_list_empty(&server->outputs)) {
+				struct wm_output *first = wl_container_of(server->outputs.next, first, link);
+				if (first->wlr_output) {
+					wlr_output_layout_get_box(server->output_layout, first->wlr_output, &ob);
+				}
+			}
+			for (int i = 0; i < server->desktop_item_count; i++) {
+				if (!server->desktop_items[i].selected) continue;
+				int cw = server->desktop_items[i].cell_w;
+				int ch = server->desktop_items[i].cell_h;
+				int nx = server->desktop_items[i].x;
+				int ny = server->desktop_items[i].y;
+				if (server->cfg.desktop_grid) {
+					int start_x = ob.x + 24;
+					int start_y = ob.y + BAR_H + 24;
+					int step_x = cw + 16;
+					int step_y = ch + 12;
+					int col = (int)llround((double)(nx - start_x) / (double)step_x);
+					int row = (int)llround((double)(ny - start_y) / (double)step_y);
+					if (col < 0) col = 0;
+					if (row < 0) row = 0;
+					nx = start_x + col * step_x;
+					ny = start_y + row * step_y;
+				}
+				if (nx < ob.x + 8) nx = ob.x + 8;
+				if (nx > ob.x + ob.width - cw - 8) nx = ob.x + ob.width - cw - 8;
+				if (ny < ob.y + BAR_H + 8) ny = ob.y + BAR_H + 8;
+				if (ny > ob.y + ob.height - ch - 8) ny = ob.y + ob.height - ch - 8;
+				server->desktop_items[i].x = nx;
+				server->desktop_items[i].y = ny;
+				if (server->desktop_items[i].tree) {
+					wlr_scene_node_set_position(&server->desktop_items[i].tree->node, nx, ny);
+				}
+			}
+			desktop_save_positions(server);
+			return;
+		}
+		if (server->desktop_rubber_banding) {
+			server->desktop_rubber_banding = false;
+			if (server->desktop_rb_fill) wlr_scene_node_set_enabled(&server->desktop_rb_fill->node, false);
+			for (int b = 0; b < 4; b++) {
+				if (server->desktop_rb_bdr[b]) wlr_scene_node_set_enabled(&server->desktop_rb_bdr[b]->node, false);
+			}
+			return;
+		}
 		if (server->cursor_mode != CURSOR_PASSTHROUGH) {
 			reset_cursor_mode(server);
 			return;
 		}
 		if (server->overview_mode) return;
+		if (server->seat && server->seat->drag && server->seat->drag->source &&
+		    server->cfg.desktop_icons_enabled && !server->desktop_icons_hidden) {
+			double dsx, dsy;
+			struct wlr_surface *dsurf = NULL;
+			struct wm_toplevel *dtl = desktop_toplevel_at(
+				server, server->cursor->x, server->cursor->y, &dsurf, &dsx, &dsy);
+			if (dtl == NULL && dsurf == NULL) {
+				bool has_uri = false;
+				char **pmime;
+				wl_array_for_each(pmime, &server->seat->drag->source->mime_types) {
+					if (*pmime && strcmp(*pmime, "text/uri-list") == 0) {
+						has_uri = true;
+						break;
+					}
+				}
+				if (has_uri) {
+					int pfd[2];
+					if (pipe(pfd) == 0) {
+						fcntl(pfd[0], F_SETFL, O_NONBLOCK);
+						struct desktop_drop_ctx *dctx = calloc(1, sizeof(*dctx));
+						if (dctx) {
+							dctx->server = server;
+							dctx->is_move = (server->seat->drag->source->current_dnd_action ==
+							                 WL_DATA_DEVICE_MANAGER_DND_ACTION_MOVE);
+							dctx->has_release = true;
+							dctx->release_time = event->time_msec;
+							dctx->release_btn = event->button;
+							dctx->has_drop_pos = true;
+							dctx->drop_x = (int)llround(server->cursor->x);
+							dctx->drop_y = (int)llround(server->cursor->y);
+							dctx->dnd_source = server->seat->drag->source;
+							dctx->dnd_source_destroy.notify = desktop_drop_source_destroy;
+							wl_signal_add(&dctx->dnd_source->events.destroy, &dctx->dnd_source_destroy);
+							dctx->ev = wl_event_loop_add_fd(wl_display_get_event_loop(server->wl_display), pfd[0],
+							                                WL_EVENT_READABLE, desktop_drop_pipe_cb, dctx);
+							wlr_data_source_send(server->seat->drag->source, "text/uri-list", pfd[1]);
+							wlr_data_source_dnd_drop(server->seat->drag->source);
+							close(pfd[1]);
+							wl_display_flush_clients(server->wl_display);
+							return;
+						} else {
+							close(pfd[0]);
+							close(pfd[1]);
+						}
+					}
+				}
+			}
+		}
 		wlr_seat_pointer_notify_button(server->seat, event->time_msec, event->button, event->state);
 		return;
 	}
@@ -13701,6 +16588,17 @@ static void server_cursor_button(struct wl_listener *listener, void *data) {
 
 	struct wlr_keyboard *keyboard = wlr_seat_get_keyboard(server->seat);
 	uint32_t modifiers = keyboard ? wlr_keyboard_get_modifiers(keyboard) : 0;
+
+	if (toplevel != NULL) {
+		for (int i = 0; i < server->desktop_item_count; i++) {
+			if (server->desktop_items[i].selected) {
+				server->desktop_items[i].selected = false;
+				desktop_update_item_selection(server, i);
+			}
+		}
+		if (server->desktop_menu_active) hide_desktop_menu(server);
+		if (server->desktop_rename_active) hide_desktop_rename(server);
+	}
 
 	if ((modifiers & server->mod_mask) && toplevel != NULL) {
 		focus_toplevel(toplevel);
@@ -13724,6 +16622,84 @@ static void server_cursor_button(struct wl_listener *listener, void *data) {
 		if (surface == NULL && handle_decoration_click(toplevel, event->button)) return;
 	}
 	if (server->overview_mode) return;
+	if (toplevel == NULL && surface == NULL) {
+		clear_window_focus(server);
+	}
+	if (toplevel == NULL &&
+	    server->cfg.desktop_icons_enabled && !server->desktop_icons_hidden) {
+		int mx = (int)llround(server->cursor->x);
+		int my = (int)llround(server->cursor->y);
+		int hit_idx = -1;
+		for (int i = server->desktop_item_count - 1; i >= 0; i--) {
+			if (mx >= server->desktop_items[i].x &&
+			    mx < server->desktop_items[i].x + server->desktop_items[i].cell_w &&
+			    my >= server->desktop_items[i].y &&
+			    my < server->desktop_items[i].y + server->desktop_items[i].cell_h) {
+				hit_idx = i;
+				break;
+			}
+		}
+		if (event->button == BTN_RIGHT) {
+			if (hit_idx >= 0 && !server->desktop_items[hit_idx].selected) {
+				for (int i = 0; i < server->desktop_item_count; i++) {
+					server->desktop_items[i].selected = (i == hit_idx);
+					desktop_update_item_selection(server, i);
+				}
+			}
+			show_desktop_menu(server, mx, my, hit_idx >= 0);
+			return;
+		}
+		if (event->button == BTN_LEFT) {
+			if (hit_idx >= 0) {
+				int64_t now_ms = monotonic_ms();
+				if (hit_idx == server->desktop_last_click_idx &&
+				    (now_ms - server->desktop_last_click_ms) < 400) {
+					server->desktop_last_click_idx = -1;
+					desktop_open_item(server, server->desktop_items[hit_idx].full_path);
+					return;
+				}
+				server->desktop_last_click_idx = hit_idx;
+				server->desktop_last_click_ms = now_ms;
+				bool multi = (modifiers & (WLR_MODIFIER_CTRL | WLR_MODIFIER_SHIFT)) != 0;
+				if (multi) {
+					server->desktop_items[hit_idx].selected = !server->desktop_items[hit_idx].selected;
+					desktop_update_item_selection(server, hit_idx);
+				} else if (!server->desktop_items[hit_idx].selected) {
+					for (int i = 0; i < server->desktop_item_count; i++) {
+						server->desktop_items[i].selected = (i == hit_idx);
+						desktop_update_item_selection(server, i);
+					}
+				}
+				server->desktop_dragging = true;
+				server->desktop_drag_start_ws = desktop_current_ws(server);
+				for (int i = 0; i < server->desktop_item_count; i++) {
+					server->desktop_drag_orig_x[i] = server->desktop_items[i].x;
+					server->desktop_drag_orig_y[i] = server->desktop_items[i].y;
+				}
+				desktop_rebuild_drag_previews(server);
+				server->desktop_drag_last_x = server->cursor->x;
+				server->desktop_drag_last_y = server->cursor->y;
+				server->desktop_drag_acc_x = 0.0;
+				server->desktop_drag_acc_y = 0.0;
+				return;
+			} else {
+				bool multi = (modifiers & (WLR_MODIFIER_CTRL | WLR_MODIFIER_SHIFT)) != 0;
+				if (!multi) {
+					for (int i = 0; i < server->desktop_item_count; i++) {
+						if (server->desktop_items[i].selected) {
+							server->desktop_items[i].selected = false;
+							desktop_update_item_selection(server, i);
+						}
+					}
+				}
+				server->desktop_rubber_banding = true;
+				server->desktop_rb_x1 = server->desktop_rb_x2 = mx;
+				server->desktop_rb_y1 = server->desktop_rb_y2 = my;
+				desktop_update_rubber_band(server);
+				return;
+			}
+		}
+	}
 
 	wlr_seat_pointer_notify_button(server->seat, event->time_msec, event->button, event->state);
 }
@@ -13837,6 +16813,25 @@ static void server_cursor_axis(struct wl_listener *listener, void *data) {
 		return;
 	}
 	if (server->overview_mode) return;
+	if (event->orientation == WL_POINTER_AXIS_VERTICAL_SCROLL && event->delta != 0.0 &&
+	    server->cfg.desktop_icons_enabled && !server->desktop_icons_hidden) {
+		struct wlr_keyboard *kb = wlr_seat_get_keyboard(server->seat);
+		uint32_t mods = kb ? wlr_keyboard_get_modifiers(kb) : 0;
+		if (mods & WLR_MODIFIER_CTRL) {
+			double sx, sy;
+			struct wlr_surface *surf = NULL;
+			if (desktop_toplevel_at(server, server->cursor->x, server->cursor->y, &surf, &sx, &sy) == NULL) {
+				int nsz = server->cfg.desktop_icon_size + (event->delta < 0 ? 4 : -4);
+				if (nsz < 24) nsz = 24;
+				if (nsz > 128) nsz = 128;
+				if (nsz != server->cfg.desktop_icon_size) {
+					server->cfg.desktop_icon_size = nsz;
+					desktop_rescan_and_render(server);
+				}
+				return;
+			}
+		}
+	}
 	wlr_seat_pointer_notify_axis(
 		server->seat,
 		event->time_msec,
@@ -14170,6 +17165,53 @@ static bool execute_wm_action(struct wm_server *server, enum bind_action action,
 	case ACT_TOGGLE_OVERVIEW:
 		toggle_overview(server);
 		return true;
+	case ACT_TOGGLE_DESKTOP_ICONS:
+		server->desktop_icons_hidden = !server->desktop_icons_hidden;
+		desktop_sync_visibility(server);
+		return true;
+	case ACT_DESKTOP_ICON_SIZE_INC:
+		if (server->cfg.desktop_icon_size < 128) {
+			server->cfg.desktop_icon_size += 8;
+			if (server->cfg.desktop_icon_size > 128) server->cfg.desktop_icon_size = 128;
+			desktop_rescan_and_render(server);
+		}
+		return true;
+	case ACT_DESKTOP_ICON_SIZE_DEC:
+		if (server->cfg.desktop_icon_size > 24) {
+			server->cfg.desktop_icon_size -= 8;
+			if (server->cfg.desktop_icon_size < 24) server->cfg.desktop_icon_size = 24;
+			desktop_rescan_and_render(server);
+		}
+		return true;
+	case ACT_DESKTOP_COPY:
+		desktop_copy_selected(server, false);
+		return true;
+	case ACT_DESKTOP_CUT:
+		desktop_copy_selected(server, true);
+		return true;
+	case ACT_DESKTOP_PASTE:
+		desktop_paste(server);
+		return true;
+	case ACT_DESKTOP_DELETE:
+		desktop_delete_selected(server);
+		return true;
+	case ACT_DESKTOP_RENAME:
+		for (int i = 0; i < server->desktop_item_count; i++) {
+			if (server->desktop_items[i].selected) {
+				desktop_start_rename(server, i);
+				break;
+			}
+		}
+		return true;
+	case ACT_DESKTOP_NEW_FOLDER:
+		desktop_create_new(server, true);
+		return true;
+	case ACT_SHOW_DESKTOP:
+		toggle_show_desktop(server);
+		return true;
+	case ACT_DESKTOP_NEW_FILE:
+		desktop_create_new(server, false);
+		return true;
 	case ACT_SCREENSHOT:
 		start_screenshot_mode(server);
 		return true;
@@ -14231,14 +17273,20 @@ static bool execute_wm_action(struct wm_server *server, enum bind_action action,
 	case ACT_MOVE_MONITOR_RIGHT:
 		move_focused_to_monitor(server, 1);
 		return true;
-	case ACT_NEXT_WINDOW:
-		if (!wl_list_empty(&server->toplevels)) {
-			int total = wl_list_length(&server->toplevels);
+	case ACT_NEXT_WINDOW: {
+		int total = 0;
+		struct wm_toplevel *wt;
+		wl_list_for_each(wt, &server->toplevels, link) {
+			if (!wt->closing) total++;
+		}
+		if (total > 0) {
+			if (total > MAX_SWITCHER_ITEMS) total = MAX_SWITCHER_ITEMS;
 			if (!server->switcher_active) server->switcher_index = (total > 1) ? 1 : 0;
 			else server->switcher_index = (server->switcher_index + 1) % total;
 			show_switcher(server);
 		}
 		return true;
+	}
 	case ACT_TOGGLE_CC:
 		toggle_control_center(server);
 		return true;
@@ -14295,6 +17343,17 @@ static bool parse_ipc_command(const char *raw, enum bind_action *out_act, char *
 	if (strcasecmp(s, "toggle_tiling") == 0 || strcasecmp(s, "toggle tiling") == 0) { *out_act = ACT_TOGGLE_TILING; return true; }
 	if (strcasecmp(s, "toggle_minimized_menu") == 0 || strcasecmp(s, "minimized_menu") == 0) { *out_act = ACT_TOGGLE_MINIMIZED_MENU; return true; }
 	if (strcasecmp(s, "toggle_overview") == 0 || strcasecmp(s, "toggle overview") == 0) { *out_act = ACT_TOGGLE_OVERVIEW; return true; }
+	if (strcasecmp(s, "toggle_desktop_icons") == 0) { *out_act = ACT_TOGGLE_DESKTOP_ICONS; return true; }
+	if (strcasecmp(s, "desktop_icon_size_inc") == 0) { *out_act = ACT_DESKTOP_ICON_SIZE_INC; return true; }
+	if (strcasecmp(s, "desktop_icon_size_dec") == 0) { *out_act = ACT_DESKTOP_ICON_SIZE_DEC; return true; }
+	if (strcasecmp(s, "desktop_copy") == 0) { *out_act = ACT_DESKTOP_COPY; return true; }
+	if (strcasecmp(s, "desktop_cut") == 0) { *out_act = ACT_DESKTOP_CUT; return true; }
+	if (strcasecmp(s, "desktop_paste") == 0) { *out_act = ACT_DESKTOP_PASTE; return true; }
+	if (strcasecmp(s, "desktop_delete") == 0) { *out_act = ACT_DESKTOP_DELETE; return true; }
+	if (strcasecmp(s, "desktop_rename") == 0) { *out_act = ACT_DESKTOP_RENAME; return true; }
+	if (strcasecmp(s, "desktop_new_folder") == 0) { *out_act = ACT_DESKTOP_NEW_FOLDER; return true; }
+	if (strcasecmp(s, "show_desktop") == 0) { *out_act = ACT_SHOW_DESKTOP; return true; }
+	if (strcasecmp(s, "desktop_new_file") == 0) { *out_act = ACT_DESKTOP_NEW_FILE; return true; }
 	if (strcasecmp(s, "toggle_launcher") == 0 || strcasecmp(s, "toggle launcher") == 0) { *out_act = ACT_TOGGLE_LAUNCHER; return true; }
 	if (strcasecmp(s, "screenshot") == 0) { *out_act = ACT_SCREENSHOT; return true; }
 	if (strcasecmp(s, "screenshot_full") == 0) { *out_act = ACT_SCREENSHOT_FULL; return true; }
@@ -14392,6 +17451,9 @@ static bool handle_keybinding(
 		uint32_t expected = b->mods | (b->uses_mod ? server->mod_mask : 0);
 		if (relevant != expected) continue;
 		if (b->sym != sym && b->sym != lower) continue;
+		if (b->action == ACT_NEXT_WINDOW) {
+			server->switcher_mod_mask = expected ? expected : server->mod_mask;
+		}
 		return execute_wm_action(server, b->action, b->arg);
 	}
 	return false;
@@ -14419,10 +17481,12 @@ static void keyboard_handle_modifiers(struct wl_listener *listener, void *data) 
 		}
 	}
 	uint32_t mods = wlr_keyboard_get_modifiers(keyboard->wlr_keyboard);
-	if (server->switcher_active && !(mods & server->mod_mask)) {
+	uint32_t sw_mod = server->switcher_mod_mask ? server->switcher_mod_mask : server->mod_mask;
+	if (server->switcher_active && !(mods & sw_mod)) {
 		int idx = 0;
 		struct wm_toplevel *t, *target = NULL;
 		wl_list_for_each(t, &server->toplevels, link) {
+			if (t->closing) continue;
 			if (idx == server->switcher_index) { target = t; break; }
 			idx++;
 		}
@@ -14433,6 +17497,7 @@ static void keyboard_handle_modifiers(struct wl_listener *listener, void *data) 
 				switch_workspace(server, out, target->workspace);
 			}
 			focus_toplevel(target);
+			wl_display_flush_clients(server->wl_display);
 		}
 	}
 
@@ -14496,10 +17561,99 @@ static bool process_launcher_key(struct wm_server *server, struct wm_keyboard *k
 	return false;
 }
 
+static bool process_desktop_rename_key(struct wm_server *server, struct wm_keyboard *keyboard, uint32_t keycode) {
+	uint32_t modifiers = wlr_keyboard_get_modifiers(keyboard->wlr_keyboard);
+	xkb_keysym_t sym = xkb_state_key_get_one_sym(keyboard->wlr_keyboard->xkb_state, keycode);
+	if (sym == XKB_KEY_Return || sym == XKB_KEY_KP_Enter) {
+		desktop_commit_rename(server);
+		return false;
+	}
+	if (sym == XKB_KEY_Escape) {
+		hide_desktop_rename(server);
+		return false;
+	}
+	if ((modifiers & WLR_MODIFIER_CTRL) && (sym == XKB_KEY_a || sym == XKB_KEY_A || keycode == KEY_A + 8)) {
+		server->desktop_rename_sel_all = (server->desktop_rename_buf[0] != '\0');
+		render_desktop_rename_ui(server);
+		return false;
+	}
+	if (sym == XKB_KEY_BackSpace || keycode == KEY_BACKSPACE + 8) {
+		if (server->desktop_rename_sel_all) {
+			server->desktop_rename_buf[0] = '\0';
+			server->desktop_rename_sel_all = false;
+		} else if (modifiers & WLR_MODIFIER_CTRL) {
+			size_t rlen = strlen(server->desktop_rename_buf);
+			while (rlen > 0 && (isspace((unsigned char)server->desktop_rename_buf[rlen - 1]) ||
+			                    server->desktop_rename_buf[rlen - 1] == '.' ||
+			                    server->desktop_rename_buf[rlen - 1] == '_' ||
+			                    server->desktop_rename_buf[rlen - 1] == '-')) {
+				rlen--;
+			}
+			while (rlen > 0 && !isspace((unsigned char)server->desktop_rename_buf[rlen - 1]) &&
+			       server->desktop_rename_buf[rlen - 1] != '.' &&
+			       server->desktop_rename_buf[rlen - 1] != '_' &&
+			       server->desktop_rename_buf[rlen - 1] != '-') {
+				rlen--;
+			}
+			server->desktop_rename_buf[rlen] = '\0';
+		} else {
+			size_t rlen = strlen(server->desktop_rename_buf);
+			if (rlen > 0) {
+				while (rlen > 0 && ((unsigned char)server->desktop_rename_buf[rlen - 1] & 0xC0) == 0x80) {
+					rlen--;
+				}
+				if (rlen > 0) rlen--;
+				server->desktop_rename_buf[rlen] = '\0';
+			}
+		}
+		render_desktop_rename_ui(server);
+		return true;
+	}
+	if (sym == XKB_KEY_Delete) {
+		if (server->desktop_rename_sel_all) {
+			server->desktop_rename_buf[0] = '\0';
+			server->desktop_rename_sel_all = false;
+			render_desktop_rename_ui(server);
+		}
+		return false;
+	}
+	if (sym == XKB_KEY_Left || sym == XKB_KEY_Right || sym == XKB_KEY_Home || sym == XKB_KEY_End) {
+		if (server->desktop_rename_sel_all) {
+			server->desktop_rename_sel_all = false;
+			render_desktop_rename_ui(server);
+		}
+		return false;
+	}
+	if (!(modifiers & (WLR_MODIFIER_CTRL | WLR_MODIFIER_ALT | WLR_MODIFIER_LOGO))) {
+		char u8[16];
+		int ulen = xkb_state_key_get_utf8(keyboard->wlr_keyboard->xkb_state, keycode, u8, sizeof(u8));
+		if (ulen > 0 && (unsigned char)u8[0] >= 0x20 && u8[0] != 0x7F && u8[0] != '/') {
+			if (server->desktop_rename_sel_all) {
+				server->desktop_rename_buf[0] = '\0';
+				server->desktop_rename_sel_all = false;
+			}
+			size_t rlen = strlen(server->desktop_rename_buf);
+			if (rlen + (size_t)ulen < sizeof(server->desktop_rename_buf) - 1) {
+				memcpy(server->desktop_rename_buf + rlen, u8, (size_t)ulen);
+				server->desktop_rename_buf[rlen + (size_t)ulen] = '\0';
+				render_desktop_rename_ui(server);
+				return true;
+			}
+		}
+	}
+	return false;
+}
+
 static int ln_repeat_timer_cb(void *data) {
 	struct wm_server *server = data;
-	if (!server->launcher_active || !server->ln_repeat_kb) return 0;
-	if (process_launcher_key(server, server->ln_repeat_kb, server->ln_repeat_keycode)) {
+	if (!server->ln_repeat_kb) return 0;
+	bool rep = false;
+	if (server->launcher_active) {
+		rep = process_launcher_key(server, server->ln_repeat_kb, server->ln_repeat_keycode);
+	} else if (server->desktop_rename_active) {
+		rep = process_desktop_rename_key(server, server->ln_repeat_kb, server->ln_repeat_keycode);
+	}
+	if (rep) {
 		int interval = (server->cfg.repeat_rate > 0) ? (1000 / server->cfg.repeat_rate) : 40;
 		if (interval < 5) interval = 5;
 		wl_event_source_timer_update(server->ln_repeat_timer, interval);
@@ -14525,6 +17679,72 @@ static void keyboard_handle_key(struct wl_listener *listener, void *data) {
 			server->ln_repeat_kb = NULL;
 			if (server->ln_repeat_timer) wl_event_source_timer_update(server->ln_repeat_timer, 0);
 		}
+	}
+
+	if (server->desktop_rename_active && event->state == WL_KEYBOARD_KEY_STATE_PRESSED) {
+		if (process_desktop_rename_key(server, keyboard, keycode) && server->ln_repeat_timer) {
+			server->ln_repeat_kb = keyboard;
+			server->ln_repeat_keycode = keycode;
+			wl_event_source_timer_update(server->ln_repeat_timer, server->cfg.repeat_delay);
+		}
+		return;
+	}
+	if (server->desktop_menu_active && event->state == WL_KEYBOARD_KEY_STATE_PRESSED) {
+		xkb_keysym_t sym = xkb_state_key_get_one_sym(keyboard->wlr_keyboard->xkb_state, keycode);
+		if (sym == XKB_KEY_Escape) {
+			hide_desktop_menu(server);
+			return;
+		}
+	}
+	if (!server->overview_mode && !server->lock_active && !server->launcher_active &&
+	    !server->switcher_active && !server->screenshot_mode &&
+	    server->seat->keyboard_state.focused_surface == NULL &&
+	    server->cfg.desktop_icons_enabled && !server->desktop_icons_hidden &&
+	    event->state == WL_KEYBOARD_KEY_STATE_PRESSED) {
+		xkb_keysym_t sym = xkb_state_key_get_one_sym(keyboard->wlr_keyboard->xkb_state, keycode);
+		bool dhandled = false;
+		if ((modifiers & WLR_MODIFIER_CTRL) && (modifiers & WLR_MODIFIER_SHIFT) && (sym == XKB_KEY_N || sym == XKB_KEY_n)) {
+			desktop_create_new(server, true);
+			dhandled = true;
+		} else if (modifiers & WLR_MODIFIER_CTRL) {
+			if (sym == XKB_KEY_c || sym == XKB_KEY_C) { desktop_copy_selected(server, false); dhandled = true; }
+			else if (sym == XKB_KEY_x || sym == XKB_KEY_X) { desktop_copy_selected(server, true); dhandled = true; }
+			else if (sym == XKB_KEY_v || sym == XKB_KEY_V) { desktop_paste(server); dhandled = true; }
+			else if (sym == XKB_KEY_a || sym == XKB_KEY_A) {
+				for (int i = 0; i < server->desktop_item_count; i++) {
+					server->desktop_items[i].selected = true;
+					desktop_update_item_selection(server, i);
+				}
+				dhandled = true;
+			}
+		} else if (sym == XKB_KEY_Delete) {
+			desktop_delete_selected(server);
+			dhandled = true;
+		} else if (sym == XKB_KEY_F2) {
+			for (int i = 0; i < server->desktop_item_count; i++) {
+				if (server->desktop_items[i].selected) { desktop_start_rename(server, i); break; }
+			}
+			dhandled = true;
+		} else if (sym == XKB_KEY_Return || sym == XKB_KEY_KP_Enter) {
+			for (int i = 0; i < server->desktop_item_count; i++) {
+				if (server->desktop_items[i].selected) {
+					desktop_open_item(server, server->desktop_items[i].full_path);
+					dhandled = true;
+					break;
+				}
+			}
+		} else if (sym == XKB_KEY_Escape && (modifiers & (WLR_MODIFIER_LOGO | WLR_MODIFIER_ALT | WLR_MODIFIER_CTRL | WLR_MODIFIER_SHIFT)) == 0) {
+			bool any_sel = false;
+			for (int i = 0; i < server->desktop_item_count; i++) {
+				if (server->desktop_items[i].selected) {
+					server->desktop_items[i].selected = false;
+					desktop_update_item_selection(server, i);
+					any_sel = true;
+				}
+			}
+			if (any_sel) dhandled = true;
+		}
+		if (dhandled) return;
 	}
 
 	if (server->lock_active || server->lock_closing) {
@@ -15346,6 +18566,7 @@ static void server_new_output(struct wl_listener *listener, void *data) {
 
 	ensure_output_in_config(wlr_output->name);
 	apply_output_wallpaper(output);
+	if (server->desktop_item_count == 0) desktop_rescan_and_render(server);
 	update_output_bar(server, output);
 	apply_output_warmth(server, output);
 	update_output_manager_config(server);
@@ -15711,7 +18932,8 @@ static void xdg_toplevel_commit(struct wl_listener *listener, void *data) {
 	}
 
 	struct wlr_box geo = toplevel->xdg_toplevel->base->geometry;
-	if (toplevel_is_tiled(toplevel) && !toplevel->is_fullscreen && !toplevel->maximized) {
+	if (toplevel_is_tiled(toplevel) && !toplevel->is_fullscreen && !toplevel->maximized &&
+	    !(toplevel == server->grabbed_toplevel && server->cursor_mode == CURSOR_RESIZE)) {
 		struct wm_output *tout = output_for_toplevel(toplevel);
 		if (tout) {
 			int tile_cw, tile_ch;
@@ -16365,6 +19587,9 @@ int main(int argc, char *argv[]) {
 		wlr_scene_attach_output_layout(server->scene, server->output_layout);
 	server->bg_tree = wlr_scene_tree_create(&server->scene->tree);
 	wlr_scene_node_lower_to_bottom(&server->bg_tree->node);
+	server->desktop_tree = wlr_scene_tree_create(&server->scene->tree);
+	wlr_scene_node_place_above(&server->desktop_tree->node, &server->bg_tree->node);
+	server->desktop_last_click_idx = -1;
 	server->warmth_tree = wlr_scene_tree_create(&server->scene->tree);
 	server->drag_icon_tree = wlr_scene_tree_create(&server->scene->tree);
 
@@ -16394,6 +19619,14 @@ int main(int argc, char *argv[]) {
 		ln_repeat_timer_cb,
 		server
 	);
+	server->desktop_poll_timer = wl_event_loop_add_timer(
+		wl_display_get_event_loop(server->wl_display),
+		desktop_poll_timer_cb,
+		server
+	);
+	if (server->desktop_poll_timer) {
+		wl_event_source_timer_update(server->desktop_poll_timer, 1000);
+	}
 	pthread_mutex_init(&server->cc_mutex, NULL);
 	snprintf(server->power_mode, sizeof(server->power_mode), "balanced");
 	server->notif_timer = wl_event_loop_add_timer(
