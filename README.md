@@ -17,6 +17,7 @@ wlroots-0.20
 libxbcommon
 pixman
 libdrm
+pango
 elogind/systemd
 libpng16
 wayland
