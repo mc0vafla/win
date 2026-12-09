@@ -7994,6 +7994,15 @@ static void scale_buffer_iter(
 		}
 	} else {
 		struct wlr_box geo = (t && t->xdg_toplevel && t->xdg_toplevel->base) ? t->xdg_toplevel->base->geometry : (struct wlr_box){0};
+		struct wlr_box out_fb = {0};
+		bool has_fb = false;
+		if (t && t->server && t->scene_tree && !(t == t->server->grabbed_toplevel && t->server->cursor_mode == CURSOR_MOVE)) {
+			struct wm_output *tout = output_for_toplevel(t);
+			if (tout && tout->wlr_output) {
+				wlr_output_layout_get_box(t->server->output_layout, tout->wlr_output, &out_fb);
+				if (out_fb.width > 0 && out_fb.height > 0) has_fb = true;
+			}
+		}
 		if (ss && ss->surface && t && t->xdg_toplevel && t->xdg_toplevel->base &&
 		    ss->surface == t->xdg_toplevel->base->surface &&
 		    geo.width > 0 && geo.height > 0) {
@@ -8017,24 +8026,21 @@ static void scale_buffer_iter(
 			}
 			int buf_w = buffer->buffer ? buffer->buffer->width : 0;
 			int buf_h = buffer->buffer ? buffer->buffer->height : 0;
+			struct wlr_fbox crop = {0};
+			bool has_crop = false;
 			if (geo.x <= 0 && geo.y <= 0 && cw_use >= sw_s && ch_use >= sh_s && !ss->surface->current.viewport.has_src) {
-				if (buffer->src_box.width > 0 || buffer->src_box.height > 0) {
-					wlr_scene_buffer_set_source_box(buffer, NULL);
-				}
+				has_crop = false;
 			} else if (ss->surface->current.viewport.has_src && sw_s > 0 && sh_s > 0) {
 				struct wlr_fbox vsrc = ss->surface->current.viewport.src;
 				double vx_scale = vsrc.width / (double)sw_s;
 				double vy_scale = vsrc.height / (double)sh_s;
-				struct wlr_fbox crop = {
+				crop = (struct wlr_fbox){
 					.x = vsrc.x + (geo.x >= 0 ? (double)geo.x : 0.0) * vx_scale,
 					.y = vsrc.y + (geo.y >= 0 ? (double)geo.y : 0.0) * vy_scale,
 					.width = (double)cw_use * vx_scale,
 					.height = (double)ch_use * vy_scale
 				};
-				if (fabs(buffer->src_box.x - crop.x) > 1e-4 || fabs(buffer->src_box.y - crop.y) > 1e-4 ||
-				    fabs(buffer->src_box.width - crop.width) > 1e-4 || fabs(buffer->src_box.height - crop.height) > 1e-4) {
-					wlr_scene_buffer_set_source_box(buffer, &crop);
-				}
+				has_crop = (crop.width > 0.0 && crop.height > 0.0);
 			} else if (sw_s > 0 && sh_s > 0 && buf_w > 0 && buf_h > 0) {
 				double sx_scale = (double)buf_w / (double)sw_s;
 				double sy_scale = (double)buf_h / (double)sh_s;
@@ -8047,32 +8053,51 @@ static void scale_buffer_iter(
 				if (cx + cw_c > buf_w) cw_c = buf_w - cx;
 				if (cy + ch_c > buf_h) ch_c = buf_h - cy;
 				if (cw_c > 0.0 && ch_c > 0.0) {
-					struct wlr_fbox crop = { .x = cx, .y = cy, .width = cw_c, .height = ch_c };
-					if (fabs(buffer->src_box.x - crop.x) > 1e-4 || fabs(buffer->src_box.y - crop.y) > 1e-4 ||
-					    fabs(buffer->src_box.width - crop.width) > 1e-4 || fabs(buffer->src_box.height - crop.height) > 1e-4) {
-						wlr_scene_buffer_set_source_box(buffer, &crop);
-					}
-				} else {
-					wlr_scene_buffer_set_source_box(buffer, NULL);
+					crop = (struct wlr_fbox){ .x = cx, .y = cy, .width = cw_c, .height = ch_c };
+					has_crop = true;
 				}
-			} else if (buffer->src_box.width > 0 || buffer->src_box.height > 0) {
-				wlr_scene_buffer_set_source_box(buffer, NULL);
 			}
 			int dw = (int)llround(cw_use * sc);
 			int dh = (int)llround(ch_use * sc);
 			if (dw < 1) dw = 1;
 			if (dh < 1) dh = 1;
+			if (has_fb && t->scene_tree->node.x + dw > out_fb.x + out_fb.width) {
+				int max_dw = (out_fb.x + out_fb.width) - t->scene_tree->node.x;
+				if (max_dw < 1) max_dw = 1;
+				if (max_dw < dw) {
+					double ratio = (double)max_dw / (double)dw;
+					dw = max_dw;
+					if (has_crop) {
+						crop.width *= ratio;
+					} else if (buf_w > 0 && buf_h > 0) {
+						crop = (struct wlr_fbox){ .x = 0.0, .y = 0.0, .width = buf_w * ratio, .height = (double)buf_h };
+						has_crop = true;
+					}
+				}
+			}
+			if (has_crop) {
+				if (fabs(buffer->src_box.x - crop.x) > 1e-4 || fabs(buffer->src_box.y - crop.y) > 1e-4 ||
+				    fabs(buffer->src_box.width - crop.width) > 1e-4 || fabs(buffer->src_box.height - crop.height) > 1e-4) {
+					wlr_scene_buffer_set_source_box(buffer, &crop);
+				}
+			} else if (buffer->src_box.width > 0 || buffer->src_box.height > 0) {
+				wlr_scene_buffer_set_source_box(buffer, NULL);
+			}
 			if (buffer->dst_width != dw || buffer->dst_height != dh) {
 				wlr_scene_buffer_set_dest_size(buffer, dw, dh);
 			}
 			return;
 		}
+		int sub_nx = 0;
 		if (sub && buffer->node.parent) {
 			int ox = (t && t->xdg_toplevel && t->xdg_toplevel->base && sub->parent == t->xdg_toplevel->base->surface) ? geo.x : 0;
 			int oy = (t && t->xdg_toplevel && t->xdg_toplevel->base && sub->parent == t->xdg_toplevel->base->surface) ? geo.y : 0;
 			int nx = (int)llround((sub->current.x - ox) * sc);
 			int ny = (int)llround((sub->current.y - oy) * sc);
-			wlr_scene_node_set_position(&buffer->node.parent->node, nx, ny);
+			sub_nx = nx;
+			if (buffer->node.parent->node.x != nx || buffer->node.parent->node.y != ny) {
+				wlr_scene_node_set_position(&buffer->node.parent->node, nx, ny);
+			}
 		}
 		double bw = 0.0, bh = 0.0;
 		if (ss) {
@@ -8100,10 +8125,44 @@ static void scale_buffer_iter(
 					if (vis_bh < 1.0) vis_bh = 1.0;
 				}
 			}
-			if ((vis_bw < bw || vis_bh < bh) && buffer->buffer && bw > 0.0 && bh > 0.0) {
+			int dw = (int)llround(vis_bw * sc);
+			int dh = (int)llround(vis_bh * sc);
+			if (dw < 1) dw = 1;
+			if (dh < 1) dh = 1;
+			struct wlr_fbox scrop = {0};
+			bool has_scrop = false;
+			if (ss && ss->surface->current.viewport.has_src) {
+				struct wlr_fbox vsrc = ss->surface->current.viewport.src;
+				scrop = (struct wlr_fbox){
+					.x = vsrc.x,
+					.y = vsrc.y,
+					.width = vsrc.width * (vis_bw / bw),
+					.height = vsrc.height * (vis_bh / bh)
+				};
+				has_scrop = (vis_bw < bw || vis_bh < bh || vsrc.width > 0.0);
+			} else if ((vis_bw < bw || vis_bh < bh) && buffer->buffer) {
 				double sx_s = (double)buffer->buffer->width / bw;
 				double sy_s = (double)buffer->buffer->height / bh;
-				struct wlr_fbox scrop = { .x = 0.0, .y = 0.0, .width = vis_bw * sx_s, .height = vis_bh * sy_s };
+				scrop = (struct wlr_fbox){ .x = 0.0, .y = 0.0, .width = vis_bw * sx_s, .height = vis_bh * sy_s };
+				has_scrop = true;
+			}
+			if (has_fb && sub && t && t->xdg_toplevel && t->xdg_toplevel->base &&
+			    sub->parent == t->xdg_toplevel->base->surface &&
+			    t->scene_tree->node.x + sub_nx + dw > out_fb.x + out_fb.width) {
+				int max_dw = (out_fb.x + out_fb.width) - (t->scene_tree->node.x + sub_nx);
+				if (max_dw < 1) max_dw = 1;
+				if (max_dw < dw) {
+					double ratio = (double)max_dw / (double)dw;
+					dw = max_dw;
+					if (has_scrop) {
+						scrop.width *= ratio;
+					} else if (buffer->buffer && buffer->buffer->width > 0 && buffer->buffer->height > 0) {
+						scrop = (struct wlr_fbox){ .x = 0.0, .y = 0.0, .width = buffer->buffer->width * ratio, .height = (double)buffer->buffer->height };
+						has_scrop = true;
+					}
+				}
+			}
+			if (has_scrop) {
 				if (fabs(buffer->src_box.x - scrop.x) > 1e-4 || fabs(buffer->src_box.y - scrop.y) > 1e-4 ||
 				    fabs(buffer->src_box.width - scrop.width) > 1e-4 || fabs(buffer->src_box.height - scrop.height) > 1e-4) {
 					wlr_scene_buffer_set_source_box(buffer, &scrop);
@@ -8111,10 +8170,6 @@ static void scale_buffer_iter(
 			} else if (buffer->src_box.width > 0 || buffer->src_box.height > 0) {
 				wlr_scene_buffer_set_source_box(buffer, NULL);
 			}
-			int dw = (int)llround(vis_bw * sc);
-			int dh = (int)llround(vis_bh * sc);
-			if (dw < 1) dw = 1;
-			if (dh < 1) dh = 1;
 			if (buffer->dst_width != dw || buffer->dst_height != dh) {
 				wlr_scene_buffer_set_dest_size(buffer, dw, dh);
 			}
@@ -18590,13 +18645,14 @@ static void output_frame(struct wl_listener *listener, void *data) {
 		wlr_scene_get_scene_output(server->scene, output->wlr_output);
 
 	bool fs_out = output_has_fullscreen(server, output);
-	if (!fs_out && server->overview_mode) {
+	if (server->overview_mode) {
 		struct wm_toplevel *t;
 		wl_list_for_each(t, &server->toplevels, link) {
+			if (t->minimized || t->closing) continue;
 			struct wm_output *tout = output_for_toplevel(t);
-			if (tout != output) continue;
+			if (!tout || output_has_fullscreen(server, tout)) continue;
 			double sc = (t->ov_win_scale > 0.05) ? t->ov_win_scale : tout->ov_scale;
-			if (!t->minimized && sc > 0.05) {
+			if (sc > 0.05) {
 				apply_overview_scale(t, sc);
 			}
 		}
