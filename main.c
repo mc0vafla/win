@@ -12117,7 +12117,7 @@ static void render_notif_toasts(struct wm_server *server) {
 		cairo_surface_t *surf = cairo_image_surface_create_for_data(raw, CAIRO_FORMAT_ARGB32, nw, nh, (int)stride);
 		cairo_t *cr = cairo_create(surf);
 		PangoLayout *layout = pango_cairo_create_layout(cr);
-		PangoFontDescription *desc = pango_font_description_from_string("Sans Bold 10");
+		PangoFontDescription *desc = pango_font_description_from_string("Sans, Noto Color Emoji Bold 10");
 		pango_layout_set_font_description(layout, desc);
 		pango_layout_set_width(layout, (nw - 24) * PANGO_SCALE);
 		pango_layout_set_ellipsize(layout, PANGO_ELLIPSIZE_END);
@@ -12128,7 +12128,7 @@ static void render_notif_toasts(struct wm_server *server) {
 		pango_cairo_show_layout(cr, layout);
 		pango_font_description_free(desc);
 		if (server->notifs[ni].body[0]) {
-			PangoFontDescription *bdesc = pango_font_description_from_string("Sans 9");
+			PangoFontDescription *bdesc = pango_font_description_from_string("Sans, Noto Color Emoji 9");
 			pango_layout_set_font_description(layout, bdesc);
 			cairo_set_source_rgba(cr, 0.74, 0.72, 0.70, 1.0);
 			pango_layout_set_text(layout, server->notifs[ni].body, -1);
@@ -12575,11 +12575,14 @@ static void render_control_center_ui(struct wm_server *server) {
 		const char *hdr = server->notifs[ni].summary[0] ? server->notifs[ni].summary : server->notifs[ni].app;
 		const char *bdy = server->notifs[ni].body;
 		if (bdy[0]) {
+			PangoFontDescription *ndesc = pango_font_description_from_string("Sans, Noto Color Emoji 10");
+			pango_layout_set_font_description(layout, ndesc);
 			cairo_set_source_rgba(cr, 0.94, 0.93, 0.91, 1.0);
 			pango_layout_set_text(layout, hdr, -1);
 			cairo_move_to(cr, 22, 283 + i * 40);
 			pango_cairo_show_layout(cr, layout);
-			PangoFontDescription *bdesc = pango_font_description_from_string("Sans 8.5");
+			pango_font_description_free(ndesc);
+			PangoFontDescription *bdesc = pango_font_description_from_string("Sans, Noto Color Emoji 8.5");
 			pango_layout_set_font_description(layout, bdesc);
 			cairo_set_source_rgba(cr, 0.72, 0.70, 0.68, 1.0);
 			pango_layout_set_text(layout, bdy, -1);
@@ -12588,10 +12591,14 @@ static void render_control_center_ui(struct wm_server *server) {
 			pango_font_description_free(bdesc);
 			pango_layout_set_font_description(layout, desc);
 		} else {
+			PangoFontDescription *ndesc = pango_font_description_from_string("Sans, Noto Color Emoji 10");
+			pango_layout_set_font_description(layout, ndesc);
 			cairo_set_source_rgba(cr, 0.90, 0.89, 0.88, 1.0);
 			pango_layout_set_text(layout, hdr, -1);
 			cairo_move_to(cr, 22, 290 + i * 40);
 			pango_cairo_show_layout(cr, layout);
+			pango_font_description_free(ndesc);
+			pango_layout_set_font_description(layout, desc);
 		}
 	}
 	pango_font_description_free(desc);
