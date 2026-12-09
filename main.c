@@ -75,7 +75,7 @@
 #include <pango/pangocairo.h>
 #endif
 
-#define WM_WORKER_THREADS 2
+#define WM_MAX_WORKERS 8
 #define RESIZE_THROTTLE_MS 16
 #define ANIM_TICK_MS 7
 #define MAX_BINDS 64
@@ -123,6 +123,8 @@ enum wm_task_type {
 	TASK_COLOR_PICK,
 	TASK_SCREENSHOT_FULL,
 	TASK_SCREENSHOT_AREA,
+	TASK_MALLOC_TRIM,
+	TASK_DESKTOP_CMD,
 };
 
 enum bind_action {
@@ -535,7 +537,10 @@ struct wm_server {
 	uint32_t mod_mask;
 	struct wm_config cfg;
 
-	pthread_t workers[WM_WORKER_THREADS];
+	pthread_t workers[WM_MAX_WORKERS];
+	int worker_count;
+	bool trim_pending;
+	bool desktop_dirty;
 	pthread_mutex_t queue_mutex;
 	pthread_cond_t queue_cond;
 	struct wm_task *task_head;
@@ -2684,6 +2689,28 @@ static int wm_pam_conv_fn(int num_msg, const struct wm_pam_msg **msg, struct wm_
 	return 0;
 }
 
+static void enqueue_worker_task(struct wm_server *server, struct wm_task *task) {
+	if (!server || !task) return;
+	pthread_mutex_lock(&server->queue_mutex);
+	if (server->task_tail) server->task_tail->next = task;
+	else server->task_head = task;
+	server->task_tail = task;
+	pthread_cond_signal(&server->queue_cond);
+	pthread_mutex_unlock(&server->queue_mutex);
+}
+
+static void schedule_malloc_trim(struct wm_server *server) {
+	if (!server || server->workers_stop) return;
+	if (__atomic_exchange_n(&server->trim_pending, true, __ATOMIC_ACQ_REL)) return;
+	struct wm_task *t = calloc(1, sizeof(*t));
+	if (!t) {
+		__atomic_store_n(&server->trim_pending, false, __ATOMIC_RELEASE);
+		return;
+	}
+	t->type = TASK_MALLOC_TRIM;
+	enqueue_worker_task(server, t);
+}
+
 static void *worker_thread_main(void *arg) {
 	struct wm_server *server = arg;
 	for (;;) {
@@ -2748,23 +2775,38 @@ static void *worker_thread_main(void *arg) {
 		} else if (task->type == TASK_SCAN_APPS) {
 			scan_desktop_apps(server);
 			int n_apps = server->app_count;
+			struct wm_task *batch_head = NULL, *batch_tail = NULL;
 			for (int ai = 0; ai < n_apps && !server->workers_stop; ai++) {
 				if (!server->apps[ai].icon[0] || server->apps[ai].icon_buf) continue;
-				struct wm_raw_pixels rp = load_icon_raw_by_name(server->apps[ai].icon);
-				struct wm_icon_result *res = calloc(1, sizeof(*res));
-				if (res) {
-					res->app_idx = ai;
-					snprintf(res->icon_name, sizeof(res->icon_name), "%.255s", server->apps[ai].icon);
-					res->pixels = rp;
-					pthread_mutex_lock(&server->queue_mutex);
-					if (server->icon_done_tail) server->icon_done_tail->next = res;
-					else server->icon_done_head = res;
-					server->icon_done_tail = res;
-					pthread_mutex_unlock(&server->queue_mutex);
-				} else {
-					free(rp.data);
-				}
+				struct wm_task *it = calloc(1, sizeof(*it));
+				if (!it) continue;
+				it->type = TASK_LOAD_APP_ICON;
+				it->arg_int = ai;
+				snprintf(it->cmd, sizeof(it->cmd), "%.255s", server->apps[ai].icon);
+				if (batch_tail) batch_tail->next = it;
+				else batch_head = it;
+				batch_tail = it;
 			}
+			if (batch_head) {
+				pthread_mutex_lock(&server->queue_mutex);
+				if (server->task_tail) server->task_tail->next = batch_head;
+				else server->task_head = batch_head;
+				server->task_tail = batch_tail;
+				pthread_cond_broadcast(&server->queue_cond);
+				pthread_mutex_unlock(&server->queue_mutex);
+			}
+			uint64_t one = 1;
+			ssize_t ignored = write(server->notify_fd, &one, sizeof(one));
+			(void)ignored;
+		} else if (task->type == TASK_MALLOC_TRIM) {
+			malloc_trim(0);
+			__atomic_store_n(&server->trim_pending, false, __ATOMIC_RELEASE);
+		} else if (task->type == TASK_DESKTOP_CMD) {
+			if (task->payload && task->payload[0]) {
+				(void)!system(task->payload);
+			}
+			free(task->payload);
+			__atomic_store_n(&server->desktop_dirty, true, __ATOMIC_RELEASE);
 			uint64_t one = 1;
 			ssize_t ignored = write(server->notify_fd, &one, sizeof(one));
 			(void)ignored;
@@ -3646,11 +3688,16 @@ static void push_wm_notification(struct wm_server *server, const char *summary, 
 	if (server->cc_active) render_control_center_ui(server);
 }
 
+static void desktop_rescan_and_render(struct wm_server *server);
+
 static int handle_worker_notify(int fd, uint32_t mask, void *data) {
 	(void)mask;
 	struct wm_server *server = data;
 	uint64_t count = 0;
 	while (read(fd, &count, sizeof(count)) > 0) {}
+	if (__atomic_exchange_n(&server->desktop_dirty, false, __ATOMIC_ACQ_REL)) {
+		desktop_rescan_and_render(server);
+	}
 	if (__atomic_exchange_n(&server->cc_dirty, false, __ATOMIC_ACQ_REL) && server->cc_active) {
 		render_control_center_ui(server);
 	}
@@ -3804,7 +3851,10 @@ static void init_worker_pool(struct wm_server *server) {
 	pthread_attr_init(&attr);
 	pthread_attr_setstacksize(&attr, 128 * 1024);
 
-	for (int i = 0; i < WM_WORKER_THREADS; i++) {
+	long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+	int wcnt = (ncpu >= WM_MAX_WORKERS) ? WM_MAX_WORKERS : (ncpu >= 4 ? (int)ncpu : 4);
+	server->worker_count = wcnt;
+	for (int i = 0; i < server->worker_count; i++) {
 		pthread_create(&server->workers[i], &attr, worker_thread_main, server);
 	}
 	pthread_attr_destroy(&attr);
@@ -3827,7 +3877,7 @@ static void destroy_worker_pool(struct wm_server *server) {
 	pthread_cond_broadcast(&server->queue_cond);
 	pthread_mutex_unlock(&server->queue_mutex);
 
-	for (int i = 0; i < WM_WORKER_THREADS; i++) {
+	for (int i = 0; i < server->worker_count; i++) {
 		pthread_join(server->workers[i], NULL);
 	}
 	while (server->wp_done_head) {
@@ -4621,7 +4671,7 @@ static int anim_timer_cb(void *data) {
 				}
 			}
 			if (ft) focus_toplevel(ft);
-			if (!any_output_fullscreen(server)) malloc_trim(0);
+			if (!any_output_fullscreen(server)) schedule_malloc_trim(server);
 		}
 	}
 
@@ -4843,7 +4893,7 @@ static int anim_timer_cb(void *data) {
 					wlr_scene_node_destroy(&server->launcher_tree->node);
 					server->launcher_tree = NULL;
 				}
-				if (!any_output_fullscreen(server)) malloc_trim(0);
+				if (!any_output_fullscreen(server)) schedule_malloc_trim(server);
 			}
 		}
 	}
@@ -4959,7 +5009,7 @@ static int anim_timer_cb(void *data) {
 					server->cc_tree = NULL;
 					server->cc_buf = NULL;
 				}
-				if (!any_output_fullscreen(server)) malloc_trim(0);
+				if (!any_output_fullscreen(server)) schedule_malloc_trim(server);
 			}
 		}
 		if (server->cc_active && !server->cc_closing) {
@@ -5942,6 +5992,60 @@ static void expand_user_path(const char *in, char *out, size_t out_sz) {
 	snprintf(out, out_sz, "%s", in);
 }
 
+struct wm_blur_ctx {
+	uint8_t *data;
+	uint8_t *tmp;
+	int bw;
+	int bh;
+	size_t stride;
+	int threads;
+	pthread_barrier_t barrier;
+};
+
+struct wm_blur_arg {
+	struct wm_blur_ctx *ctx;
+	int tid;
+};
+
+static void *wallpaper_blur_worker(void *arg) {
+	struct wm_blur_arg *ba = arg;
+	struct wm_blur_ctx *c = ba->ctx;
+	int tid = ba->tid;
+	int y0 = (c->bh * tid) / c->threads;
+	int y1 = (c->bh * (tid + 1)) / c->threads;
+	int vy0 = (y0 < 1) ? 1 : y0;
+	int vy1 = (y1 > c->bh - 1) ? (c->bh - 1) : y1;
+	for (int pass = 0; pass < 6; pass++) {
+		for (int y = y0; y < y1; y++) {
+			uint8_t *drow = c->data + (size_t)y * c->stride;
+			uint8_t *trow = c->tmp + (size_t)y * c->stride;
+			for (int x = 1; x < c->bw - 1; x++) {
+				size_t xo = (size_t)x * 4;
+				for (int ch = 0; ch < 3; ch++) {
+					uint32_t s = (uint32_t)drow[xo - 4 + ch] + drow[xo + ch] + drow[xo + 4 + ch];
+					trow[xo + ch] = (uint8_t)((s * 21845u) >> 16);
+				}
+			}
+		}
+		pthread_barrier_wait(&c->barrier);
+		for (int y = vy0; y < vy1; y++) {
+			uint8_t *drow = c->data + (size_t)y * c->stride;
+			const uint8_t *r0 = c->tmp + (size_t)(y - 1) * c->stride;
+			const uint8_t *r1 = c->tmp + (size_t)y * c->stride;
+			const uint8_t *r2 = c->tmp + (size_t)(y + 1) * c->stride;
+			for (int x = 1; x < c->bw - 1; x++) {
+				size_t xo = (size_t)x * 4;
+				for (int ch = 0; ch < 3; ch++) {
+					uint32_t s = (uint32_t)r0[xo + ch] + r1[xo + ch] + r2[xo + ch];
+					drow[xo + ch] = (uint8_t)((s * 21845u) >> 16);
+				}
+			}
+		}
+		pthread_barrier_wait(&c->barrier);
+	}
+	return NULL;
+}
+
 static struct wlr_buffer *load_wallpaper_buffer(const char *raw_path, bool blur) {
 	if (!raw_path || !raw_path[0]) return NULL;
 	char path[512];
@@ -6055,28 +6159,30 @@ static struct wlr_buffer *load_wallpaper_buffer(const char *raw_path, bool blur)
 		uint8_t *tmp = malloc(pb->stride * (size_t)bh);
 		if (tmp && bw > 2 && bh > 2) {
 			memcpy(tmp, pb->data, pb->stride * (size_t)bh);
-			for (int pass = 0; pass < 6; pass++) {
-				for (int y = 0; y < bh; y++) {
-					uint8_t *drow = pb->data + (size_t)y * pb->stride;
-					uint8_t *trow = tmp + (size_t)y * pb->stride;
-					for (int x = 1; x < bw - 1; x++) {
-						for (int c = 0; c < 3; c++) {
-							trow[x * 4 + c] = (uint8_t)((drow[(x - 1) * 4 + c] + drow[x * 4 + c] + drow[(x + 1) * 4 + c]) / 3);
-						}
-					}
-				}
-				for (int y = 1; y < bh - 1; y++) {
-					uint8_t *drow = pb->data + (size_t)y * pb->stride;
-					const uint8_t *r0 = tmp + (size_t)(y - 1) * pb->stride;
-					const uint8_t *r1 = tmp + (size_t)y * pb->stride;
-					const uint8_t *r2 = tmp + (size_t)(y + 1) * pb->stride;
-					for (int x = 1; x < bw - 1; x++) {
-						for (int c = 0; c < 3; c++) {
-							drow[x * 4 + c] = (uint8_t)((r0[x * 4 + c] + r1[x * 4 + c] + r2[x * 4 + c]) / 3);
-						}
-					}
-				}
+			int bthreads = (bh >= 256) ? 4 : 1;
+			struct wm_blur_ctx bctx = {
+				.data = pb->data,
+				.tmp = tmp,
+				.bw = bw,
+				.bh = bh,
+				.stride = pb->stride,
+				.threads = bthreads,
+			};
+			pthread_barrier_init(&bctx.barrier, NULL, (unsigned)bthreads);
+			pthread_t btids[3];
+			struct wm_blur_arg bargs[4];
+			for (int ti = 0; ti < bthreads; ti++) {
+				bargs[ti].ctx = &bctx;
+				bargs[ti].tid = ti;
 			}
+			for (int ti = 1; ti < bthreads; ti++) {
+				pthread_create(&btids[ti - 1], NULL, wallpaper_blur_worker, &bargs[ti]);
+			}
+			wallpaper_blur_worker(&bargs[0]);
+			for (int ti = 1; ti < bthreads; ti++) {
+				pthread_join(btids[ti - 1], NULL);
+			}
+			pthread_barrier_destroy(&bctx.barrier);
 		}
 		free(tmp);
 	}
@@ -7277,13 +7383,20 @@ static void desktop_paste(struct wm_server *server) {
 		} else {
 			snprintf(cmd, sizeof(cmd), "cp -a -- '%s' '%s'", qsrc, qdst);
 		}
-		(void)!system(cmd);
+		struct wm_task *dt = calloc(1, sizeof(*dt));
+		if (dt) {
+			dt->type = TASK_DESKTOP_CMD;
+			dt->payload = strdup(cmd);
+			enqueue_worker_task(server, dt);
+		} else {
+			(void)!system(cmd);
+			desktop_rescan_and_render(server);
+		}
 	}
 	if (server->desktop_clip_cut) {
 		server->desktop_clip_count = 0;
 		server->desktop_clip_cut = false;
 	}
-	desktop_rescan_and_render(server);
 }
 
 static bool desktop_trash_path(const char *src_path) {
@@ -7364,8 +7477,15 @@ static void desktop_empty_trash(struct wm_server *server) {
 	}
 	desktop_shell_quote(tbase, qbase, sizeof(qbase));
 	snprintf(cmd, sizeof(cmd), "rm -rf -- '%s/files/'* '%s/files/'.[!.]* '%s/info/'* 2>/dev/null", qbase, qbase, qbase);
-	(void)!system(cmd);
-	desktop_rescan_and_render(server);
+	struct wm_task *dt = calloc(1, sizeof(*dt));
+	if (dt) {
+		dt->type = TASK_DESKTOP_CMD;
+		dt->payload = strdup(cmd);
+		enqueue_worker_task(server, dt);
+	} else {
+		(void)!system(cmd);
+		desktop_rescan_and_render(server);
+	}
 }
 
 static void desktop_delete_selected(struct wm_server *server) {
@@ -8365,7 +8485,7 @@ static void hide_screenshot_ui(struct wm_server *server) {
 		wlr_scene_node_raise_to_top(&server->warmth_tree->node);
 	}
 	wlr_cursor_set_xcursor(server->cursor, server->cursor_mgr, "default");
-	if (!any_output_fullscreen(server)) malloc_trim(0);
+	if (!any_output_fullscreen(server)) schedule_malloc_trim(server);
 }
 
 static void update_screenshot_ui(struct wm_server *server) {
@@ -19622,7 +19742,7 @@ static void xdg_toplevel_destroy(struct wl_listener *listener, void *data) {
 	free(toplevel);
 	if (was_min) tray_redraw_bars(server);
 	if (was_fs) sync_fullscreen_bar_nodes(server);
-	if (!any_output_fullscreen(server)) malloc_trim(0);
+	if (!any_output_fullscreen(server)) schedule_malloc_trim(server);
 }
 
 static void xdg_toplevel_request_move(
