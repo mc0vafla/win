@@ -17420,29 +17420,93 @@ static void move_focused_to_monitor(struct wm_server *server, int dir) {
 	struct wm_output *target = find_adjacent_output(server, cur, dir);
 	if (!target) return;
 	server->user_pointer_active = true;
-	struct wlr_box tb;
+	struct wlr_box tb, ob;
 	wlr_output_layout_get_box(server->output_layout, target->wlr_output, &tb);
+	effective_output_box(server, target, &ob);
 	t->output = target;
 	t->workspace = target->active_ws;
-	int nx = tb.x + TILING_GAP;
-	int ny = tb.y + TILING_GAP;
 	wlr_scene_subsurface_tree_set_clip(&t->content_tree->node, NULL);
 	if (!wl_list_empty(&t->content_tree->children)) {
 		struct wlr_scene_node *sn = wl_container_of(t->content_tree->children.next, sn, link);
 		wlr_scene_subsurface_tree_set_clip(sn, NULL);
 	}
 	update_toplevel_decorations(t);
-	if (!target->tiling_mode) {
-		nx = tb.x + (tb.width - t->frame_w) / 2;
-		ny = tb.y + (tb.height - t->frame_h) / 2;
+
+	int unscaled_fw = t->frame_w;
+	int unscaled_fh = t->frame_h;
+	if (server->overview_mode || unscaled_fw <= 0 || unscaled_fh <= 0) {
+		struct wlr_box geo = t->xdg_toplevel->base->geometry;
+		struct wlr_surface *surf = t->xdg_toplevel->base->surface;
+		int cw = geo.width > 0 ? geo.width : (surf && surf->current.width > 0 ? surf->current.width : 640);
+		int ch = geo.height > 0 ? geo.height : (surf && surf->current.height > 0 ? surf->current.height : 400);
+		int bpx, tbh;
+		effective_deco_insets(server, t, &bpx, &tbh);
+		unscaled_fw = cw + 2 * bpx;
+		unscaled_fh = ch + tbh + bpx;
 	}
-	wlr_scene_node_set_position(&t->scene_tree->node, nx, ny);
-	t->anim_x = nx;
-	t->anim_y = ny;
-	t->target_x = nx;
-	t->target_y = ny;
-	t->pre_tile_geo.x = nx;
-	t->pre_tile_geo.y = ny;
+	int fx = ob.x + (ob.width - unscaled_fw) / 2;
+	int fy = ob.y + (ob.height - unscaled_fh) / 2;
+	if (fx < ob.x) fx = ob.x;
+	if (fy < ob.y) fy = ob.y;
+	t->pre_tile_geo.x = fx;
+	t->pre_tile_geo.y = fy;
+
+	if (t->is_fullscreen) {
+		if (t->xdg_toplevel) wlr_xdg_toplevel_set_size(t->xdg_toplevel, tb.width, tb.height);
+		if (!server->overview_mode) {
+			if (!t->animating_pos) {
+				t->anim_x = t->scene_tree->node.x;
+				t->anim_y = t->scene_tree->node.y;
+				t->vel_x = 0.0;
+				t->vel_y = 0.0;
+			}
+			t->target_x = tb.x;
+			t->target_y = tb.y;
+			t->pos_anim_spec = server->cfg.anims.window_movement;
+			t->animating_pos = true;
+			start_anim_loop(server);
+		}
+	} else if (t->maximized) {
+		if (t->xdg_toplevel) wlr_xdg_toplevel_set_size(t->xdg_toplevel, ob.width, ob.height);
+		if (!server->overview_mode) {
+			if (!t->animating_pos) {
+				t->anim_x = t->scene_tree->node.x;
+				t->anim_y = t->scene_tree->node.y;
+				t->vel_x = 0.0;
+				t->vel_y = 0.0;
+			}
+			t->target_x = ob.x;
+			t->target_y = ob.y;
+			t->pos_anim_spec = server->cfg.anims.window_movement;
+			t->animating_pos = true;
+			start_anim_loop(server);
+		}
+	} else if (toplevel_is_tiled(t)) {
+		if (t->xdg_toplevel) {
+			wlr_xdg_toplevel_set_tiled(t->xdg_toplevel, WLR_EDGE_TOP | WLR_EDGE_BOTTOM | WLR_EDGE_LEFT | WLR_EDGE_RIGHT);
+			if (server->overview_mode) {
+				int tile_cw, tile_ch;
+				get_tile_content_size(t, target, &tile_cw, &tile_ch);
+				wlr_xdg_toplevel_set_size(t->xdg_toplevel, tile_cw, tile_ch);
+			}
+		}
+	} else {
+		if (t->xdg_toplevel) wlr_xdg_toplevel_set_tiled(t->xdg_toplevel, WLR_EDGE_NONE);
+		if (!server->overview_mode) {
+			if (!t->animating_pos) {
+				t->anim_x = t->scene_tree->node.x;
+				t->anim_y = t->scene_tree->node.y;
+				t->vel_x = 0.0;
+				t->vel_y = 0.0;
+			}
+			t->target_x = fx;
+			t->target_y = fy;
+			t->pos_anim_spec = server->cfg.anims.window_movement;
+			t->animating_pos = true;
+			start_anim_loop(server);
+		}
+	}
+
 	wlr_seat_pointer_notify_clear_focus(server->seat);
 	wlr_seat_pointer_notify_frame(server->seat);
 	wlr_cursor_warp(server->cursor, NULL, tb.x + tb.width / 2.0, tb.y + tb.height / 2.0);
