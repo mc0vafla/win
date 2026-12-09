@@ -13230,7 +13230,7 @@ static void render_lock_screen(struct wm_server *server) {
 					if (server->lock_verifying) {
 						snprintf(masked, sizeof(masked), "Verifying...");
 					} else if (plen == 0) {
-						snprintf(masked, sizeof(masked), "Password_");
+						snprintf(masked, sizeof(masked), "Password...");
 					} else if (server->lock_pw_show) {
 						snprintf(masked, sizeof(masked), "%.24s_", server->lock_pw_buf);
 					} else {
@@ -16950,6 +16950,8 @@ static void focus_monitor_direction(struct wm_server *server, int dir) {
 	struct wm_output *cur = current_cursor_output(server);
 	struct wm_output *target = find_adjacent_output(server, cur, dir);
 	if (!target) return;
+	wlr_seat_pointer_notify_clear_focus(server->seat);
+	wlr_seat_pointer_notify_frame(server->seat);
 	struct wlr_box tb;
 	wlr_output_layout_get_box(server->output_layout, target->wlr_output, &tb);
 	wlr_cursor_warp(server->cursor, NULL, tb.x + tb.width / 2.0, tb.y + tb.height / 2.0);
@@ -16967,6 +16969,7 @@ static void focus_monitor_direction(struct wm_server *server, int dir) {
 	}
 	process_cursor_motion(server, (uint32_t)monotonic_ms());
 	wlr_seat_pointer_notify_frame(server->seat);
+	wl_display_flush_clients(server->wl_display);
 }
 
 static void move_focused_to_monitor(struct wm_server *server, int dir) {
@@ -16998,12 +17001,15 @@ static void move_focused_to_monitor(struct wm_server *server, int dir) {
 	t->target_y = ny;
 	t->pre_tile_geo.x = nx;
 	t->pre_tile_geo.y = ny;
+	wlr_seat_pointer_notify_clear_focus(server->seat);
+	wlr_seat_pointer_notify_frame(server->seat);
 	wlr_cursor_warp(server->cursor, NULL, tb.x + tb.width / 2.0, tb.y + tb.height / 2.0);
 	focus_toplevel(t);
 	layout_tiling(server, t);
 	if (server->overview_mode) layout_overview(server);
 	process_cursor_motion(server, (uint32_t)monotonic_ms());
 	wlr_seat_pointer_notify_frame(server->seat);
+	wl_display_flush_clients(server->wl_display);
 }
 
 static void toggle_col_width_full(struct wm_server *server) {
