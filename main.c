@@ -9132,6 +9132,17 @@ static int resize_timer_cb(void *data) {
 	return 0;
 }
 
+static int64_t monotonic_ms(void);
+static struct wm_toplevel *desktop_toplevel_at(
+	struct wm_server *server,
+	double lx,
+	double ly,
+	struct wlr_surface **surface,
+	double *sx,
+	double *sy
+);
+static void sync_pointer_to_focused(struct wm_server *server, struct wm_toplevel *focused);
+
 static void focus_toplevel_ex(struct wm_toplevel *toplevel, bool scroll_tiling) {
 	if (toplevel == NULL) return;
 	struct wm_server *server = toplevel->server;
@@ -9241,10 +9252,36 @@ static void focus_toplevel_ex(struct wm_toplevel *toplevel, bool scroll_tiling) 
 			&keyboard->modifiers
 		);
 	}
+	sync_pointer_to_focused(server, toplevel);
 }
 
 static void focus_toplevel(struct wm_toplevel *toplevel) {
 	focus_toplevel_ex(toplevel, true);
+}
+
+static void sync_pointer_to_focused(struct wm_server *server, struct wm_toplevel *focused) {
+	if (!server || !server->seat || !server->cursor) return;
+	if (server->overview_mode || server->switcher_active || server->lock_active ||
+	    server->cursor_mode != CURSOR_PASSTHROUGH || server->desktop_dragging || server->desktop_rubber_banding) {
+		return;
+	}
+	double hsx = 0.0, hsy = 0.0;
+	struct wlr_surface *hit_surf = NULL;
+	struct wm_toplevel *hit_tl = desktop_toplevel_at(
+		server, server->cursor->x, server->cursor->y, &hit_surf, &hsx, &hsy);
+	if (focused && hit_tl == focused && hit_surf) {
+		if (server->seat->pointer_state.focused_surface != hit_surf) {
+			wlr_seat_pointer_notify_enter(server->seat, hit_surf, hsx, hsy);
+			wlr_seat_pointer_notify_motion(server->seat, (uint32_t)monotonic_ms(), hsx, hsy);
+			wlr_seat_pointer_notify_frame(server->seat);
+			wl_display_flush_clients(server->wl_display);
+		}
+	} else if (server->seat->pointer_state.focused_surface != NULL) {
+		wlr_seat_pointer_notify_clear_focus(server->seat);
+		wlr_seat_pointer_notify_frame(server->seat);
+		wl_display_flush_clients(server->wl_display);
+	}
+	server->last_hover_toplevel = hit_tl;
 }
 
 static void clear_window_focus(struct wm_server *server) {
@@ -9257,6 +9294,9 @@ static void clear_window_focus(struct wm_server *server) {
 		}
 	}
 	wlr_seat_keyboard_notify_clear_focus(server->seat);
+	wlr_seat_pointer_notify_clear_focus(server->seat);
+	wlr_seat_pointer_notify_frame(server->seat);
+	wl_display_flush_clients(server->wl_display);
 }
 
 static struct wm_toplevel *find_prev_in_strip(struct wm_toplevel *t);
@@ -9544,6 +9584,7 @@ static void close_toplevel_animated(struct wm_toplevel *t) {
 	}
 	layout_tiling(server, prev_t);
 	if (server->overview_mode) layout_overview(server);
+	sync_pointer_to_focused(server, prev_t ? prev_t : focused_wm_toplevel(server));
 	if (t->xdg_toplevel) wlr_xdg_toplevel_send_close(t->xdg_toplevel);
 	wl_display_flush_clients(server->wl_display);
 }
@@ -13230,7 +13271,7 @@ static void render_lock_screen(struct wm_server *server) {
 					if (server->lock_verifying) {
 						snprintf(masked, sizeof(masked), "Verifying...");
 					} else if (plen == 0) {
-						snprintf(masked, sizeof(masked), "Password...");
+						snprintf(masked, sizeof(masked), "Password_");
 					} else if (server->lock_pw_show) {
 						snprintf(masked, sizeof(masked), "%.24s_", server->lock_pw_buf);
 					} else {
@@ -18855,7 +18896,9 @@ static void xdg_toplevel_unmap(struct wl_listener *listener, void *data) {
 			focus_toplevel(prev_strip);
 		}
 	}
-	layout_tiling(server, focused_wm_toplevel(server));
+	struct wm_toplevel *next_f = focused_wm_toplevel(server);
+	layout_tiling(server, next_f);
+	sync_pointer_to_focused(server, next_f);
 }
 
 static void xdg_toplevel_commit(struct wl_listener *listener, void *data) {
