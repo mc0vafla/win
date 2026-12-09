@@ -387,6 +387,8 @@ struct wm_server {
 	struct wlr_scene_rect *resize_borders[4];
 	struct wl_event_source *resize_timer;
 	bool resize_timer_armed;
+	struct wl_event_source *post_resize_timer;
+	struct wm_toplevel *post_resize_toplevel;
 	bool resize_pending;
 	int pending_resize_w;
 	int pending_resize_h;
@@ -958,6 +960,31 @@ static struct wlr_buffer *wrap_raw_pixels(struct wm_raw_pixels *rp) {
 	rp->data = NULL;
 	return &buf->base;
 }
+
+#ifdef HAVE_PANGO
+static struct wlr_buffer *wlr_buffer_from_cairo(cairo_surface_t *surf) {
+	if (!surf) return NULL;
+	cairo_surface_flush(surf);
+	int w = cairo_image_surface_get_width(surf);
+	int h = cairo_image_surface_get_height(surf);
+	int stride = cairo_image_surface_get_stride(surf);
+	const uint8_t *src = cairo_image_surface_get_data(surf);
+	if (w <= 0 || h <= 0 || stride <= 0 || !src) return NULL;
+	uint8_t *raw = malloc((size_t)h * (size_t)stride);
+	if (!raw) return NULL;
+	memcpy(raw, src, (size_t)h * (size_t)stride);
+	struct wm_raw_pixels rp = { raw, w, h, (size_t)stride };
+	return wrap_raw_pixels(&rp);
+}
+
+static PangoFontDescription *wm_pango_font_px(double px, bool bold) {
+	PangoFontDescription *desc = pango_font_description_new();
+	pango_font_description_set_family(desc, "Departure Mono, DepartureMono Nerd Font, Noto Color Emoji, emoji, Monospace");
+	if (bold) pango_font_description_set_weight(desc, PANGO_WEIGHT_BOLD);
+	pango_font_description_set_absolute_size(desc, px * PANGO_SCALE);
+	return desc;
+}
+#endif
 
 static char *trim_str(char *s) {
 	while (*s && isspace((unsigned char)*s)) s++;
@@ -4034,8 +4061,11 @@ static void clip_toplevel_to_output(struct wm_toplevel *t, struct wm_output *out
 			wlr_scene_rect_set_size(t->border_bottom, top_r - top_l, bpx);
 		}
 
+		int cx[4] = {0, fw - r, 0, fw - r};
+		int cy[4] = {0, 0, fh - r, fh - r};
 		for (int i = 0; i < 4; i++) {
 			if (t->border_corners[i]) {
+				wlr_scene_node_set_position(&t->border_corners[i]->node, cx[i], cy[i]);
 				bool cx_ok = (i == 0 || i == 2)
 					? (tx >= out_box->x && tx + r <= out_box->x + out_box->width)
 					: (tx + fw <= out_box->x + out_box->width && tx + fw - r >= out_box->x);
@@ -4308,9 +4338,8 @@ static struct wlr_buffer *render_bar_buffer(struct wm_server *server, struct wm_
 	if (vol >= 0) snprintf(vol_txt, sizeof(vol_txt), "%d%%", vol);
 	else snprintf(vol_txt, sizeof(vol_txt), "--%%");
 
-	uint32_t fg = 0xFFE6E4E0;
-
 #ifndef HAVE_PANGO
+	uint32_t fg = 0xFFE6E4E0;
 	fb_draw_text(px, w, w, h, 18, 4, 2, fg, ram_txt);
 	char center_txt[32];
 	snprintf(center_txt, sizeof(center_txt), "%s  %s", time_str, layout_code);
@@ -4329,12 +4358,14 @@ static struct wlr_buffer *render_bar_buffer(struct wm_server *server, struct wm_
 	cairo_surface_t *surf = cairo_image_surface_create_for_data(raw, CAIRO_FORMAT_ARGB32, w, h, (int)stride);
 	cairo_t *cr = cairo_create(surf);
 	PangoLayout *layout = pango_cairo_create_layout(cr);
-	PangoFontDescription *desc = pango_font_description_from_string("Monospace 9");
+	PangoFontDescription *desc = wm_pango_font_px(15.5, false);
 	pango_layout_set_font_description(layout, desc);
 	cairo_set_source_rgba(cr, 0.90, 0.89, 0.88, 1.0);
 
 	pango_layout_set_text(layout, ram_txt, -1);
-	cairo_move_to(cr, 18, 4);
+	int rw = 0, rh = 0;
+	pango_layout_get_pixel_size(layout, &rw, &rh);
+	cairo_move_to(cr, 18, (h - rh) / 2);
 	pango_cairo_show_layout(cr, layout);
 
 	char center_txt[32];
@@ -4342,7 +4373,7 @@ static struct wlr_buffer *render_bar_buffer(struct wm_server *server, struct wm_
 	pango_layout_set_text(layout, center_txt, -1);
 	int cw = 0, ch = 0;
 	pango_layout_get_pixel_size(layout, &cw, &ch);
-	cairo_move_to(cr, (w - cw) / 2 + BAR_CENTER_OFFSET, 4);
+	cairo_move_to(cr, (w - cw) / 2 + BAR_CENTER_OFFSET, (h - ch) / 2);
 	pango_cairo_show_layout(cr, layout);
 
 	int min_count = 0;
@@ -4355,7 +4386,7 @@ static struct wlr_buffer *render_bar_buffer(struct wm_server *server, struct wm_
 	pango_layout_set_text(layout, vol_txt, -1);
 	int vw = 0, vh = 0;
 	pango_layout_get_pixel_size(layout, &vw, &vh);
-	cairo_move_to(cr, w - tray_w - vw - 18, 4);
+	cairo_move_to(cr, w - tray_w - vw - 18, (h - vh) / 2);
 	pango_cairo_show_layout(cr, layout);
 
 	pango_font_description_free(desc);
@@ -5753,20 +5784,26 @@ static struct wlr_buffer *render_launcher_canvas(
 	cairo_surface_t *surf = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, w, h);
 	cairo_t *cr = cairo_create(surf);
 
-	cairo_set_source_rgba(cr, 0.09, 0.09, 0.10, 0.95);
-	cairo_rectangle(cr, 0, 0, w, h);
-	cairo_fill(cr);
-	cairo_set_source_rgba(cr, 0.42, 0.42, 0.45, 0.95);
+	double r_ln = server->cfg.corner_radius > 0 ? (double)server->cfg.corner_radius : 8.0;
+	if (r_ln > 12.0) r_ln = 12.0;
+	cairo_new_sub_path(cr);
+	cairo_arc(cr, w - r_ln - 0.5, r_ln + 0.5, r_ln, -M_PI / 2.0, 0.0);
+	cairo_arc(cr, w - r_ln - 0.5, h - r_ln - 0.5, r_ln, 0.0, M_PI / 2.0);
+	cairo_arc(cr, r_ln + 0.5, h - r_ln - 0.5, r_ln, M_PI / 2.0, M_PI);
+	cairo_arc(cr, r_ln + 0.5, r_ln + 0.5, r_ln, M_PI, 3.0 * M_PI / 2.0);
+	cairo_close_path(cr);
+	cairo_set_source_rgba(cr, server->cfg.canvas_color[0], server->cfg.canvas_color[1], server->cfg.canvas_color[2], 0.96);
+	cairo_fill_preserve(cr);
+	cairo_set_source_rgba(cr, server->cfg.accent_color[0], server->cfg.accent_color[1], server->cfg.accent_color[2], 0.84);
 	cairo_set_line_width(cr, 1.0);
-	cairo_rectangle(cr, 0.5, 0.5, w - 1.0, h - 1.0);
 	cairo_stroke(cr);
 
-	cairo_set_source_rgba(cr, 0.14, 0.15, 0.17, 1.0);
+	cairo_set_source_rgba(cr, 0.16, 0.15, 0.13, 1.0);
 	cairo_rectangle(cr, 12, 12, w - 24, 34);
 	cairo_fill(cr);
 
 	PangoLayout *layout = pango_cairo_create_layout(cr);
-	PangoFontDescription *desc = pango_font_description_from_string("Sans 11");
+	PangoFontDescription *desc = wm_pango_font_px(18.0, false);
 	pango_layout_set_font_description(layout, desc);
 
 	char search_txt[160];
@@ -6310,7 +6347,7 @@ static struct wlr_buffer *render_desktop_item_buf(
 			}
 			ext[elen < 5 ? elen : 5] = '\0';
 			PangoLayout *el = pango_cairo_create_layout(cr);
-			PangoFontDescription *ed = pango_font_description_from_string("Sans Bold 7");
+			PangoFontDescription *ed = wm_pango_font_px(12.5, true);
 			pango_layout_set_font_description(el, ed);
 			pango_layout_set_text(el, ext, -1);
 			int ew = 0, eh = 0;
@@ -6327,7 +6364,7 @@ static struct wlr_buffer *render_desktop_item_buf(
 	}
 
 	PangoLayout *layout = pango_cairo_create_layout(cr);
-	PangoFontDescription *desc = pango_font_description_from_string("Sans 11.5");
+	PangoFontDescription *desc = wm_pango_font_px(17.0, false);
 	pango_layout_set_font_description(layout, desc);
 	pango_layout_set_width(layout, (cell_w - 8) * PANGO_SCALE);
 	pango_layout_set_wrap(layout, PANGO_WRAP_WORD_CHAR);
@@ -7371,16 +7408,22 @@ static void render_desktop_menu_ui(struct wm_server *server) {
 #ifdef HAVE_PANGO
 	cairo_surface_t *surf = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, w, h);
 	cairo_t *cr = cairo_create(surf);
-	cairo_set_source_rgba(cr, 0.11, 0.11, 0.13, 0.96);
-	cairo_rectangle(cr, 0, 0, w, h);
-	cairo_fill(cr);
-	cairo_set_source_rgba(cr, 0.35, 0.36, 0.40, 0.95);
+	double r_dm = server->cfg.corner_radius > 0 ? (double)server->cfg.corner_radius : 8.0;
+	if (r_dm > 12.0) r_dm = 12.0;
+	cairo_new_sub_path(cr);
+	cairo_arc(cr, w - r_dm - 0.5, r_dm + 0.5, r_dm, -M_PI / 2.0, 0.0);
+	cairo_arc(cr, w - r_dm - 0.5, h - r_dm - 0.5, r_dm, 0.0, M_PI / 2.0);
+	cairo_arc(cr, r_dm + 0.5, h - r_dm - 0.5, r_dm, M_PI / 2.0, M_PI);
+	cairo_arc(cr, r_dm + 0.5, r_dm + 0.5, r_dm, M_PI, 3.0 * M_PI / 2.0);
+	cairo_close_path(cr);
+	cairo_set_source_rgba(cr, server->cfg.canvas_color[0], server->cfg.canvas_color[1], server->cfg.canvas_color[2], 0.96);
+	cairo_fill_preserve(cr);
+	cairo_set_source_rgba(cr, server->cfg.accent_color[0], server->cfg.accent_color[1], server->cfg.accent_color[2], 0.84);
 	cairo_set_line_width(cr, 1.0);
-	cairo_rectangle(cr, 0.5, 0.5, w - 1, h - 1);
 	cairo_stroke(cr);
 
 	PangoLayout *layout = pango_cairo_create_layout(cr);
-	PangoFontDescription *desc = pango_font_description_from_string("Sans 10");
+	PangoFontDescription *desc = wm_pango_font_px(16.5, false);
 	pango_layout_set_font_description(layout, desc);
 	for (int i = 0; i < server->desktop_menu_count; i++) {
 		int ry = 6 + i * 28;
@@ -7539,15 +7582,21 @@ static void render_desktop_rename_ui(struct wm_server *server) {
 #ifdef HAVE_PANGO
 	cairo_surface_t *surf = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, w, h);
 	cairo_t *cr = cairo_create(surf);
-	cairo_set_source_rgba(cr, 0.12, 0.13, 0.15, 0.98);
-	cairo_rectangle(cr, 0, 0, w, h);
-	cairo_fill(cr);
-	cairo_set_source_rgba(cr, server->cfg.accent_color[0], server->cfg.accent_color[1], server->cfg.accent_color[2], 0.95);
-	cairo_set_line_width(cr, 1.5);
-	cairo_rectangle(cr, 0.75, 0.75, w - 1.5, h - 1.5);
+	double r_dr = server->cfg.corner_radius > 0 ? (double)server->cfg.corner_radius : 8.0;
+	if (r_dr > 10.0) r_dr = 10.0;
+	cairo_new_sub_path(cr);
+	cairo_arc(cr, w - r_dr - 0.5, r_dr + 0.5, r_dr, -M_PI / 2.0, 0.0);
+	cairo_arc(cr, w - r_dr - 0.5, h - r_dr - 0.5, r_dr, 0.0, M_PI / 2.0);
+	cairo_arc(cr, r_dr + 0.5, h - r_dr - 0.5, r_dr, M_PI / 2.0, M_PI);
+	cairo_arc(cr, r_dr + 0.5, r_dr + 0.5, r_dr, M_PI, 3.0 * M_PI / 2.0);
+	cairo_close_path(cr);
+	cairo_set_source_rgba(cr, server->cfg.canvas_color[0], server->cfg.canvas_color[1], server->cfg.canvas_color[2], 0.96);
+	cairo_fill_preserve(cr);
+	cairo_set_source_rgba(cr, server->cfg.accent_color[0], server->cfg.accent_color[1], server->cfg.accent_color[2], 0.84);
+	cairo_set_line_width(cr, 1.0);
 	cairo_stroke(cr);
 	PangoLayout *layout = pango_cairo_create_layout(cr);
-	PangoFontDescription *desc = pango_font_description_from_string("Sans 10");
+	PangoFontDescription *desc = wm_pango_font_px(16.5, false);
 	pango_layout_set_font_description(layout, desc);
 	pango_layout_set_text(layout, txt, -1);
 	if (server->desktop_rename_sel_all && txt[0]) {
@@ -7954,15 +8003,46 @@ static void scale_buffer_iter(
 		    geo.width > 0 && geo.height > 0) {
 			int sw_s = ss->surface->current.width;
 			int sh_s = ss->surface->current.height;
+			int cw_use = geo.width > 0 ? geo.width : sw_s;
+			int ch_use = geo.height > 0 ? geo.height : sh_s;
+			if (sw_s > 0 && geo.x >= 0 && geo.x < sw_s && cw_use > sw_s - geo.x) cw_use = sw_s - geo.x;
+			if (sh_s > 0 && geo.y >= 0 && geo.y < sh_s && ch_use > sh_s - geo.y) ch_use = sh_s - geo.y;
+			if (cw_use < 1) cw_use = 1;
+			if (ch_use < 1) ch_use = 1;
+			if (t->server && t->server->overview_mode &&
+			    toplevel_is_tiled(t) && !t->is_fullscreen && !t->maximized) {
+				struct wm_output *tout = output_for_toplevel(t);
+				if (tout) {
+					int tile_cw = 0, tile_ch = 0;
+					get_tile_content_size(t, tout, &tile_cw, &tile_ch);
+					if (tile_cw > 0 && cw_use > tile_cw) cw_use = tile_cw;
+					if (tile_ch > 0 && ch_use > tile_ch) ch_use = tile_ch;
+				}
+			}
 			int buf_w = buffer->buffer ? buffer->buffer->width : 0;
 			int buf_h = buffer->buffer ? buffer->buffer->height : 0;
-			if (sw_s > 0 && sh_s > 0 && buf_w > 0 && buf_h > 0) {
+			if (geo.x <= 0 && geo.y <= 0 && cw_use >= sw_s && ch_use >= sh_s && !ss->surface->current.viewport.has_src) {
+				if (buffer->src_box.width > 0 || buffer->src_box.height > 0) {
+					wlr_scene_buffer_set_source_box(buffer, NULL);
+				}
+			} else if (ss->surface->current.viewport.has_src && sw_s > 0 && sh_s > 0) {
+				struct wlr_fbox vsrc = ss->surface->current.viewport.src;
+				double vx_scale = vsrc.width / (double)sw_s;
+				double vy_scale = vsrc.height / (double)sh_s;
+				struct wlr_fbox crop = {
+					.x = vsrc.x + (geo.x >= 0 ? (double)geo.x : 0.0) * vx_scale,
+					.y = vsrc.y + (geo.y >= 0 ? (double)geo.y : 0.0) * vy_scale,
+					.width = (double)cw_use * vx_scale,
+					.height = (double)ch_use * vy_scale
+				};
+				wlr_scene_buffer_set_source_box(buffer, &crop);
+			} else if (sw_s > 0 && sh_s > 0 && buf_w > 0 && buf_h > 0) {
 				double sx_scale = (double)buf_w / (double)sw_s;
 				double sy_scale = (double)buf_h / (double)sh_s;
 				double cx = (geo.x >= 0 ? (double)geo.x : 0.0) * sx_scale;
 				double cy = (geo.y >= 0 ? (double)geo.y : 0.0) * sy_scale;
-				double cw_c = (double)geo.width * sx_scale;
-				double ch_c = (double)geo.height * sy_scale;
+				double cw_c = (double)cw_use * sx_scale;
+				double ch_c = (double)ch_use * sy_scale;
 				if (cx >= buf_w) cx = 0.0;
 				if (cy >= buf_h) cy = 0.0;
 				if (cx + cw_c > buf_w) cw_c = buf_w - cx;
@@ -7976,8 +8056,8 @@ static void scale_buffer_iter(
 			} else {
 				wlr_scene_buffer_set_source_box(buffer, NULL);
 			}
-			int dw = (int)llround(geo.width * sc);
-			int dh = (int)llround(geo.height * sc);
+			int dw = (int)llround(cw_use * sc);
+			int dh = (int)llround(ch_use * sc);
 			if (dw < 1) dw = 1;
 			if (dh < 1) dh = 1;
 			if (buffer->dst_width != dw || buffer->dst_height != dh) {
@@ -8001,8 +8081,33 @@ static void scale_buffer_iter(
 			bh = buffer->buffer->height;
 		}
 		if (bw > 0.0 && bh > 0.0) {
-			int dw = (int)llround(bw * sc);
-			int dh = (int)llround(bh * sc);
+			double vis_bw = bw, vis_bh = bh;
+			if (sub && t && t->server && t->server->overview_mode && toplevel_is_tiled(t) && !t->is_fullscreen && !t->maximized) {
+				struct wm_output *tout = output_for_toplevel(t);
+				if (tout) {
+					int tile_cw = 0, tile_ch = 0;
+					get_tile_content_size(t, tout, &tile_cw, &tile_ch);
+					bool resizing_this = (t == t->server->grabbed_toplevel && t->server->cursor_mode == CURSOR_RESIZE);
+					int ox = (t->xdg_toplevel && t->xdg_toplevel->base && sub->parent == t->xdg_toplevel->base->surface) ? geo.x : 0;
+					int oy = (t->xdg_toplevel && t->xdg_toplevel->base && sub->parent == t->xdg_toplevel->base->surface) ? geo.y : 0;
+					int rx = sub->current.x - ox;
+					int ry = sub->current.y - oy;
+					if (!resizing_this && tile_cw > 0 && rx + vis_bw > tile_cw) vis_bw = tile_cw - rx;
+					if (tile_ch > 0 && ry + vis_bh > tile_ch) vis_bh = tile_ch - ry;
+					if (vis_bw < 1.0) vis_bw = 1.0;
+					if (vis_bh < 1.0) vis_bh = 1.0;
+				}
+			}
+			if ((vis_bw < bw || vis_bh < bh) && buffer->buffer && bw > 0.0 && bh > 0.0) {
+				double sx_s = (double)buffer->buffer->width / bw;
+				double sy_s = (double)buffer->buffer->height / bh;
+				struct wlr_fbox scrop = { .x = 0.0, .y = 0.0, .width = vis_bw * sx_s, .height = vis_bh * sy_s };
+				wlr_scene_buffer_set_source_box(buffer, &scrop);
+			} else if (buffer->src_box.width > 0 || buffer->src_box.height > 0) {
+				wlr_scene_buffer_set_source_box(buffer, NULL);
+			}
+			int dw = (int)llround(vis_bw * sc);
+			int dh = (int)llround(vis_bh * sc);
 			if (dw < 1) dw = 1;
 			if (dh < 1) dh = 1;
 			if (buffer->dst_width != dw || buffer->dst_height != dh) {
@@ -9119,7 +9224,7 @@ static void flush_pending_resize(struct wm_server *server) {
 	}
 	server->last_sent_w = server->pending_resize_w;
 	server->last_sent_h = server->pending_resize_h;
-	if (toplevel_is_tiled(server->grabbed_toplevel)) {
+	if (!server->overview_mode && toplevel_is_tiled(server->grabbed_toplevel)) {
 		server->grabbed_toplevel->tile_width = server->last_sent_w;
 	}
 
@@ -9135,6 +9240,32 @@ static int resize_timer_cb(void *data) {
 	struct wm_server *server = data;
 	server->resize_timer_armed = false;
 	if (server->cursor_mode == CURSOR_RESIZE) flush_pending_resize(server);
+	return 0;
+}
+
+static void send_offws_frame_done_iter(struct wlr_surface *surface, int sx, int sy, void *data);
+
+static int post_resize_timer_cb(void *data) {
+	struct wm_server *server = data;
+	struct wm_toplevel *t = server->post_resize_toplevel;
+	server->post_resize_toplevel = NULL;
+	if (!t || t->closing || !t->xdg_toplevel || !t->xdg_toplevel->base) return 0;
+	wlr_xdg_surface_schedule_configure(t->xdg_toplevel->base);
+	if (t->xdg_toplevel->base->surface) {
+		struct timespec ts;
+		clock_gettime(CLOCK_MONOTONIC, &ts);
+		wlr_surface_for_each_surface(t->xdg_toplevel->base->surface, send_offws_frame_done_iter, &ts);
+	}
+	wl_display_flush_clients(server->wl_display);
+	if (server->overview_mode) {
+		double sc = (t->ov_win_scale > 0.05) ? t->ov_win_scale : 0.44;
+		apply_overview_scale(t, sc);
+		layout_overview(server);
+	} else if (toplevel_is_tiled(t)) {
+		layout_tiling(server, t);
+	}
+	struct wm_output *out = output_for_toplevel(t);
+	if (out && out->wlr_output) wlr_output_schedule_frame(out->wlr_output);
 	return 0;
 }
 
@@ -9194,6 +9325,10 @@ static void focus_toplevel_ex(struct wm_toplevel *toplevel, bool scroll_tiling) 
 			}
 		}
 		wlr_scene_node_raise_to_top(&toplevel->scene_tree->node);
+		if (server->grabbed_toplevel && server->cursor_mode == CURSOR_MOVE && server->grabbed_toplevel->scene_tree) {
+			wlr_scene_node_raise_to_top(&server->grabbed_toplevel->scene_tree->node);
+			raise_overlays(server);
+		}
 		if (scroll_tiling && toplevel_is_tiled(toplevel)) layout_tiling(server, toplevel);
 		sync_pointer_to_focused(server, toplevel);
 		return;
@@ -9223,6 +9358,9 @@ static void focus_toplevel_ex(struct wm_toplevel *toplevel, bool scroll_tiling) 
 	}
 
 	wlr_scene_node_raise_to_top(&toplevel->scene_tree->node);
+	if (server->grabbed_toplevel && server->cursor_mode == CURSOR_MOVE && server->grabbed_toplevel->scene_tree) {
+		wlr_scene_node_raise_to_top(&server->grabbed_toplevel->scene_tree->node);
+	}
 	raise_overlays(server);
 	if (server->show_desktop_active) {
 		server->show_desktop_active = false;
@@ -9987,7 +10125,8 @@ static void layout_overview(struct wm_server *server) {
 					if (t->minimized || t->closing || output_for_toplevel(t) != cur_wm_out || t->workspace != ws) continue;
 					struct wlr_box geo = t->xdg_toplevel->base->geometry;
 					int full_w = geo.width > 0 ? geo.width : 640;
-					if (!t->force_floating && !t->is_fullscreen && !t->maximized && t->tile_width > 0) {
+					if (!(t == server->grabbed_toplevel && server->cursor_mode == CURSOR_RESIZE) &&
+					    !t->force_floating && !t->is_fullscreen && !t->maximized) {
 						int tile_cw, tile_ch;
 						get_tile_content_size(t, cur_wm_out, &tile_cw, &tile_ch);
 						full_w = tile_cw;
@@ -10006,7 +10145,8 @@ static void layout_overview(struct wm_server *server) {
 					if (t->minimized || t->closing || output_for_toplevel(t) != cur_wm_out || t->workspace != ws) continue;
 					struct wlr_box geo = t->xdg_toplevel->base->geometry;
 					int full_w = geo.width > 0 ? geo.width : 640;
-					if (!t->force_floating && !t->is_fullscreen && !t->maximized && t->tile_width > 0) {
+					if (!(t == server->grabbed_toplevel && server->cursor_mode == CURSOR_RESIZE) &&
+					    !t->force_floating && !t->is_fullscreen && !t->maximized) {
 						int tile_cw, tile_ch;
 						get_tile_content_size(t, cur_wm_out, &tile_cw, &tile_ch);
 						full_w = tile_cw;
@@ -10027,13 +10167,20 @@ static void layout_overview(struct wm_server *server) {
 				struct wlr_box geo = t->xdg_toplevel->base->geometry;
 				int def_w = ov_tiling ? ((out_box.width - 3 * TILING_GAP) / 2 - 2 * TILING_ACTIVE_BORDER_PX) : 640;
 				int def_h = ov_tiling ? (out_box.height - 2 * TILING_GAP - 2 * TILING_ACTIVE_BORDER_PX) : 400;
-				int full_w = geo.width > 0 ? geo.width : def_w;
-				int full_h = geo.height > 0 ? geo.height : def_h;
-				if (ov_tiling && !t->force_floating && !t->is_fullscreen && !t->maximized && t->tile_width > 0) {
+				struct wlr_surface *surf = t->xdg_toplevel->base->surface;
+				int surf_w = surf ? surf->current.width : 0;
+				int surf_h = surf ? surf->current.height : 0;
+				int full_w = geo.width > 0 ? geo.width : (surf_w > 0 ? surf_w : def_w);
+				int full_h = geo.height > 0 ? geo.height : (surf_h > 0 ? surf_h : def_h);
+				if (surf_w > 0 && geo.x >= 0 && geo.x < surf_w && full_w > surf_w - geo.x) full_w = surf_w - geo.x;
+				if (surf_h > 0 && geo.y >= 0 && geo.y < surf_h && full_h > surf_h - geo.y) full_h = surf_h - geo.y;
+				if (full_w < 1) full_w = 1;
+				if (full_h < 1) full_h = 1;
+				if (ov_tiling && !t->force_floating && !t->is_fullscreen && !t->maximized) {
 					int tile_cw, tile_ch;
 					get_tile_content_size(t, cur_wm_out, &tile_cw, &tile_ch);
-					full_w = tile_cw;
-					full_h = tile_ch;
+					if (full_w > tile_cw) full_w = tile_cw;
+					if (full_h > tile_ch) full_h = tile_ch;
 				}
 
 				double ws_sc = ov_tiling ? row_scale : scale;
@@ -10111,6 +10258,8 @@ static void layout_overview(struct wm_server *server) {
 					t->pos_anim_spec = server->cfg.anims.overview_open_close;
 					if (abs(t->scene_tree->node.x - tx) > 1 || abs(t->scene_tree->node.y - ty) > 1) {
 						t->animating_pos = true;
+					} else if (!t->animating_pos && (t->scene_tree->node.x != tx || t->scene_tree->node.y != ty)) {
+						wlr_scene_node_set_position(&t->scene_tree->node, tx, ty);
 					}
 				}
 				cur_x += sw + gap_s;
@@ -10641,22 +10790,69 @@ static void reset_cursor_mode(struct wm_server *server) {
 		}
 	}
 	if (server->cursor_mode == CURSOR_RESIZE && server->grabbed_toplevel != NULL) {
+		struct wm_toplevel *resized = server->grabbed_toplevel;
 		flush_pending_resize(server);
-		if (toplevel_is_tiled(server->grabbed_toplevel)) {
-			server->grabbed_toplevel->tile_width = server->last_sent_w;
-			if (server->overview_mode) layout_overview(server);
-			else layout_tiling(server, server->grabbed_toplevel);
+		wlr_xdg_toplevel_set_resizing(resized->xdg_toplevel, false);
+		if (server->post_resize_timer) {
+			server->post_resize_toplevel = resized;
+			wl_event_source_timer_update(server->post_resize_timer, 80);
 		}
-		wlr_xdg_toplevel_set_resizing(server->grabbed_toplevel->xdg_toplevel, false);
 		wlr_scene_node_set_enabled(&server->resize_outline->node, false);
 		if (server->resize_timer_armed) {
 			wl_event_source_timer_update(server->resize_timer, 0);
 			server->resize_timer_armed = false;
 		}
+		bool was_tiled = toplevel_is_tiled(resized);
+		if (was_tiled) {
+			resized->tile_width = server->last_sent_w;
+		} else if (server->overview_mode) {
+			struct wm_output *out = output_for_toplevel(resized);
+			double sc = (resized->ov_win_scale > 0.05) ? resized->ov_win_scale : ((out && out->ov_scale > 0.05) ? out->ov_scale : 0.44);
+			if (server->resize_edges & WLR_EDGE_LEFT) {
+				wlr_scene_node_set_position(&resized->scene_tree->node,
+					server->resize_anchor_right - (int)llround(server->last_sent_w * sc),
+					resized->scene_tree->node.y);
+			}
+			if (server->resize_edges & WLR_EDGE_TOP) {
+				wlr_scene_node_set_position(&resized->scene_tree->node,
+					resized->scene_tree->node.x,
+					server->resize_anchor_bottom - (int)llround(server->last_sent_h * sc));
+			}
+			resized->pre_tile_geo.width = server->last_sent_w;
+			resized->pre_tile_geo.height = server->last_sent_h;
+			if (out && out->ov_scale > 0.05) {
+				struct wlr_box out_box;
+				effective_output_box(server, out, &out_box);
+				int stride = out->ov_ws_h + out->ov_ws_gap;
+				int wy = out->ov_start_y + resized->workspace * stride;
+				resized->pre_tile_geo.x = out_box.x + (int)llround((resized->scene_tree->node.x - out->ov_start_x) / out->ov_scale);
+				resized->pre_tile_geo.y = out_box.y + (int)llround((resized->scene_tree->node.y - wy) / out->ov_scale);
+			}
+			resized->has_pre_tile_geo = true;
+		} else {
+			int bpx, tbh;
+			effective_deco_insets(server, resized, &bpx, &tbh);
+			if (server->resize_edges & WLR_EDGE_LEFT) {
+				wlr_scene_node_set_position(&resized->scene_tree->node,
+					server->resize_anchor_right - server->last_sent_w - bpx,
+					resized->scene_tree->node.y);
+			}
+			if (server->resize_edges & WLR_EDGE_TOP) {
+				wlr_scene_node_set_position(&resized->scene_tree->node,
+					resized->scene_tree->node.x,
+					server->resize_anchor_bottom - server->last_sent_h - tbh);
+			}
+		}
+		server->cursor_mode = CURSOR_PASSTHROUGH;
+		server->grabbed_toplevel = NULL;
+		server->resize_pending = false;
+		if (server->overview_mode) layout_overview(server);
+		else if (was_tiled) layout_tiling(server, resized);
+	} else {
+		server->cursor_mode = CURSOR_PASSTHROUGH;
+		server->grabbed_toplevel = NULL;
+		server->resize_pending = false;
 	}
-	server->cursor_mode = CURSOR_PASSTHROUGH;
-	server->grabbed_toplevel = NULL;
-	server->resize_pending = false;
 	wlr_cursor_set_xcursor(server->cursor, server->cursor_mgr, "default");
 }
 
@@ -10739,12 +10935,16 @@ static void begin_interactive(
 		server->resize_pending = false;
 
 		wlr_xdg_toplevel_set_resizing(toplevel->xdg_toplevel, true);
+		if (server->overview_mode) {
+			wlr_scene_node_raise_to_top(&toplevel->scene_tree->node);
+			raise_overlays(server);
+		}
 		update_resize_outline(
 			server,
 			toplevel->scene_tree->node.x,
 			toplevel->scene_tree->node.y,
-			(int)llround(toplevel->frame_w * sc),
-			(int)llround(toplevel->frame_h * sc)
+			cw + 2 * bpx,
+			ch + tbh + bpx
 		);
 		wlr_cursor_set_xcursor(server->cursor, server->cursor_mgr, tiled_resize ? "ew-resize" : "se-resize");
 	}
@@ -10878,6 +11078,8 @@ static void process_cursor_move(struct wm_server *server) {
 			layout_tiling(server, toplevel);
 			wlr_scene_node_set_enabled(&toplevel->scene_tree->node, true);
 			wlr_scene_node_set_position(&toplevel->scene_tree->node, nx, ny);
+			wlr_scene_node_raise_to_top(&toplevel->scene_tree->node);
+			raise_overlays(server);
 			toplevel->animating_pos = false;
 			return;
 		}
@@ -10896,6 +11098,8 @@ static void process_cursor_move(struct wm_server *server) {
 			layout_tiling(server, toplevel);
 			wlr_scene_node_set_enabled(&toplevel->scene_tree->node, true);
 			wlr_scene_node_set_position(&toplevel->scene_tree->node, nx, ny);
+			wlr_scene_node_raise_to_top(&toplevel->scene_tree->node);
+			raise_overlays(server);
 			toplevel->animating_pos = false;
 		}
 	}
@@ -10998,11 +11202,7 @@ static void process_cursor_resize(struct wm_server *server) {
 	}
 	server->resize_pending = true;
 
-	if (!server->resize_timer_armed) {
-		flush_pending_resize(server);
-		wl_event_source_timer_update(server->resize_timer, RESIZE_THROTTLE_MS);
-		server->resize_timer_armed = true;
-	}
+	/* Resize deferred until mouse release to avoid configure storms/artifacts */
 }
 
 static void update_pointer_constraint(struct wm_server *server);
@@ -11803,7 +12003,7 @@ static void render_tray_menu_ui(struct wm_server *server) {
 	cairo_surface_t *surf = cairo_image_surface_create_for_data(raw, CAIRO_FORMAT_ARGB32, w, h, (int)stride);
 	cairo_t *cr = cairo_create(surf);
 	PangoLayout *layout = pango_cairo_create_layout(cr);
-	PangoFontDescription *desc = pango_font_description_from_string("Sans 10");
+	PangoFontDescription *desc = wm_pango_font_px(16.5, false);
 	pango_layout_set_font_description(layout, desc);
 	pango_layout_set_width(layout, (w - 28) * PANGO_SCALE);
 	pango_layout_set_ellipsize(layout, PANGO_ELLIPSIZE_END);
@@ -12190,7 +12390,7 @@ static void render_notif_toasts(struct wm_server *server) {
 		cairo_surface_t *surf = cairo_image_surface_create_for_data(raw, CAIRO_FORMAT_ARGB32, nw, nh, (int)stride);
 		cairo_t *cr = cairo_create(surf);
 		PangoLayout *layout = pango_cairo_create_layout(cr);
-		PangoFontDescription *desc = pango_font_description_from_string("Sans, Noto Color Emoji Bold 10");
+		PangoFontDescription *desc = wm_pango_font_px(16.5, true);
 		pango_layout_set_font_description(layout, desc);
 		pango_layout_set_width(layout, (nw - 24) * PANGO_SCALE);
 		pango_layout_set_ellipsize(layout, PANGO_ELLIPSIZE_END);
@@ -12201,7 +12401,7 @@ static void render_notif_toasts(struct wm_server *server) {
 		pango_cairo_show_layout(cr, layout);
 		pango_font_description_free(desc);
 		if (server->notifs[ni].body[0]) {
-			PangoFontDescription *bdesc = pango_font_description_from_string("Sans, Noto Color Emoji 9");
+			PangoFontDescription *bdesc = wm_pango_font_px(15.0, false);
 			pango_layout_set_font_description(layout, bdesc);
 			cairo_set_source_rgba(cr, 0.74, 0.72, 0.70, 1.0);
 			pango_layout_set_text(layout, server->notifs[ni].body, -1);
@@ -12210,6 +12410,7 @@ static void render_notif_toasts(struct wm_server *server) {
 			pango_font_description_free(bdesc);
 		}
 		g_object_unref(layout);
+		cairo_surface_flush(surf);
 		cairo_destroy(cr);
 		cairo_surface_destroy(surf);
 #endif
@@ -12609,7 +12810,7 @@ static void render_control_center_ui(struct wm_server *server) {
 	cairo_surface_t *surf = cairo_image_surface_create_for_data(raw, CAIRO_FORMAT_ARGB32, w, h, (int)stride);
 	cairo_t *cr = cairo_create(surf);
 	PangoLayout *layout = pango_cairo_create_layout(cr);
-	PangoFontDescription *desc = pango_font_description_from_string("Sans 10");
+	PangoFontDescription *desc = wm_pango_font_px(16.5, false);
 	pango_layout_set_font_description(layout, desc);
 	cairo_set_source_rgba(cr, 0.94, 0.93, 0.91, 1.0);
 	pango_layout_set_text(layout, "Control Center", -1);
@@ -12648,14 +12849,14 @@ static void render_control_center_ui(struct wm_server *server) {
 		const char *hdr = server->notifs[ni].summary[0] ? server->notifs[ni].summary : server->notifs[ni].app;
 		const char *bdy = server->notifs[ni].body;
 		if (bdy[0]) {
-			PangoFontDescription *ndesc = pango_font_description_from_string("Sans, Noto Color Emoji 10");
+			PangoFontDescription *ndesc = wm_pango_font_px(16.0, false);
 			pango_layout_set_font_description(layout, ndesc);
 			cairo_set_source_rgba(cr, 0.94, 0.93, 0.91, 1.0);
 			pango_layout_set_text(layout, hdr, -1);
 			cairo_move_to(cr, 22, 283 + i * 40);
 			pango_cairo_show_layout(cr, layout);
 			pango_font_description_free(ndesc);
-			PangoFontDescription *bdesc = pango_font_description_from_string("Sans, Noto Color Emoji 8.5");
+			PangoFontDescription *bdesc = wm_pango_font_px(14.5, false);
 			pango_layout_set_font_description(layout, bdesc);
 			cairo_set_source_rgba(cr, 0.72, 0.70, 0.68, 1.0);
 			pango_layout_set_text(layout, bdy, -1);
@@ -12664,7 +12865,7 @@ static void render_control_center_ui(struct wm_server *server) {
 			pango_font_description_free(bdesc);
 			pango_layout_set_font_description(layout, desc);
 		} else {
-			PangoFontDescription *ndesc = pango_font_description_from_string("Sans, Noto Color Emoji 10");
+			PangoFontDescription *ndesc = wm_pango_font_px(16.0, false);
 			pango_layout_set_font_description(layout, ndesc);
 			cairo_set_source_rgba(cr, 0.90, 0.89, 0.88, 1.0);
 			pango_layout_set_text(layout, hdr, -1);
@@ -12676,6 +12877,7 @@ static void render_control_center_ui(struct wm_server *server) {
 	}
 	pango_font_description_free(desc);
 	g_object_unref(layout);
+	cairo_surface_flush(surf);
 	cairo_destroy(cr);
 	cairo_surface_destroy(surf);
 #endif
@@ -12824,7 +13026,7 @@ static void render_wifi_pw_modal(struct wm_server *server) {
 	cairo_surface_t *surf = cairo_image_surface_create_for_data(raw, CAIRO_FORMAT_ARGB32, w, h, (int)stride);
 	cairo_t *cr = cairo_create(surf);
 	PangoLayout *layout = pango_cairo_create_layout(cr);
-	PangoFontDescription *desc = pango_font_description_from_string("Sans 10");
+	PangoFontDescription *desc = wm_pango_font_px(16.5, false);
 	pango_layout_set_font_description(layout, desc);
 	pango_layout_set_width(layout, (w - 32) * PANGO_SCALE);
 	pango_layout_set_ellipsize(layout, PANGO_ELLIPSIZE_END);
@@ -12967,7 +13169,7 @@ static void render_power_menu_ui(struct wm_server *server) {
 	cairo_surface_t *surf = cairo_image_surface_create_for_data(raw, CAIRO_FORMAT_ARGB32, w, h, (int)stride);
 	cairo_t *cr = cairo_create(surf);
 	PangoLayout *layout = pango_cairo_create_layout(cr);
-	PangoFontDescription *desc = pango_font_description_from_string("Sans 10");
+	PangoFontDescription *desc = wm_pango_font_px(16.5, false);
 	pango_layout_set_font_description(layout, desc);
 	cairo_set_source_rgba(cr, 0.78, 0.76, 0.74, 1.0);
 	pango_layout_set_text(layout, "Session", -1); cairo_move_to(cr, 14, 12); pango_cairo_show_layout(cr, layout);
@@ -13313,6 +13515,55 @@ static void render_lock_screen(struct wm_server *server) {
 						masked[show_n + 1] = '\0';
 					}
 
+#ifdef HAVE_PANGO
+					cairo_surface_t *surf = cairo_image_surface_create_for_data(raw, CAIRO_FORMAT_ARGB32, cw, ch, (int)stride);
+					cairo_t *cr = cairo_create(surf);
+					PangoLayout *layout = pango_cairo_create_layout(cr);
+					PangoFontDescription *tdesc = wm_pango_font_px(36.0, true);
+					pango_layout_set_font_description(layout, tdesc);
+					pango_layout_set_text(layout, time_str, -1);
+					int tw = 0, th = 0;
+					pango_layout_get_pixel_size(layout, &tw, &th);
+					cairo_set_source_rgba(cr, 0.96, 0.95, 0.93, 1.0);
+					cairo_move_to(cr, (cw - tw) / 2.0, 20.0);
+					pango_cairo_show_layout(cr, layout);
+					pango_font_description_free(tdesc);
+
+					PangoFontDescription *ddesc = wm_pango_font_px(16.5, false);
+					pango_layout_set_font_description(layout, ddesc);
+					pango_layout_set_text(layout, date_str, -1);
+					pango_layout_get_pixel_size(layout, &tw, &th);
+					cairo_set_source_rgba(cr, 0.72, 0.69, 0.66, 1.0);
+					cairo_move_to(cr, (cw - tw) / 2.0, 68.0);
+					pango_cairo_show_layout(cr, layout);
+
+					pango_layout_set_width(layout, (cw - 68) * PANGO_SCALE);
+					pango_layout_set_ellipsize(layout, PANGO_ELLIPSIZE_END);
+					pango_layout_set_text(layout, masked, -1);
+					if (plen == 0) cairo_set_source_rgba(cr, 0.54, 0.51, 0.48, 1.0);
+					else cairo_set_source_rgba(cr, 0.96, 0.95, 0.93, 1.0);
+					cairo_move_to(cr, 34.0, 128.0);
+					pango_cairo_show_layout(cr, layout);
+					pango_font_description_free(ddesc);
+
+					PangoFontDescription *hdesc = wm_pango_font_px(13.5, false);
+					pango_layout_set_font_description(layout, hdesc);
+					pango_layout_set_width(layout, (cw - 52) * PANGO_SCALE);
+					if (server->lock_err[0]) {
+						cairo_set_source_rgba(cr, 1.0, 0.43, 0.43, 1.0);
+						pango_layout_set_text(layout, server->lock_err, -1);
+					} else {
+						cairo_set_source_rgba(cr, 0.61, 0.58, 0.55, 1.0);
+						pango_layout_set_text(layout, "Enter: unlock   Tab: show/hide", -1);
+					}
+					cairo_move_to(cr, 26.0, 172.0);
+					pango_cairo_show_layout(cr, layout);
+					pango_font_description_free(hdesc);
+					g_object_unref(layout);
+					cairo_surface_flush(surf);
+					cairo_destroy(cr);
+					cairo_surface_destroy(surf);
+#else
 					int time_w = (int)strlen(time_str) * 24;
 					int date_w = (int)strlen(date_str) * 12;
 					fb_draw_text(px, cw, cw, ch, (cw - time_w) / 2, 24, 4, 0xFFF5F2EE, time_str);
@@ -13323,6 +13574,7 @@ static void render_lock_screen(struct wm_server *server) {
 					} else {
 						fb_draw_text(px, cw, cw, ch, 26, 178, 1, 0xFF9C948C, "Enter: unlock   Tab: show/hide");
 					}
+#endif
 
 					struct wm_raw_pixels crp = { raw, cw, ch, stride };
 					struct wlr_buffer *cbuf = wrap_raw_pixels(&crp);
@@ -13669,7 +13921,7 @@ static void render_volume_panel_ui(struct wm_server *server) {
 	cairo_surface_t *surf = cairo_image_surface_create_for_data(raw, CAIRO_FORMAT_ARGB32, w, h, (int)stride);
 	cairo_t *cr = cairo_create(surf);
 	PangoLayout *layout = pango_cairo_create_layout(cr);
-	PangoFontDescription *desc = pango_font_description_from_string("Sans 10");
+	PangoFontDescription *desc = wm_pango_font_px(16.5, false);
 	pango_layout_set_font_description(layout, desc);
 	cairo_set_source_rgba(cr, 0.94, 0.93, 0.91, 1.0);
 	pango_layout_set_text(layout, "Volume Mixer", -1); cairo_move_to(cr, 16, 12); pango_cairo_show_layout(cr, layout);
@@ -13696,6 +13948,26 @@ static void render_volume_panel_ui(struct wm_server *server) {
 		cairo_set_source_rgba(cr, 0.55, 0.53, 0.50, 1.0);
 		pango_layout_set_text(layout, "No active app streams", -1); cairo_move_to(cr, 16, 138); pango_cairo_show_layout(cr, layout);
 	}
+	if (oc > 0) {
+		cairo_set_source_rgba(cr, 0.72, 0.70, 0.68, 1.0);
+		pango_layout_set_text(layout, "Output Device", -1);
+		cairo_move_to(cr, 16, out_y0);
+		pango_cairo_show_layout(cr, layout);
+		for (int i = 0; i < oc; i++) {
+			int dy = out_y0 + 22 + i * 26;
+			char dtxt[264];
+			snprintf(dtxt, sizeof(dtxt), "%s %s", o_act[i] ? "*" : " ", o_label[i]);
+			pango_layout_set_width(layout, (w - 40) * PANGO_SCALE);
+			pango_layout_set_ellipsize(layout, PANGO_ELLIPSIZE_END);
+			if (o_act[i]) cairo_set_source_rgba(cr, 0.95, 0.94, 0.93, 1.0);
+			else cairo_set_source_rgba(cr, 0.78, 0.77, 0.75, 1.0);
+			pango_layout_set_text(layout, dtxt, -1);
+			cairo_move_to(cr, 20, dy + 2);
+			pango_cairo_show_layout(cr, layout);
+		}
+		pango_layout_set_width(layout, -1);
+	}
+	cairo_surface_flush(surf);
 	pango_font_description_free(desc);
 	g_object_unref(layout);
 	cairo_destroy(cr);
@@ -14058,7 +14330,7 @@ static void render_calendar_panel_ui(struct wm_server *server) {
 	cairo_surface_t *surf = cairo_image_surface_create_for_data(raw, CAIRO_FORMAT_ARGB32, w, h, (int)stride);
 	cairo_t *cr = cairo_create(surf);
 	PangoLayout *layout = pango_cairo_create_layout(cr);
-	PangoFontDescription *desc = pango_font_description_from_string("Sans 10");
+	PangoFontDescription *desc = wm_pango_font_px(16.5, false);
 	pango_layout_set_font_description(layout, desc);
 	cairo_set_source_rgba(cr, 0.94, 0.93, 0.91, 1.0);
 	pango_layout_set_text(layout, "<", -1); cairo_move_to(cr, 23, 15); pango_cairo_show_layout(cr, layout);
@@ -14276,7 +14548,7 @@ static void render_sys_panel_ui(struct wm_server *server) {
 	cairo_surface_t *surf = cairo_image_surface_create_for_data(raw, CAIRO_FORMAT_ARGB32, w, h, (int)stride);
 	cairo_t *cr = cairo_create(surf);
 	PangoLayout *layout = pango_cairo_create_layout(cr);
-	PangoFontDescription *desc = pango_font_description_from_string("Sans 10");
+	PangoFontDescription *desc = wm_pango_font_px(16.5, false);
 	pango_layout_set_font_description(layout, desc);
 	cairo_set_source_rgba(cr, 0.94, 0.93, 0.91, 1.0);
 	pango_layout_set_text(layout, "System", -1); cairo_move_to(cr, 16, 12); pango_cairo_show_layout(cr, layout);
@@ -14459,7 +14731,7 @@ static void render_minimized_menu_ui(struct wm_server *server) {
 	cairo_surface_t *surf = cairo_image_surface_create_for_data(raw, CAIRO_FORMAT_ARGB32, w, h, (int)stride);
 	cairo_t *cr = cairo_create(surf);
 	PangoLayout *layout = pango_cairo_create_layout(cr);
-	PangoFontDescription *desc = pango_font_description_from_string("Sans 10");
+	PangoFontDescription *desc = wm_pango_font_px(16.5, false);
 	pango_layout_set_font_description(layout, desc);
 	char hdr[32];
 	snprintf(hdr, sizeof(hdr), "Tray Windows (%d)", cnt);
@@ -14650,7 +14922,7 @@ static void render_polkit_modal(struct wm_server *server) {
 	cairo_surface_t *surf = cairo_image_surface_create_for_data(raw, CAIRO_FORMAT_ARGB32, w, h, (int)stride);
 	cairo_t *cr = cairo_create(surf);
 	PangoLayout *layout = pango_cairo_create_layout(cr);
-	PangoFontDescription *bdesc = pango_font_description_from_string("Sans Bold 10");
+	PangoFontDescription *bdesc = wm_pango_font_px(16.5, true);
 	pango_layout_set_font_description(layout, bdesc);
 	pango_layout_set_width(layout, (w - 36) * PANGO_SCALE);
 	pango_layout_set_ellipsize(layout, PANGO_ELLIPSIZE_END);
@@ -14658,7 +14930,7 @@ static void render_polkit_modal(struct wm_server *server) {
 	pango_layout_set_text(layout, "Authentication Required", -1); cairo_move_to(cr, 18, 14); pango_cairo_show_layout(cr, layout);
 	pango_font_description_free(bdesc);
 
-	PangoFontDescription *desc = pango_font_description_from_string("Sans 9");
+	PangoFontDescription *desc = wm_pango_font_px(15.5, false);
 	pango_layout_set_font_description(layout, desc);
 	cairo_set_source_rgba(cr, 0.78, 0.76, 0.74, 1.0);
 	pango_layout_set_text(layout, server->pk_message[0] ? server->pk_message : server->pk_action_id, -1);
@@ -14666,7 +14938,7 @@ static void render_polkit_modal(struct wm_server *server) {
 	pango_layout_set_text(layout, user_line, -1); cairo_move_to(cr, 18, 86); pango_cairo_show_layout(cr, layout);
 	pango_font_description_free(desc);
 
-	PangoFontDescription *idesc = pango_font_description_from_string("Sans 10");
+	PangoFontDescription *idesc = wm_pango_font_px(16.5, false);
 	pango_layout_set_font_description(layout, idesc);
 	pango_layout_set_width(layout, (w - 56) * PANGO_SCALE);
 	cairo_set_source_rgba(cr, plen ? 0.94 : 0.55, plen ? 0.93 : 0.53, plen ? 0.91 : 0.50, 1.0);
@@ -16718,15 +16990,8 @@ static void server_cursor_button(struct wl_listener *listener, void *data) {
 			return;
 		}
 		if (event->button == BTN_RIGHT) {
-			struct wm_output *tout = output_for_toplevel(toplevel);
-			double sc = 1.0;
-			if (server->overview_mode) {
-				if (toplevel->ov_win_scale > 0.05) sc = toplevel->ov_win_scale;
-				else if (tout && tout->ov_scale > 0.05) sc = tout->ov_scale;
-				else sc = 0.44;
-			}
-			double cx = toplevel->scene_tree->node.x + (toplevel->frame_w * sc) / 2.0;
-			double cy = toplevel->scene_tree->node.y + (toplevel->frame_h * sc) / 2.0;
+			double cx = toplevel->scene_tree->node.x + toplevel->frame_w / 2.0;
+			double cy = toplevel->scene_tree->node.y + toplevel->frame_h / 2.0;
 			uint32_t edges =
 				(server->cursor->x < cx ? WLR_EDGE_LEFT : WLR_EDGE_RIGHT) |
 				(server->cursor->y < cy ? WLR_EDGE_TOP : WLR_EDGE_BOTTOM);
@@ -18297,6 +18562,10 @@ static void output_frame(struct wl_listener *listener, void *data) {
 		}
 	}
 
+	if (server->grabbed_toplevel && server->cursor_mode == CURSOR_MOVE && server->grabbed_toplevel->scene_tree) {
+		wlr_scene_node_raise_to_top(&server->grabbed_toplevel->scene_tree->node);
+		raise_overlays(server);
+	}
 	if (server->warmth_tree && output->warmth_rect && output->warmth_rect->node.enabled && !output->ss_freeze_node) {
 		wlr_scene_node_raise_to_top(&server->warmth_tree->node);
 	}
@@ -18950,6 +19219,7 @@ static void xdg_toplevel_unmap(struct wl_listener *listener, void *data) {
 	if (toplevel->scene_tree) wlr_scene_node_set_enabled(&toplevel->scene_tree->node, false);
 	if (toplevel == server->grabbed_toplevel) reset_cursor_mode(server);
 	if (toplevel == server->last_hover_toplevel) server->last_hover_toplevel = NULL;
+	if (toplevel == server->post_resize_toplevel) server->post_resize_toplevel = NULL;
 	if (toplevel == server->lock_prev_focus) server->lock_prev_focus = NULL;
 
 	wl_list_remove(&toplevel->link);
@@ -19026,13 +19296,20 @@ static void xdg_toplevel_commit(struct wl_listener *listener, void *data) {
 		struct wlr_box geo = toplevel->xdg_toplevel->base->geometry;
 		int prev_fw = toplevel->frame_w;
 		int prev_fh = toplevel->frame_h;
-		int ov_fw = geo.width > 0 ? geo.width : 640;
-		int ov_fh = geo.height > 0 ? geo.height : 400;
-		if (tout && toplevel_is_tiled(toplevel) && !toplevel->is_fullscreen && !toplevel->maximized && toplevel->tile_width > 0) {
+		struct wlr_surface *surf = toplevel->xdg_toplevel->base->surface;
+		int surf_w = surf ? surf->current.width : 0;
+		int surf_h = surf ? surf->current.height : 0;
+		int ov_fw = geo.width > 0 ? geo.width : (surf_w > 0 ? surf_w : 640);
+		int ov_fh = geo.height > 0 ? geo.height : (surf_h > 0 ? surf_h : 400);
+		if (surf_w > 0 && geo.x >= 0 && geo.x < surf_w && ov_fw > surf_w - geo.x) ov_fw = surf_w - geo.x;
+		if (surf_h > 0 && geo.y >= 0 && geo.y < surf_h && ov_fh > surf_h - geo.y) ov_fh = surf_h - geo.y;
+		if (ov_fw < 1) ov_fw = 1;
+		if (ov_fh < 1) ov_fh = 1;
+		if (tout && toplevel_is_tiled(toplevel) && !toplevel->is_fullscreen && !toplevel->maximized) {
 			int tile_cw, tile_ch;
 			get_tile_content_size(toplevel, tout, &tile_cw, &tile_ch);
-			ov_fw = tile_cw;
-			ov_fh = tile_ch;
+			if (tile_cw > 0 && ov_fw > tile_cw) ov_fw = tile_cw;
+			if (tile_ch > 0 && ov_fh > tile_ch) ov_fh = tile_ch;
 		}
 		int sw = (int)llround(ov_fw * sc);
 		int sh = (int)llround(ov_fh * sc);
@@ -19046,24 +19323,31 @@ static void xdg_toplevel_commit(struct wl_listener *listener, void *data) {
 			wlr_scene_subsurface_tree_set_clip(sn, NULL);
 		}
 		wlr_scene_node_set_position(&toplevel->content_tree->node, -sn_x, -sn_y);
+		wlr_scene_node_set_enabled(&toplevel->border_top->node, true);
+		wlr_scene_node_set_enabled(&toplevel->border_bottom->node, true);
+		wlr_scene_node_set_enabled(&toplevel->border_left->node, true);
+		wlr_scene_node_set_enabled(&toplevel->border_right->node, true);
+		for (int ci = 0; ci < 4; ci++) if (toplevel->border_corners[ci]) wlr_scene_node_set_enabled(&toplevel->border_corners[ci]->node, false);
+		wlr_scene_node_set_position(&toplevel->border_top->node, 0, 0);
 		wlr_scene_rect_set_size(toplevel->border_top, sw > 0 ? sw : 1, 1);
 		wlr_scene_node_set_position(&toplevel->border_bottom->node, 0, sh > 1 ? sh - 1 : 0);
 		wlr_scene_rect_set_size(toplevel->border_bottom, sw > 0 ? sw : 1, 1);
+		wlr_scene_node_set_position(&toplevel->border_left->node, 0, 0);
 		wlr_scene_rect_set_size(toplevel->border_left, 1, sh > 0 ? sh : 1);
 		wlr_scene_node_set_position(&toplevel->border_right->node, sw > 1 ? sw - 1 : 0, 0);
 		wlr_scene_rect_set_size(toplevel->border_right, 1, sh > 0 ? sh : 1);
 		if (toplevel == server->grabbed_toplevel && server->cursor_mode == CURSOR_RESIZE) {
 			int new_x = toplevel->scene_tree->node.x;
 			int new_y = toplevel->scene_tree->node.y;
-			if (server->resize_edges & WLR_EDGE_LEFT) new_x = server->resize_anchor_right - (int)llround(sw * sc);
-			if (!toplevel_is_tiled(toplevel) && (server->resize_edges & WLR_EDGE_TOP)) new_y = server->resize_anchor_bottom - (int)llround(sh * sc);
+			if (server->resize_edges & WLR_EDGE_LEFT) new_x = server->resize_anchor_right - sw;
+			if (!toplevel_is_tiled(toplevel) && (server->resize_edges & WLR_EDGE_TOP)) new_y = server->resize_anchor_bottom - sh;
 			wlr_scene_node_set_position(&toplevel->scene_tree->node, new_x, new_y);
 		}
 		bool size_changed = (abs(prev_fw - sw) > 2 || abs(prev_fh - sh) > 2);
 		wlr_scene_subsurface_tree_set_clip(&toplevel->content_tree->node, NULL);
 		apply_overview_scale(toplevel, sc);
 		apply_toplevel_opacity(toplevel);
-		if (size_changed) layout_overview(server);
+		if (size_changed && !(toplevel == server->grabbed_toplevel && server->cursor_mode == CURSOR_RESIZE)) layout_overview(server);
 		return;
 	}
 
@@ -19149,6 +19433,7 @@ static void xdg_toplevel_destroy(struct wl_listener *listener, void *data) {
 
 	if (toplevel == server->grabbed_toplevel) reset_cursor_mode(server);
 	if (toplevel == server->last_hover_toplevel) server->last_hover_toplevel = NULL;
+	if (toplevel == server->post_resize_toplevel) server->post_resize_toplevel = NULL;
 	if (toplevel == server->lock_prev_focus) server->lock_prev_focus = NULL;
 
 	wl_list_remove(&toplevel->link);
@@ -19773,6 +20058,11 @@ int main(int argc, char *argv[]) {
 		resize_timer_cb,
 		server
 	);
+	server->post_resize_timer = wl_event_loop_add_timer(
+		wl_display_get_event_loop(server->wl_display),
+		post_resize_timer_cb,
+		server
+	);
 	server->anim_timer = wl_event_loop_add_timer(
 		wl_display_get_event_loop(server->wl_display),
 		anim_timer_cb,
@@ -20039,6 +20329,7 @@ int main(int argc, char *argv[]) {
 	if (server->ln_repeat_timer) wl_event_source_remove(server->ln_repeat_timer);
 	if (server->anim_timer) wl_event_source_remove(server->anim_timer);
 	if (server->resize_timer) wl_event_source_remove(server->resize_timer);
+	if (server->post_resize_timer) wl_event_source_remove(server->post_resize_timer);
 	if (server->ss_cursor_timer) wl_event_source_remove(server->ss_cursor_timer);
 	if (server->ss_freeze_timer) wl_event_source_remove(server->ss_freeze_timer);
 	pthread_mutex_destroy(&server->child_pid_mutex);
