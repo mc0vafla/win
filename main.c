@@ -7535,7 +7535,7 @@ static void render_desktop_rename_ui(struct wm_server *server) {
 		int tw = 0, th = 0;
 		pango_layout_get_pixel_size(layout, &tw, &th);
 		if (tw > w - 16) tw = w - 16;
-		cairo_set_source_rgba(cr, server->cfg.accent_color[0], server->cfg.accent_color[1], server->cfg.accent_color[2], 0.45);
+		cairo_set_source_rgba(cr, server->cfg.accent_color[0], server->cfg.accent_color[1], server->cfg.accent_color[2], 0.28);
 		cairo_rectangle(cr, 7, 5, tw + 2, h - 10);
 		cairo_fill(cr);
 	}
@@ -7561,9 +7561,13 @@ static void render_desktop_rename_ui(struct wm_server *server) {
 		if (server->desktop_rename_sel_all && txt[0]) {
 			int sw = (int)strlen(txt) * 12;
 			if (sw > w - 16) sw = w - 16;
+			uint8_t sr = (uint8_t)(0x1E * 0.72 + server->cfg.accent_color[0] * 255.0 * 0.28);
+			uint8_t sg = (uint8_t)(0x20 * 0.72 + server->cfg.accent_color[1] * 255.0 * 0.28);
+			uint8_t sb = (uint8_t)(0x24 * 0.72 + server->cfg.accent_color[2] * 255.0 * 0.28);
+			uint32_t sel_col = 0xFF000000U | ((uint32_t)sr << 16) | ((uint32_t)sg << 8) | (uint32_t)sb;
 			for (int sy = 5; sy < h - 5; sy++) {
 				for (int sx = 7; sx < 7 + sw + 2 && sx < w - 2; sx++) {
-					px[sy * w + sx] = 0xFF4A6FA5;
+					px[sy * w + sx] = sel_col;
 				}
 			}
 		}
@@ -10130,10 +10134,10 @@ static void toggle_overview(struct wm_server *server) {
 			bool vis = (!t->minimized && !t->closing && !t->hidden_by_show_desktop && !server->show_desktop_active && out && t->workspace == out->active_ws);
 			wlr_scene_node_set_enabled(&t->content_tree->node, true);
 			wlr_scene_node_set_enabled(&t->scene_tree->node, vis);
-			t->anim_alpha = 0.25;
+			t->anim_alpha = 1.0;
 			t->target_alpha = 1.0;
 			t->vel_alpha = 0.0;
-			t->animating_alpha = true;
+			t->animating_alpha = false;
 			apply_toplevel_opacity(t);
 			if (!toplevel_is_tiled(t) && t->has_pre_tile_geo) {
 				wlr_xdg_toplevel_set_size(
@@ -10258,12 +10262,16 @@ static void toggle_overview(struct wm_server *server) {
 	server->ov_cur_scale = 1.0;
 	server->ov_last_scale = 1.0;
 	server->ov_vel_scale = 0.0;
-	server->ov_alpha = 0.0;
+	server->ov_alpha = 0.15;
 	server->ov_vel_alpha = 0.0;
 	server->ov_animating_scale = true;
 	wlr_seat_pointer_clear_focus(server->seat);
 	desktop_sync_visibility(server);
-	desktop_rescan_and_render(server);
+	if (server->desktop_tree) {
+		for (int ws = 0; ws < MAX_WORKSPACES; ws++) {
+			if (!server->desktop_ws_trees[ws]) desktop_rescan_ws(server, ws);
+		}
+	}
 	layout_overview(server);
 	wl_list_for_each(t, &server->toplevels, link) {
 		if ((!server->ov_output || output_for_toplevel(t) == server->ov_output) && !t->minimized && !server->show_desktop_active && !t->hidden_by_show_desktop) {
@@ -10275,10 +10283,10 @@ static void toggle_overview(struct wm_server *server) {
 			} else {
 				t->animating_pos = false;
 			}
-			t->anim_alpha = 0.25;
+			t->anim_alpha = 1.0;
 			t->target_alpha = 1.0;
 			t->vel_alpha = 0.0;
-			t->animating_alpha = true;
+			t->animating_alpha = false;
 			apply_toplevel_opacity(t);
 		}
 	}
@@ -10293,6 +10301,7 @@ static void toggle_overview(struct wm_server *server) {
 		wlr_scene_node_raise_to_top(&grabbed->scene_tree->node);
 		raise_overlays(server);
 	}
+	wl_display_flush_clients(server->wl_display);
 }
 
 static void toggle_tiling_mode(struct wm_server *server) {
