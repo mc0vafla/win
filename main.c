@@ -8040,6 +8040,19 @@ static void process_cursor_move(struct wm_server *server) {
 		}
 		if (cur_out && cur_out != toplevel->output) {
 			struct wm_output *old_out = toplevel->output;
+			bool was_tiled = toplevel_is_tiled(toplevel);
+			int old_fw = toplevel->frame_w;
+			int old_fh = toplevel->frame_h;
+			if (!server->overview_mode && !was_tiled && !toplevel->has_pre_tile_geo &&
+			    cur_out->tiling_mode && !toplevel->force_floating &&
+			    !toplevel->is_fullscreen && !toplevel->maximized) {
+				struct wlr_box g = toplevel->xdg_toplevel->base->geometry;
+				toplevel->pre_tile_geo.x = toplevel->scene_tree->node.x;
+				toplevel->pre_tile_geo.y = toplevel->scene_tree->node.y;
+				toplevel->pre_tile_geo.width = g.width > 0 ? g.width : 640;
+				toplevel->pre_tile_geo.height = g.height > 0 ? g.height : 400;
+				toplevel->has_pre_tile_geo = true;
+			}
 			toplevel->output = cur_out;
 			toplevel->workspace = cur_out->active_ws;
 			wlr_scene_subsurface_tree_set_clip(&toplevel->content_tree->node, NULL);
@@ -8047,8 +8060,67 @@ static void process_cursor_move(struct wm_server *server) {
 				struct wlr_scene_node *sn = wl_container_of(toplevel->content_tree->children.next, sn, link);
 				wlr_scene_subsurface_tree_set_clip(sn, NULL);
 			}
+			if (!server->overview_mode) {
+				bool now_tiled = toplevel_is_tiled(toplevel);
+				int new_cw = 0, new_ch = 0;
+				if (toplevel->is_fullscreen) {
+					struct wlr_box fb = {0};
+					wlr_output_layout_get_box(server->output_layout, cur_out->wlr_output, &fb);
+					if (fb.width > 0 && fb.height > 0) {
+						new_cw = fb.width;
+						new_ch = fb.height;
+						wlr_xdg_toplevel_set_size(toplevel->xdg_toplevel, new_cw, new_ch);
+					}
+				} else if (toplevel->maximized) {
+					struct wlr_box ob = {0};
+					effective_output_box(server, cur_out, &ob);
+					if (ob.width > 0 && ob.height > 0) {
+						new_cw = ob.width;
+						new_ch = ob.height;
+						wlr_xdg_toplevel_set_size(toplevel->xdg_toplevel, new_cw, new_ch);
+					}
+				} else if (now_tiled) {
+					get_tile_content_size(toplevel, cur_out, &new_cw, &new_ch);
+					if (!was_tiled) {
+						wlr_xdg_toplevel_set_tiled(toplevel->xdg_toplevel,
+							WLR_EDGE_TOP | WLR_EDGE_BOTTOM | WLR_EDGE_LEFT | WLR_EDGE_RIGHT);
+					}
+					wlr_xdg_toplevel_set_size(toplevel->xdg_toplevel, new_cw, new_ch);
+				} else if (was_tiled) {
+					wlr_xdg_toplevel_set_tiled(toplevel->xdg_toplevel, 0);
+					if (toplevel->has_pre_tile_geo &&
+					    toplevel->pre_tile_geo.width > 0 && toplevel->pre_tile_geo.height > 0) {
+						new_cw = toplevel->pre_tile_geo.width;
+						new_ch = toplevel->pre_tile_geo.height;
+						wlr_xdg_toplevel_set_size(toplevel->xdg_toplevel, new_cw, new_ch);
+					}
+				}
+				if (new_cw > 0 && new_ch > 0) {
+					wl_display_flush_clients(server->wl_display);
+					int bpx = 0, tbh = 0;
+					effective_deco_insets(server, toplevel, &bpx, &tbh);
+					int new_fw = new_cw + 2 * bpx;
+					int new_fh = new_ch + tbh + bpx;
+					if (old_fw > 0 && old_fh > 0 && new_fw > 0 && new_fh > 0) {
+						if (server->grab_x > 0 && server->grab_x < old_fw) {
+							server->grab_x = server->grab_x * ((double)new_fw / (double)old_fw);
+						} else if (server->grab_x >= old_fw) {
+							server->grab_x = new_fw - 16;
+						}
+						if (server->grab_y > 0 && server->grab_y < old_fh) {
+							server->grab_y = server->grab_y * ((double)new_fh / (double)old_fh);
+						} else if (server->grab_y >= old_fh) {
+							server->grab_y = new_fh - 16;
+						}
+						if (server->grab_x < 0) server->grab_x = 0;
+						if (server->grab_y < 0) server->grab_y = 0;
+						nx = (int)(server->cursor->x - server->grab_x);
+						ny = (int)(server->cursor->y - server->grab_y);
+					}
+				}
+			}
 			update_toplevel_decorations(toplevel);
-			if (old_out && old_out->tiling_mode) layout_tiling(server, NULL);
+			if ((old_out && old_out->tiling_mode) || cur_out->tiling_mode) layout_tiling(server, NULL);
 		}
 	}
 
