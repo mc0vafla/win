@@ -16953,23 +16953,20 @@ static void focus_monitor_direction(struct wm_server *server, int dir) {
 	struct wlr_box tb;
 	wlr_output_layout_get_box(server->output_layout, target->wlr_output, &tb);
 	wlr_cursor_warp(server->cursor, NULL, tb.x + tb.width / 2.0, tb.y + tb.height / 2.0);
-	struct wm_toplevel *t;
+	struct wm_toplevel *t, *found = NULL;
 	wl_list_for_each(t, &server->toplevels, link) {
 		if (!t->minimized && output_for_toplevel(t) == target && t->workspace == target->active_ws) {
-			focus_toplevel(t);
-			return;
+			found = t;
+			break;
 		}
 	}
-	{
-		struct wm_toplevel *at;
-		wl_list_for_each(at, &server->toplevels, link) {
-			if (at->active) {
-				if (at->xdg_toplevel) wlr_xdg_toplevel_set_activated(at->xdg_toplevel, false);
-				set_toplevel_deco_active(at, false);
-			}
-		}
-		wlr_seat_keyboard_notify_clear_focus(server->seat);
+	if (found) {
+		focus_toplevel(found);
+	} else {
+		clear_window_focus(server);
 	}
+	process_cursor_motion(server, (uint32_t)monotonic_ms());
+	wlr_seat_pointer_notify_frame(server->seat);
 }
 
 static void move_focused_to_monitor(struct wm_server *server, int dir) {
@@ -17005,6 +17002,8 @@ static void move_focused_to_monitor(struct wm_server *server, int dir) {
 	focus_toplevel(t);
 	layout_tiling(server, t);
 	if (server->overview_mode) layout_overview(server);
+	process_cursor_motion(server, (uint32_t)monotonic_ms());
+	wlr_seat_pointer_notify_frame(server->seat);
 }
 
 static void toggle_col_width_full(struct wm_server *server) {
