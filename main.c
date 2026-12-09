@@ -5891,10 +5891,29 @@ static void hide_screenshot_ui(struct wm_server *server) {
 
 static void update_screenshot_ui(struct wm_server *server) {
 	if (!server->screenshot_mode || !server->ss_tree) return;
-	struct wlr_output *out = wlr_output_layout_output_at(server->output_layout, server->cursor->x, server->cursor->y);
-	struct wlr_box ob;
-	wlr_output_layout_get_box(server->output_layout, out, &ob);
-	if (ob.width <= 0 || ob.height <= 0) return;
+	struct wlr_box ob = {0};
+	bool have_ob = false;
+	struct wm_output *it_out;
+	wl_list_for_each(it_out, &server->outputs, link) {
+		if (!it_out->wlr_output || !it_out->wlr_output->enabled) continue;
+		struct wlr_box obox = {0};
+		wlr_output_layout_get_box(server->output_layout, it_out->wlr_output, &obox);
+		if (obox.width <= 0 || obox.height <= 0) continue;
+		if (!have_ob) {
+			ob = obox;
+			have_ob = true;
+		} else {
+			int x1 = obox.x < ob.x ? obox.x : ob.x;
+			int y1 = obox.y < ob.y ? obox.y : ob.y;
+			int x2 = (obox.x + obox.width) > (ob.x + ob.width) ? (obox.x + obox.width) : (ob.x + ob.width);
+			int y2 = (obox.y + obox.height) > (ob.y + ob.height) ? (obox.y + obox.height) : (ob.y + ob.height);
+			ob.x = x1;
+			ob.y = y1;
+			ob.width = x2 - x1;
+			ob.height = y2 - y1;
+		}
+	}
+	if (!have_ob || ob.width <= 0 || ob.height <= 0) return;
 
 	int sx = server->ss_sel_x;
 	int sy = server->ss_sel_y;
@@ -6148,7 +6167,7 @@ static void hide_launcher(struct wm_server *server) {
 	server->launcher_active = false;
 	if (server->launcher_tree != NULL && !server->ln_closing) {
 		server->ln_closing = true;
-		server->ln_target_y = server->ln_anim_y + 12.0;
+		server->ln_target_y = server->ln_anim_y - 14.0;
 		server->ln_vel_y = 0.0;
 		server->ln_animating = true;
 		server->ln_vel_alpha = 0.0;
@@ -6301,7 +6320,7 @@ static void hide_switcher(struct wm_server *server) {
 	server->switcher_active = false;
 	if (server->switcher_tree != NULL && !server->sw_closing) {
 		server->sw_closing = true;
-		server->sw_target_y = server->sw_anim_y + 14.0;
+		server->sw_target_y = server->sw_anim_y - 14.0;
 		server->sw_vel_y = 0.0;
 		server->sw_animating = true;
 		server->sw_vel_alpha = 0.0;
@@ -7584,8 +7603,27 @@ static void layout_overview(struct wm_server *server) {
 	start_anim_loop(server);
 }
 
+static void rescale_grab_after_resize(struct wm_server *server, struct wm_toplevel *t, int old_fw, int old_fh) {
+	if (!server || !t || old_fw <= 0 || old_fh <= 0 || t->frame_w <= 0 || t->frame_h <= 0) return;
+	if (server->grab_x > 0 && server->grab_x < old_fw) {
+		server->grab_x = server->grab_x * ((double)t->frame_w / (double)old_fw);
+	} else if (server->grab_x >= old_fw) {
+		server->grab_x = t->frame_w - 16;
+	}
+	if (server->grab_y > 0 && server->grab_y < old_fh) {
+		server->grab_y = server->grab_y * ((double)t->frame_h / (double)old_fh);
+	} else if (server->grab_y >= old_fh) {
+		server->grab_y = t->frame_h - 16;
+	}
+	if (server->grab_x < 0) server->grab_x = 0;
+	if (server->grab_y < 0) server->grab_y = 0;
+}
+
 static void toggle_overview(struct wm_server *server) {
-	if (server->cursor_mode != CURSOR_PASSTHROUGH) reset_cursor_mode(server);
+	struct wm_toplevel *grabbed = (server->cursor_mode == CURSOR_MOVE) ? server->grabbed_toplevel : NULL;
+	if (server->cursor_mode != CURSOR_PASSTHROUGH && !grabbed) reset_cursor_mode(server);
+	int old_grab_fw = grabbed ? grabbed->frame_w : 0;
+	int old_grab_fh = grabbed ? grabbed->frame_h : 0;
 	if (server->overview_mode) {
 		server->overview_mode = false;
 		server->ov_closing = true;
@@ -7620,14 +7658,18 @@ static void toggle_overview(struct wm_server *server) {
 					t->pre_tile_geo.width,
 					t->pre_tile_geo.height
 				);
-				t->target_x = t->pre_tile_geo.x;
-				t->target_y = t->pre_tile_geo.y;
-				t->pos_anim_spec = server->cfg.anims.overview_open_close;
-				t->anim_x = t->pre_tile_geo.x;
-				t->anim_y = t->pre_tile_geo.y + 14;
-				wlr_scene_node_set_position(&t->scene_tree->node, (int)llround(t->anim_x), (int)llround(t->anim_y));
-				t->animating_pos = true;
-			} else if (toplevel_is_tiled(t)) {
+				if (t != grabbed) {
+					t->target_x = t->pre_tile_geo.x;
+					t->target_y = t->pre_tile_geo.y;
+					t->pos_anim_spec = server->cfg.anims.overview_open_close;
+					t->anim_x = t->pre_tile_geo.x;
+					t->anim_y = t->pre_tile_geo.y + 14;
+					wlr_scene_node_set_position(&t->scene_tree->node, (int)llround(t->anim_x), (int)llround(t->anim_y));
+					t->animating_pos = true;
+				} else {
+					t->animating_pos = false;
+				}
+			} else if (toplevel_is_tiled(t) || t == grabbed) {
 				t->animating_pos = false;
 			}
 		}
@@ -7641,6 +7683,49 @@ static void toggle_overview(struct wm_server *server) {
 			}
 		}
 		layout_tiling(server, focused_wm_toplevel(server));
+		wl_list_for_each(t, &server->toplevels, link) {
+			if (ov_out && output_for_toplevel(t) != ov_out) continue;
+			if (t == grabbed || t->minimized || t->closing) continue;
+			struct wm_output *out = output_for_toplevel(t);
+			if (!out || t->workspace != out->active_ws) continue;
+			if (t->is_fullscreen || t->maximized) {
+				struct wlr_box box = {0};
+				if (t->is_fullscreen) wlr_output_layout_get_box(server->output_layout, out->wlr_output, &box);
+				else effective_output_box(server, out, &box);
+				wlr_xdg_toplevel_set_size(t->xdg_toplevel, box.width, box.height);
+				t->target_x = box.x;
+				t->target_y = box.y;
+				t->vel_x = 0.0;
+				t->vel_y = 0.0;
+				t->pos_anim_spec = server->cfg.anims.overview_open_close;
+				t->anim_x = t->target_x;
+				t->anim_y = t->target_y + 14;
+				wlr_scene_node_set_position(&t->scene_tree->node, (int)llround(t->anim_x), (int)llround(t->anim_y));
+				t->animating_pos = true;
+			} else if (toplevel_is_tiled(t)) {
+				t->vel_x = 0.0;
+				t->vel_y = 0.0;
+				t->pos_anim_spec = server->cfg.anims.overview_open_close;
+				t->anim_x = t->target_x;
+				t->anim_y = t->target_y + 14;
+				wlr_scene_node_set_position(&t->scene_tree->node, (int)llround(t->anim_x), (int)llround(t->anim_y));
+				t->animating_pos = true;
+				struct wlr_box ob = {0};
+				effective_output_box(server, out, &ob);
+				clip_toplevel_to_output(t, out, &ob);
+			}
+		}
+		if (grabbed) {
+			rescale_grab_after_resize(server, grabbed, old_grab_fw, old_grab_fh);
+			int gnx = (int)(server->cursor->x - server->grab_x);
+			int gny = (int)(server->cursor->y - server->grab_y);
+			grabbed->animating_pos = false;
+			wlr_scene_node_set_enabled(&grabbed->scene_tree->node, true);
+			wlr_scene_node_set_enabled(&grabbed->content_tree->node, true);
+			wlr_scene_node_set_position(&grabbed->scene_tree->node, gnx, gny);
+			wlr_scene_node_raise_to_top(&grabbed->scene_tree->node);
+			raise_overlays(server);
+		}
 		start_anim_loop(server);
 		malloc_trim(0);
 		return;
@@ -7670,19 +7755,35 @@ static void toggle_overview(struct wm_server *server) {
 	server->ov_alpha = 0.0;
 	server->ov_vel_alpha = 0.0;
 	server->ov_animating_scale = true;
+	wlr_seat_pointer_clear_focus(server->seat);
 	layout_overview(server);
 	wl_list_for_each(t, &server->toplevels, link) {
 		if ((!server->ov_output || output_for_toplevel(t) == server->ov_output) && !t->minimized) {
-			t->anim_x = t->target_x;
-			t->anim_y = t->target_y - 14;
-			wlr_scene_node_set_position(&t->scene_tree->node, (int)llround(t->anim_x), (int)llround(t->anim_y));
-			t->animating_pos = true;
+			if (t != grabbed) {
+				t->anim_x = t->target_x;
+				t->anim_y = t->target_y - 14;
+				wlr_scene_node_set_position(&t->scene_tree->node, (int)llround(t->anim_x), (int)llround(t->anim_y));
+				t->animating_pos = true;
+			} else {
+				t->animating_pos = false;
+			}
 			t->anim_alpha = 0.25;
 			t->target_alpha = 1.0;
 			t->vel_alpha = 0.0;
 			t->animating_alpha = true;
 			apply_toplevel_opacity(t);
 		}
+	}
+	if (grabbed) {
+		rescale_grab_after_resize(server, grabbed, old_grab_fw, old_grab_fh);
+		int gnx = (int)(server->cursor->x - server->grab_x);
+		int gny = (int)(server->cursor->y - server->grab_y);
+		grabbed->animating_pos = false;
+		wlr_scene_node_set_enabled(&grabbed->scene_tree->node, true);
+		wlr_scene_node_set_enabled(&grabbed->content_tree->node, true);
+		wlr_scene_node_set_position(&grabbed->scene_tree->node, gnx, gny);
+		wlr_scene_node_raise_to_top(&grabbed->scene_tree->node);
+		raise_overlays(server);
 	}
 }
 
@@ -8120,7 +8221,14 @@ static void process_cursor_move(struct wm_server *server) {
 				}
 			}
 			update_toplevel_decorations(toplevel);
-			if ((old_out && old_out->tiling_mode) || cur_out->tiling_mode) layout_tiling(server, NULL);
+			if (server->overview_mode) {
+				layout_overview(server);
+				rescale_grab_after_resize(server, toplevel, old_fw, old_fh);
+				nx = (int)(server->cursor->x - server->grab_x);
+				ny = (int)(server->cursor->y - server->grab_y);
+			} else if ((old_out && old_out->tiling_mode) || cur_out->tiling_mode) {
+				layout_tiling(server, NULL);
+			}
 		}
 	}
 
@@ -8130,7 +8238,7 @@ static void process_cursor_move(struct wm_server *server) {
 	wlr_scene_node_raise_to_top(&toplevel->scene_tree->node);
 	raise_overlays(server);
 
-	if (toplevel_is_tiled(toplevel)) {
+	if (!server->overview_mode && toplevel_is_tiled(toplevel)) {
 		double cx = nx + toplevel->frame_w / 2.0;
 		struct wm_output *tout = output_for_toplevel(toplevel);
 		struct wm_toplevel *left = NULL;
@@ -8551,7 +8659,10 @@ static void process_cursor_motion(struct wm_server *server, uint32_t time) {
 			(int)llround(server->cursor->x), (int)llround(server->cursor->y));
 		wlr_scene_node_raise_to_top(&server->drag_icon_tree->node);
 	}
-	if (surface) {
+	if (server->overview_mode) {
+		wlr_cursor_set_xcursor(server->cursor, server->cursor_mgr, "default");
+		wlr_seat_pointer_clear_focus(server->seat);
+	} else if (surface) {
 		wlr_seat_pointer_notify_enter(server->seat, surface, sx, sy);
 		wlr_seat_pointer_notify_motion(server->seat, time, sx, sy);
 	} else {
@@ -9514,7 +9625,7 @@ static void hide_control_center(struct wm_server *server) {
 	server->cc_active = false;
 	if (server->cc_tree && !server->cc_closing) {
 		server->cc_closing = true;
-		server->cc_target_y = server->cc_anim_y - 12.0;
+		server->cc_target_y = server->cc_anim_y - 14.0;
 		server->cc_vel_y = 0.0;
 		server->cc_animating = true;
 		server->cc_vel_alpha = 0.0;
@@ -9973,7 +10084,7 @@ static void hide_power_menu(struct wm_server *server) {
 	server->pm_active = false;
 	if (server->pm_tree && !server->pm_closing) {
 		server->pm_closing = true;
-		server->pm_target_y = server->pm_anim_y + 12.0;
+		server->pm_target_y = server->pm_anim_y - 14.0;
 		server->pm_vel_y = 0.0;
 		server->pm_animating = true;
 		server->pm_vel_alpha = 0.0;
@@ -10134,7 +10245,7 @@ static void hide_polkit_modal(struct wm_server *server) {
 	server->pk_active = false;
 	if (server->pk_tree && !server->pk_closing) {
 		server->pk_closing = true;
-		server->pk_target_y = server->pk_anim_y + 12.0;
+		server->pk_target_y = server->pk_anim_y - 14.0;
 		server->pk_vel_y = 0.0;
 		server->pk_animating = true;
 		server->pk_vel_alpha = 0.0;
@@ -13572,6 +13683,7 @@ static void server_cursor_button(struct wl_listener *listener, void *data) {
 			reset_cursor_mode(server);
 			return;
 		}
+		if (server->overview_mode) return;
 		wlr_seat_pointer_notify_button(server->seat, event->time_msec, event->button, event->state);
 		return;
 	}
@@ -13611,6 +13723,7 @@ static void server_cursor_button(struct wl_listener *listener, void *data) {
 		focus_toplevel(toplevel);
 		if (surface == NULL && handle_decoration_click(toplevel, event->button)) return;
 	}
+	if (server->overview_mode) return;
 
 	wlr_seat_pointer_notify_button(server->seat, event->time_msec, event->button, event->state);
 }
@@ -13723,6 +13836,7 @@ static void server_cursor_axis(struct wl_listener *listener, void *data) {
 		}
 		return;
 	}
+	if (server->overview_mode) return;
 	wlr_seat_pointer_notify_axis(
 		server->seat,
 		event->time_msec,
