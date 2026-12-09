@@ -6101,12 +6101,17 @@ static void desktop_get_ws_dir(struct wm_server *server, char *out, size_t out_s
 static void desktop_save_positions(struct wm_server *server) {
 	const char *home = getenv("HOME");
 	if (!home || !home[0]) return;
-	char path[512];
+	char cdir[600];
+	snprintf(cdir, sizeof(cdir), "%.512s/.cache", home);
+	mkdir(cdir, 0755);
+	snprintf(cdir, sizeof(cdir), "%.512s/.cache/win", home);
+	mkdir(cdir, 0755);
+	char path[640];
 	int ws = desktop_current_ws(server);
 	if (ws <= 0) {
-		snprintf(path, sizeof(path), "%s/.config/win/desktop_positions.txt", home);
+		snprintf(path, sizeof(path), "%s/desktop_positions.txt", cdir);
 	} else {
-		snprintf(path, sizeof(path), "%s/.config/win/desktop_positions_ws%d.txt", home, ws);
+		snprintf(path, sizeof(path), "%s/desktop_positions_ws%d.txt", cdir, ws);
 	}
 	FILE *f = fopen(path, "w");
 	if (!f) return;
@@ -6135,13 +6140,21 @@ static void desktop_load_saved_pos_table(int ws, struct desktop_saved_pos_table 
 	tbl->count = 0;
 	const char *home = getenv("HOME");
 	if (!home || !home[0]) return;
-	char path[512];
+	char path[640];
 	if (ws <= 0) {
-		snprintf(path, sizeof(path), "%s/.config/win/desktop_positions.txt", home);
+		snprintf(path, sizeof(path), "%.512s/.cache/win/desktop_positions.txt", home);
 	} else {
-		snprintf(path, sizeof(path), "%s/.config/win/desktop_positions_ws%d.txt", home, ws);
+		snprintf(path, sizeof(path), "%.512s/.cache/win/desktop_positions_ws%d.txt", home, ws);
 	}
 	FILE *f = fopen(path, "r");
+	if (!f) {
+		if (ws <= 0) {
+			snprintf(path, sizeof(path), "%.512s/.config/win/desktop_positions.txt", home);
+		} else {
+			snprintf(path, sizeof(path), "%.512s/.config/win/desktop_positions_ws%d.txt", home, ws);
+		}
+		f = fopen(path, "r");
+	}
 	if (!f) return;
 	char line[512];
 	while (fgets(line, sizeof(line), f) && tbl->count < 260) {
