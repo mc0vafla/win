@@ -1551,7 +1551,6 @@ static struct wlr_buffer *load_papirus_icon_by_names(
 	return NULL;
 }
 
-
 static void desktop_md5_hex(const char *msg, char out_hex[33]) {
 	static const uint32_t k[64] = {
 		0xd76aa478,0xe8c7b756,0x242070db,0xc1bdceee,0xf57c0faf,0x4787c62a,0xa8304613,0xfd469501,
@@ -6593,7 +6592,6 @@ static void toggle_show_desktop(struct wm_server *server) {
 	}
 }
 
-
 static void desktop_rescan_ws(struct wm_server *server, int ws) {
 	if (!server->desktop_tree || ws < 0 || ws >= MAX_WORKSPACES) return;
 	bool is_cur = (ws == desktop_current_ws(server));
@@ -6823,7 +6821,6 @@ static void desktop_rescan_and_render(struct wm_server *server) {
 		}
 	}
 }
-
 
 struct desktop_drop_ctx {
 	struct wm_server *server;
@@ -7092,7 +7089,6 @@ static void desktop_update_rubber_band(struct wm_server *server) {
 		desktop_update_item_selection(server, i);
 	}
 }
-
 
 enum {
 	DMENU_OPEN = 1,
@@ -8035,7 +8031,10 @@ static void scale_buffer_iter(
 					.width = (double)cw_use * vx_scale,
 					.height = (double)ch_use * vy_scale
 				};
-				wlr_scene_buffer_set_source_box(buffer, &crop);
+				if (fabs(buffer->src_box.x - crop.x) > 1e-4 || fabs(buffer->src_box.y - crop.y) > 1e-4 ||
+				    fabs(buffer->src_box.width - crop.width) > 1e-4 || fabs(buffer->src_box.height - crop.height) > 1e-4) {
+					wlr_scene_buffer_set_source_box(buffer, &crop);
+				}
 			} else if (sw_s > 0 && sh_s > 0 && buf_w > 0 && buf_h > 0) {
 				double sx_scale = (double)buf_w / (double)sw_s;
 				double sy_scale = (double)buf_h / (double)sh_s;
@@ -8049,11 +8048,14 @@ static void scale_buffer_iter(
 				if (cy + ch_c > buf_h) ch_c = buf_h - cy;
 				if (cw_c > 0.0 && ch_c > 0.0) {
 					struct wlr_fbox crop = { .x = cx, .y = cy, .width = cw_c, .height = ch_c };
-					wlr_scene_buffer_set_source_box(buffer, &crop);
+					if (fabs(buffer->src_box.x - crop.x) > 1e-4 || fabs(buffer->src_box.y - crop.y) > 1e-4 ||
+					    fabs(buffer->src_box.width - crop.width) > 1e-4 || fabs(buffer->src_box.height - crop.height) > 1e-4) {
+						wlr_scene_buffer_set_source_box(buffer, &crop);
+					}
 				} else {
 					wlr_scene_buffer_set_source_box(buffer, NULL);
 				}
-			} else {
+			} else if (buffer->src_box.width > 0 || buffer->src_box.height > 0) {
 				wlr_scene_buffer_set_source_box(buffer, NULL);
 			}
 			int dw = (int)llround(cw_use * sc);
@@ -8102,7 +8104,10 @@ static void scale_buffer_iter(
 				double sx_s = (double)buffer->buffer->width / bw;
 				double sy_s = (double)buffer->buffer->height / bh;
 				struct wlr_fbox scrop = { .x = 0.0, .y = 0.0, .width = vis_bw * sx_s, .height = vis_bh * sy_s };
-				wlr_scene_buffer_set_source_box(buffer, &scrop);
+				if (fabs(buffer->src_box.x - scrop.x) > 1e-4 || fabs(buffer->src_box.y - scrop.y) > 1e-4 ||
+				    fabs(buffer->src_box.width - scrop.width) > 1e-4 || fabs(buffer->src_box.height - scrop.height) > 1e-4) {
+					wlr_scene_buffer_set_source_box(buffer, &scrop);
+				}
 			} else if (buffer->src_box.width > 0 || buffer->src_box.height > 0) {
 				wlr_scene_buffer_set_source_box(buffer, NULL);
 			}
@@ -11202,7 +11207,6 @@ static void process_cursor_resize(struct wm_server *server) {
 	}
 	server->resize_pending = true;
 
-	/* Resize deferred until mouse release to avoid configure storms/artifacts */
 }
 
 static void update_pointer_constraint(struct wm_server *server);
@@ -11710,6 +11714,23 @@ static void server_cursor_motion(struct wl_listener *listener, void *data) {
 		dx = nx - sx;
 		dy = ny - sy;
 	}
+	if (server->cursor_mode == CURSOR_RESIZE && server->grabbed_toplevel) {
+		struct wm_output *rout = output_for_toplevel(server->grabbed_toplevel);
+		if (rout && rout->wlr_output) {
+			struct wlr_box rob = {0};
+			wlr_output_layout_get_box(server->output_layout, rout->wlr_output, &rob);
+			if (rob.width > 0 && rob.height > 0) {
+				double nx = server->cursor->x + dx;
+				double ny = server->cursor->y + dy;
+				if (nx < rob.x) nx = rob.x;
+				if (nx > rob.x + rob.width - 1) nx = rob.x + rob.width - 1;
+				if (ny < rob.y) ny = rob.y;
+				if (ny > rob.y + rob.height - 1) ny = rob.y + rob.height - 1;
+				dx = nx - server->cursor->x;
+				dy = ny - server->cursor->y;
+			}
+		}
+	}
 	wlr_cursor_move(server->cursor, &event->pointer->base, dx, dy);
 	process_cursor_motion(server, event->time_msec);
 }
@@ -11727,6 +11748,24 @@ static void server_cursor_motion_absolute(
 		return;
 	}
 	wlr_cursor_warp_absolute(server->cursor, &event->pointer->base, event->x, event->y);
+	if (server->cursor_mode == CURSOR_RESIZE && server->grabbed_toplevel) {
+		struct wm_output *rout = output_for_toplevel(server->grabbed_toplevel);
+		if (rout && rout->wlr_output) {
+			struct wlr_box rob = {0};
+			wlr_output_layout_get_box(server->output_layout, rout->wlr_output, &rob);
+			if (rob.width > 0 && rob.height > 0) {
+				double nx = server->cursor->x;
+				double ny = server->cursor->y;
+				if (nx < rob.x) nx = rob.x;
+				if (nx > rob.x + rob.width - 1) nx = rob.x + rob.width - 1;
+				if (ny < rob.y) ny = rob.y;
+				if (ny > rob.y + rob.height - 1) ny = rob.y + rob.height - 1;
+				if (nx != server->cursor->x || ny != server->cursor->y) {
+					wlr_cursor_warp_closest(server->cursor, NULL, nx, ny);
+				}
+			}
+		}
+	}
 	process_cursor_motion(server, event->time_msec);
 }
 
@@ -14516,7 +14555,6 @@ static void render_sys_panel_ui(struct wm_server *server) {
 	}
 	bi++;
 
-
 	for (int i = 0; i < bi; i++) {
 		int ry = 44 + i * 42;
 		int sy = ry + 22;
@@ -16724,6 +16762,7 @@ static void server_cursor_button(struct wl_listener *listener, void *data) {
 						}
 						slot_i++;
 					}
+					return;
 				}
 			}
 		}
@@ -18555,7 +18594,8 @@ static void output_frame(struct wl_listener *listener, void *data) {
 		struct wm_toplevel *t;
 		wl_list_for_each(t, &server->toplevels, link) {
 			struct wm_output *tout = output_for_toplevel(t);
-			double sc = (t->ov_win_scale > 0.05) ? t->ov_win_scale : (tout ? tout->ov_scale : 0.0);
+			if (tout != output) continue;
+			double sc = (t->ov_win_scale > 0.05) ? t->ov_win_scale : tout->ov_scale;
 			if (!t->minimized && sc > 0.05) {
 				apply_overview_scale(t, sc);
 			}
