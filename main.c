@@ -1251,6 +1251,7 @@ static struct wlr_buffer *load_svg_via_rsvg_sized(const char *path, int sz) {
 
 	pid_t pid = fork();
 	if (pid == 0) {
+		setpriority(PRIO_PROCESS, 0, 10);
 		close(pipefd[0]);
 		dup2(pipefd[1], STDOUT_FILENO);
 		close(pipefd[1]);
@@ -1276,6 +1277,7 @@ static struct wlr_buffer *load_svg_via_rsvg(const char *path) {
 
 	pid_t pid = fork();
 	if (pid == 0) {
+		setpriority(PRIO_PROCESS, 0, 10);
 		close(pipefd[0]);
 		dup2(pipefd[1], STDOUT_FILENO);
 		close(pipefd[1]);
@@ -1651,6 +1653,7 @@ static void desktop_request_tumbler(const char *uri, const char *mime) {
 	if (!uri || !mime) return;
 	pid_t pid = fork();
 	if (pid == 0) {
+		setpriority(PRIO_PROCESS, 0, 0);
 		if (fork() != 0) _exit(0);
 		int devnull = open("/dev/null", O_RDWR);
 		if (devnull >= 0) {
@@ -2713,6 +2716,7 @@ static void schedule_malloc_trim(struct wm_server *server) {
 
 static void *worker_thread_main(void *arg) {
 	struct wm_server *server = arg;
+	setpriority(PRIO_PROCESS, 0, 10);
 	for (;;) {
 		pthread_mutex_lock(&server->queue_mutex);
 		while (server->task_head == NULL && !server->workers_stop) {
@@ -2730,6 +2734,7 @@ static void *worker_thread_main(void *arg) {
 		if (task->type == TASK_SPAWN) {
 			pid_t pid = fork();
 			if (pid == 0) {
+				setpriority(PRIO_PROCESS, 0, 0);
 				struct sigaction dfl = {0};
 				dfl.sa_handler = SIG_DFL;
 				sigaction(SIGCHLD, &dfl, NULL);
@@ -2774,27 +2779,6 @@ static void *worker_thread_main(void *arg) {
 			free(task->payload);
 		} else if (task->type == TASK_SCAN_APPS) {
 			scan_desktop_apps(server);
-			int n_apps = server->app_count;
-			struct wm_task *batch_head = NULL, *batch_tail = NULL;
-			for (int ai = 0; ai < n_apps && !server->workers_stop; ai++) {
-				if (!server->apps[ai].icon[0] || server->apps[ai].icon_buf) continue;
-				struct wm_task *it = calloc(1, sizeof(*it));
-				if (!it) continue;
-				it->type = TASK_LOAD_APP_ICON;
-				it->arg_int = ai;
-				snprintf(it->cmd, sizeof(it->cmd), "%.255s", server->apps[ai].icon);
-				if (batch_tail) batch_tail->next = it;
-				else batch_head = it;
-				batch_tail = it;
-			}
-			if (batch_head) {
-				pthread_mutex_lock(&server->queue_mutex);
-				if (server->task_tail) server->task_tail->next = batch_head;
-				else server->task_head = batch_head;
-				server->task_tail = batch_tail;
-				pthread_cond_broadcast(&server->queue_cond);
-				pthread_mutex_unlock(&server->queue_mutex);
-			}
 			uint64_t one = 1;
 			ssize_t ignored = write(server->notify_fd, &one, sizeof(one));
 			(void)ignored;
@@ -3852,7 +3836,7 @@ static void init_worker_pool(struct wm_server *server) {
 	pthread_attr_setstacksize(&attr, 128 * 1024);
 
 	long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
-	int wcnt = (ncpu >= WM_MAX_WORKERS) ? WM_MAX_WORKERS : (ncpu >= 4 ? (int)ncpu : 4);
+	int wcnt = (ncpu >= 4) ? 4 : (ncpu >= 2 ? (int)ncpu : 2);
 	server->worker_count = wcnt;
 	for (int i = 0; i < server->worker_count; i++) {
 		pthread_create(&server->workers[i], &attr, worker_thread_main, server);
@@ -6008,6 +5992,7 @@ struct wm_blur_arg {
 };
 
 static void *wallpaper_blur_worker(void *arg) {
+	setpriority(PRIO_PROCESS, 0, 10);
 	struct wm_blur_arg *ba = arg;
 	struct wm_blur_ctx *c = ba->ctx;
 	int tid = ba->tid;
@@ -6105,6 +6090,7 @@ static struct wlr_buffer *load_wallpaper_buffer(const char *raw_path, bool blur)
 		if (pipe(pipefd) == 0) {
 			pid_t pid = fork();
 			if (pid == 0) {
+				setpriority(PRIO_PROCESS, 0, 10);
 				close(pipefd[0]);
 				dup2(pipefd[1], STDOUT_FILENO);
 				close(pipefd[1]);
@@ -13008,7 +12994,7 @@ static void render_control_center_ui(struct wm_server *server) {
 	char nhdr[32];
 	snprintf(nhdr, sizeof(nhdr), "Notifications (%d)", server->notif_count);
 	fb_draw_text(px, w, w, h, 14, 260, 2, 0xFFB8B4AE, nhdr);
-	fb_draw_text(px, w, w, h, w - 74, 260, 2, 0xFFE66B80, "Clear");
+	fb_draw_text(px, w, w, h, w - 84, 260, 2, 0xFFE66B80, "Clear");
 	for (int i = 0; i < n_show; i++) {
 		int ni = server->notif_count - 1 - (server->notif_scroll + i);
 		const char *hdr = server->notifs[ni].summary[0] ? server->notifs[ni].summary : server->notifs[ni].app;
@@ -13055,7 +13041,7 @@ static void render_control_center_ui(struct wm_server *server) {
 	cairo_set_source_rgba(cr, 0.72, 0.70, 0.68, 1.0);
 	pango_layout_set_text(layout, nhdr, -1); cairo_move_to(cr, 14, 258); pango_cairo_show_layout(cr, layout);
 	cairo_set_source_rgba(cr, 0.90, 0.42, 0.50, 1.0);
-	pango_layout_set_text(layout, "Clear", -1); cairo_move_to(cr, w - 54, 258); pango_cairo_show_layout(cr, layout);
+	pango_layout_set_text(layout, "Clear", -1); cairo_move_to(cr, w - 64, 258); pango_cairo_show_layout(cr, layout);
 	cairo_set_source_rgba(cr, 0.90, 0.89, 0.88, 1.0);
 	pango_layout_set_single_paragraph_mode(layout, TRUE);
 	for (int i = 0; i < n_show; i++) {
@@ -16477,6 +16463,7 @@ static void start_xwayland_satellite(struct wm_server *server) {
 	if (!disp[0]) return;
 	pid_t pid = fork();
 	if (pid == 0) {
+		setpriority(PRIO_PROCESS, 0, 0);
 		struct sigaction dfl = {0};
 		dfl.sa_handler = SIG_DFL;
 		sigaction(SIGCHLD, &dfl, NULL);
@@ -16773,7 +16760,7 @@ static void server_cursor_button(struct wl_listener *listener, void *data) {
 				}
 				pthread_mutex_unlock(&server->cc_mutex);
 				poll_cc_async(server);
-			} else if (ly >= 254 && ly < 278 && lx >= server->cc_w - 80) {
+			} else if (ly >= 254 && ly < 278 && lx >= server->cc_w - 90) {
 				server->notif_count = 0;
 				render_notif_toasts(server);
 				render_control_center_ui(server);
@@ -20486,6 +20473,7 @@ int main(int argc, char *argv[]) {
 				if (access(bus_sock, F_OK) != 0) {
 					pid_t db_pid = fork();
 					if (db_pid == 0) {
+						setpriority(PRIO_PROCESS, 0, 0);
 						struct sigaction dfl = {0};
 						dfl.sa_handler = SIG_DFL;
 						sigaction(SIGCHLD, &dfl, NULL);
@@ -20529,6 +20517,7 @@ int main(int argc, char *argv[]) {
 		}
 		pid_t env_pid = fork();
 		if (env_pid == 0) {
+			setpriority(PRIO_PROCESS, 0, 0);
 			struct sigaction dfl = {0};
 			dfl.sa_handler = SIG_DFL;
 			sigaction(SIGCHLD, &dfl, NULL);
