@@ -237,6 +237,7 @@ struct wm_config {
 	uint32_t test_mod_mask;
 	char renderer[32];
 	int border_px;
+	float default_proportion;
 	int titlebar_h;
 	int corner_radius;
 	float accent_color[4];
@@ -1961,6 +1962,66 @@ static void add_default_binds(struct wm_config *cfg) {
 	}
 }
 
+static bool next_rule_token(char **cursor, char *out, size_t out_sz) {
+	if (!cursor || !*cursor || !out || out_sz == 0) return false;
+	char *p = *cursor;
+	while (*p == ' ' || *p == '\t') p++;
+	if (*p == '\0') {
+		*cursor = p;
+		return false;
+	}
+	size_t len = 0;
+	char quote = 0;
+	while (*p != '\0') {
+		if (!quote && (*p == ' ' || *p == '\t')) break;
+		if (!quote && (*p == '"' || *p == '\'')) {
+			quote = *p++;
+			continue;
+		}
+		if (quote && *p == quote) {
+			quote = 0;
+			p++;
+			continue;
+		}
+		if (quote && *p == '\\' && (p[1] == quote || p[1] == '\\')) {
+			p++;
+		}
+		if (len + 1 < out_sz) out[len++] = *p;
+		p++;
+	}
+	out[len] = '\0';
+	*cursor = p;
+	return true;
+}
+
+static bool wm_wildcard_match(const char *pattern, const char *str) {
+	if (!pattern || !pattern[0]) return true;
+	if (!str) str = "";
+	if (!strchr(pattern, '*') && !strchr(pattern, '?')) {
+		return str[0] != '\0' && strcasestr(str, pattern) != NULL;
+	}
+	const char *p = pattern;
+	const char *s = str;
+	const char *star = NULL;
+	const char *ss = NULL;
+	while (*s) {
+		if (*p == '*') {
+			star = p++;
+			ss = s;
+		} else if (*p == '?' || tolower((unsigned char)*p) == tolower((unsigned char)*s)) {
+			p++;
+			s++;
+		} else if (star) {
+			p = star + 1;
+			s = ++ss;
+		} else {
+			return false;
+		}
+	}
+	while (*p == '*') p++;
+	return *p == '\0';
+}
+
 static void write_default_config(const char *path) {
 	FILE *f = fopen(path, "w");
 	if (!f) return;
@@ -1972,6 +2033,7 @@ static void write_default_config(const char *path) {
 		"test_mod = alt\n"
 		"renderer = auto\n"
 		"border_px = 2\n"
+		"default_proportion = 0.6\n"
 		"titlebar_h = 0\n"
 		"corner_radius = 7\n"
 		"accent_color = #db6d6d80\n"
@@ -2051,6 +2113,7 @@ static void write_default_config(const char *path) {
 		"notif_timeout = 5000\n"
 		"\n[window_rules]\n"
 		"# rule = app_id:l-term proportion=0.5\n"
+		"# rule = title:\"*Mozilla Firefox*\" proportion=0.8\n"
 		"# rule = app_id:mpv float\n"
 		"r = reload\n"
 		"\n[desktop]\n"
@@ -2215,6 +2278,7 @@ static void load_config(struct wm_server *server) {
 	cfg->test_mod_mask = WLR_MODIFIER_ALT;
 	snprintf(cfg->renderer, sizeof(cfg->renderer), "auto");
 	cfg->border_px = DEFAULT_BORDER_PX;
+	cfg->default_proportion = 0.6f;
 	cfg->titlebar_h = DEFAULT_TITLEBAR_H;
 	cfg->corner_radius = 7;
 	parse_hex_color("#db6d6d80", cfg->accent_color, 1.0f);
@@ -2301,6 +2365,9 @@ static void load_config(struct wm_server *server) {
 			else if (strcasecmp(key, "border_px") == 0) {
 				int v = atoi(val);
 				if (v >= 0 && v <= 10) cfg->border_px = v;
+			} else if (strcasecmp(key, "default_proportion") == 0 || strcasecmp(key, "proportion") == 0) {
+				float p = strtof(val, NULL);
+				if (p >= 0.05f && p <= 1.0f) cfg->default_proportion = p;
 			} else if (strcasecmp(key, "titlebar_h") == 0) {
 				int v = atoi(val);
 				if (v >= 0 && v <= 48) cfg->titlebar_h = v;
@@ -2568,20 +2635,25 @@ static void load_config(struct wm_server *server) {
 				int v = atoi(val);
 				if (v >= 1000 && v <= 30000) cfg->cc_notif_timeout = v;
 			}
-		} else if (strcasecmp(section, "window_rules") == 0 && strcasecmp(key, "rule") == 0) {
-			if (cfg->window_rule_count < MAX_WINDOW_RULES) {
+		} else if (strcasecmp(section, "window_rules") == 0) {
+			if (strcasecmp(key, "default_proportion") == 0 || strcasecmp(key, "proportion") == 0) {
+				float p = strtof(val, NULL);
+				if (p >= 0.05f && p <= 1.0f) cfg->default_proportion = p;
+			} else if (strcasecmp(key, "rule") == 0 && cfg->window_rule_count < MAX_WINDOW_RULES) {
 				struct wm_window_rule *r = &cfg->window_rules[cfg->window_rule_count];
 				memset(r, 0, sizeof(*r));
 				r->workspace = -1;
-				char buf[512];
-				snprintf(buf, sizeof(buf), "%s", val);
-				char *savep = NULL;
-				char *tok = strtok_r(buf, " \t", &savep);
-				while (tok) {
+				char *cursor = val;
+				char tok[512];
+				while (next_rule_token(&cursor, tok, sizeof(tok))) {
 					if (strncasecmp(tok, "app_id:", 7) == 0) {
-						snprintf(r->app_id, sizeof(r->app_id), "%s", tok + 7);
+						snprintf(r->app_id, sizeof(r->app_id), "%.*s", (int)(sizeof(r->app_id) - 1), tok + 7);
 					} else if (strncasecmp(tok, "title:", 6) == 0) {
-						snprintf(r->title, sizeof(r->title), "%s", tok + 6);
+						snprintf(r->title, sizeof(r->title), "%.*s", (int)(sizeof(r->title) - 1), tok + 6);
+					} else if (strncasecmp(tok, "name:", 5) == 0) {
+						snprintf(r->title, sizeof(r->title), "%.*s", (int)(sizeof(r->title) - 1), tok + 5);
+					} else if (strcmp(tok, "*") == 0) {
+						snprintf(r->app_id, sizeof(r->app_id), "*");
 					} else if (strncasecmp(tok, "width=", 6) == 0) {
 						r->width = atoi(tok + 6);
 					} else if (strncasecmp(tok, "proportion=", 11) == 0) {
@@ -2593,9 +2665,9 @@ static void load_config(struct wm_server *server) {
 						if (wv >= 1 && wv <= MAX_WORKSPACES) r->workspace = wv - 1;
 						else if (wv == 0) r->workspace = 0;
 					} else if (strncasecmp(tok, "monitor=", 8) == 0) {
-						snprintf(r->monitor, sizeof(r->monitor), "%s", tok + 8);
+						snprintf(r->monitor, sizeof(r->monitor), "%.*s", (int)(sizeof(r->monitor) - 1), tok + 8);
 					} else if (strncasecmp(tok, "output=", 7) == 0) {
-						snprintf(r->monitor, sizeof(r->monitor), "%s", tok + 7);
+						snprintf(r->monitor, sizeof(r->monitor), "%.*s", (int)(sizeof(r->monitor) - 1), tok + 7);
 					} else if (strcasecmp(tok, "float") == 0) {
 						r->has_floating = true; r->floating = true;
 					} else if (strcasecmp(tok, "tile") == 0) {
@@ -2603,7 +2675,6 @@ static void load_config(struct wm_server *server) {
 					} else if (strcasecmp(tok, "fullscreen") == 0) {
 						r->fullscreen = true;
 					}
-					tok = strtok_r(NULL, " \t", &savep);
 				}
 				if (r->app_id[0] || r->title[0]) cfg->window_rule_count++;
 			}
@@ -3950,7 +4021,7 @@ static void apply_toplevel_opacity(struct wm_toplevel *t);
 static void get_tile_content_size(struct wm_toplevel *t, struct wm_output *out, int *out_cw, int *out_ch) {
 	struct wlr_box ob = {0};
 	effective_output_box(t->server, out, &ob);
-	int col_w = (int)llround((ob.width - 2 * TILING_GAP) * 0.6) - 2 * TILING_ACTIVE_BORDER_PX;
+	int col_w = (int)llround((ob.width - 2 * TILING_GAP) * t->server->cfg.default_proportion) - 2 * TILING_ACTIVE_BORDER_PX;
 	if (col_w < 120) col_w = 120;
 	int max_w = ob.width - 2 * TILING_GAP - 2 * TILING_ACTIVE_BORDER_PX;
 	int cw = (t->tile_width > 0) ? t->tile_width : col_w;
@@ -4129,7 +4200,7 @@ static void layout_tiling(struct wm_server *server, struct wm_toplevel *focused_
 		}
 		if (count == 0) continue;
 
-		int col_w = (int)llround((out_box.width - 2 * TILING_GAP) * 0.6) - 2 * TILING_ACTIVE_BORDER_PX;
+		int col_w = (int)llround((out_box.width - 2 * TILING_GAP) * server->cfg.default_proportion) - 2 * TILING_ACTIVE_BORDER_PX;
 		int col_h = out_box.height - 2 * TILING_GAP - 2 * TILING_ACTIVE_BORDER_PX;
 		if (col_w < 120) col_w = 120;
 		if (col_h < 120) col_h = 120;
@@ -4759,7 +4830,7 @@ static int anim_timer_cb(void *data) {
 				}
 			}
 			if (count == 0) continue;
-			int col_w = (int)llround((out_box.width - 2 * TILING_GAP) * 0.6) - 2 * TILING_ACTIVE_BORDER_PX;
+			int col_w = (int)llround((out_box.width - 2 * TILING_GAP) * server->cfg.default_proportion) - 2 * TILING_ACTIVE_BORDER_PX;
 			if (col_w < 120) col_w = 120;
 			int full_col_w = col_w + 2 * TILING_ACTIVE_BORDER_PX;
 
@@ -9809,13 +9880,16 @@ static void apply_window_rules(struct wm_toplevel *t) {
 	const char *ttl = (t->xdg_toplevel && t->xdg_toplevel->title) ? t->xdg_toplevel->title : "";
 	for (int i = 0; i < server->cfg.window_rule_count; i++) {
 		struct wm_window_rule *r = &server->cfg.window_rules[i];
-		if (r->app_id[0] && (!aid[0] || strcasestr(aid, r->app_id) == NULL)) continue;
-		if (r->title[0] && (!ttl[0] || strcasestr(ttl, r->title) == NULL)) continue;
+		if (r->app_id[0] && !wm_wildcard_match(r->app_id, aid)) continue;
+		if (r->title[0] && !wm_wildcard_match(r->title, ttl)) continue;
 		if (r->has_floating) t->force_floating = r->floating;
 		if (r->monitor[0]) {
 			struct wm_output *mo;
 			wl_list_for_each(mo, &server->outputs, link) {
-				if (mo->wlr_output && mo->wlr_output->name && strcasecmp(mo->wlr_output->name, r->monitor) == 0) {
+				if (mo->wlr_output && mo->wlr_output->name &&
+				    (strchr(r->monitor, '*') || strchr(r->monitor, '?')
+				     ? wm_wildcard_match(r->monitor, mo->wlr_output->name)
+				     : strcasecmp(mo->wlr_output->name, r->monitor) == 0)) {
 					bool changed_out = (t->output != mo);
 					t->output = mo;
 					if (changed_out && r->workspace < 0) t->workspace = mo->active_ws;
@@ -10692,7 +10766,7 @@ static void toggle_tiling_mode(struct wm_server *server) {
 						if (!t->minimized && !t->force_floating && output_for_toplevel(t) == cur_out && t->workspace == ws) count++;
 					}
 					if (count == 0) continue;
-					int col_w = (int)llround((out_box.width - 2 * TILING_GAP) * 0.6) - 2 * TILING_ACTIVE_BORDER_PX;
+					int col_w = (int)llround((out_box.width - 2 * TILING_GAP) * server->cfg.default_proportion) - 2 * TILING_ACTIVE_BORDER_PX;
 					int col_h = out_box.height - 2 * TILING_GAP - 2 * TILING_ACTIVE_BORDER_PX;
 					if (col_w < 120) col_w = 120;
 					if (col_h < 120) col_h = 120;
@@ -17440,7 +17514,7 @@ static void adjust_tile_width(struct wm_server *server, int delta_pct) {
 	if (!out) return;
 	struct wlr_box out_box;
 	wlr_output_layout_get_box(server->output_layout, out->wlr_output, &out_box);
-	int def_w = (int)llround((out_box.width - 2 * TILING_GAP) * 0.6) - 2 * TILING_ACTIVE_BORDER_PX;
+	int def_w = (int)llround((out_box.width - 2 * TILING_GAP) * server->cfg.default_proportion) - 2 * TILING_ACTIVE_BORDER_PX;
 	if (def_w < 120) def_w = 120;
 	int base_w = t->animating_tile_w ? (int)llround(t->target_tile_w) : (t->tile_width > 0 ? t->tile_width : (t->xdg_toplevel->base->geometry.width > 0 ? t->xdg_toplevel->base->geometry.width : def_w));
 	int step = (out_box.width * delta_pct) / 100;
@@ -17634,7 +17708,7 @@ static void toggle_col_width_full(struct wm_server *server) {
 	wlr_output_layout_get_box(server->output_layout, out->wlr_output, &ob);
 	int full_w = ob.width - 2 * TILING_GAP - 2 * TILING_ACTIVE_BORDER_PX;
 	if (full_w < 120) full_w = 120;
-	int def_w = (int)llround((ob.width - 2 * TILING_GAP) * 0.6) - 2 * TILING_ACTIVE_BORDER_PX;
+	int def_w = (int)llround((ob.width - 2 * TILING_GAP) * server->cfg.default_proportion) - 2 * TILING_ACTIVE_BORDER_PX;
 	if (def_w < 120) def_w = 120;
 	int cur_w = t->animating_tile_w ? (int)llround(t->target_tile_w) : (t->tile_width > 0 ? t->tile_width : def_w);
 	if (!t->animating_tile_w) {
@@ -17663,8 +17737,8 @@ static void toggle_window_floating(struct wm_server *server) {
 		}
 		struct wlr_box ob = {0};
 		if (out) effective_output_box(server, out, &ob);
-		int fw = (t->has_pre_tile_geo && t->pre_tile_geo.width > 120) ? t->pre_tile_geo.width : (ob.width > 200 ? (int)llround(ob.width * 0.6) : 800);
-		int fh = (t->has_pre_tile_geo && t->pre_tile_geo.height > 120) ? t->pre_tile_geo.height : (ob.height > 200 ? (int)llround(ob.height * 0.6) : 600);
+		int fw = (t->has_pre_tile_geo && t->pre_tile_geo.width > 120) ? t->pre_tile_geo.width : (ob.width > 200 ? (int)llround(ob.width * server->cfg.default_proportion) : 800);
+		int fh = (t->has_pre_tile_geo && t->pre_tile_geo.height > 120) ? t->pre_tile_geo.height : (ob.height > 200 ? (int)llround(ob.height * server->cfg.default_proportion) : 600);
 		if (ob.width > 40 && fw > ob.width - 24) fw = ob.width - 24;
 		if (ob.height > 40 && fh > ob.height - 24) fh = ob.height - 24;
 		int fx = t->has_pre_tile_geo ? t->pre_tile_geo.x : (ob.x + (ob.width - fw) / 2);
@@ -17716,7 +17790,7 @@ static void center_focused_window(struct wm_server *server) {
 	effective_output_box(server, out, &ob);
 	if (ob.width <= 0 || ob.height <= 0) return;
 	if (toplevel_is_tiled(t) && !server->overview_mode) {
-		int def_w = (int)llround((ob.width - 2 * TILING_GAP) * 0.6) - 2 * TILING_ACTIVE_BORDER_PX;
+		int def_w = (int)llround((ob.width - 2 * TILING_GAP) * server->cfg.default_proportion) - 2 * TILING_ACTIVE_BORDER_PX;
 		if (def_w < 120) def_w = 120;
 		int max_w = ob.width - 2 * TILING_GAP - 2 * TILING_ACTIVE_BORDER_PX;
 		double cur_x = 0.0;
@@ -19384,7 +19458,7 @@ static void xdg_toplevel_map(struct wl_listener *listener, void *data) {
 				if (!it->minimized && !it->force_floating && it->workspace == toplevel->workspace) count++;
 			}
 			(void)count;
-			int cw_t = (int)llround((out_box.width - 2 * TILING_GAP) * 0.6) - 2 * TILING_ACTIVE_BORDER_PX;
+			int cw_t = (int)llround((out_box.width - 2 * TILING_GAP) * server->cfg.default_proportion) - 2 * TILING_ACTIVE_BORDER_PX;
 			int ch_t = out_box.height - 2 * TILING_GAP - 2 * TILING_ACTIVE_BORDER_PX;
 			if (cw_t < 120) cw_t = 120;
 			if (ch_t < 120) ch_t = 120;
@@ -19400,7 +19474,7 @@ static void xdg_toplevel_map(struct wl_listener *listener, void *data) {
 	} else {
 		bool want_map_fs = (toplevel->pending_fullscreen || toplevel->xdg_toplevel->requested.fullscreen);
 		if (toplevel_is_tiled(toplevel) && !toplevel->force_floating && !want_map_fs && !toplevel->maximized && out_box.width > 0 && out_box.height > 0) {
-			int def_w = (int)llround((out_box.width - 2 * TILING_GAP) * 0.6) - 2 * TILING_ACTIVE_BORDER_PX;
+			int def_w = (int)llround((out_box.width - 2 * TILING_GAP) * server->cfg.default_proportion) - 2 * TILING_ACTIVE_BORDER_PX;
 			int cw_t = (toplevel->tile_width > 0) ? toplevel->tile_width : def_w;
 			int max_w = out_box.width - 2 * TILING_GAP - 2 * TILING_ACTIVE_BORDER_PX;
 			int ch_t = out_box.height - 2 * TILING_GAP - 2 * TILING_ACTIVE_BORDER_PX;
@@ -19537,7 +19611,7 @@ static void xdg_toplevel_commit(struct wl_listener *listener, void *data) {
 			if (ob.width > 0 && ob.height > 0) {
 				apply_window_rules(toplevel);
 				if (!toplevel->force_floating && !toplevel->pending_fullscreen) {
-					int def_w = (int)llround((ob.width - 2 * TILING_GAP) * 0.6) - 2 * TILING_ACTIVE_BORDER_PX;
+					int def_w = (int)llround((ob.width - 2 * TILING_GAP) * server->cfg.default_proportion) - 2 * TILING_ACTIVE_BORDER_PX;
 					int cw_t = (toplevel->tile_width > 0) ? toplevel->tile_width : def_w;
 					int max_w = ob.width - 2 * TILING_GAP - 2 * TILING_ACTIVE_BORDER_PX;
 					int ch_t = ob.height - 2 * TILING_GAP - 2 * TILING_ACTIVE_BORDER_PX;
