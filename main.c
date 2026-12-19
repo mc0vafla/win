@@ -2218,7 +2218,7 @@ static void write_default_config(const char *path) {
 		"\n"
 		"[binds]\n"
 		"Return = spawn:l-term\n"
-		"# p = fish: grim -g (slurp) - | wl-copy\n"
+		"# p = es: grim -g (slurp) - | wl-copy\n"
 		"q = close\n"
 		"f = maximize\n"
 		"Mod+Shift+f = toggle_window_floating\n"
@@ -2688,9 +2688,9 @@ static void load_config(struct wm_server *server) {
 			else if (strncasecmp(val, "spawn:", 6) == 0) {
 				parsed_act = ACT_SPAWN;
 				snprintf(parsed_arg, sizeof(parsed_arg), "%s", trim_str(val + 6));
-			} else if (strncasecmp(val, "fish:", 5) == 0) {
+			} else if (strncasecmp(val, "es:", 3) == 0) {
 				parsed_act = ACT_SPAWN;
-				snprintf(parsed_arg, sizeof(parsed_arg), "fish:%s", trim_str(val + 5));
+				snprintf(parsed_arg, sizeof(parsed_arg), "es:%s", trim_str(val + 3));
 			} else if (strncasecmp(val, "sh:", 3) == 0) {
 				parsed_act = ACT_SPAWN;
 				snprintf(parsed_arg, sizeof(parsed_arg), "%s", trim_str(val + 3));
@@ -3003,8 +3003,8 @@ static void *worker_thread_main(void *arg) {
 					dup2(devnull, STDIN_FILENO);
 					if (devnull > 2) close(devnull);
 				}
-				if (strncmp(task->cmd, "fish:", 5) == 0) {
-					execlp("fish", "fish", "-c", task->cmd + 5, (char *)NULL);
+				if (strncmp(task->cmd, "es:", 3) == 0) {
+					execlp("es", "es", "-c", task->cmd + 3, (char *)NULL);
 				} else {
 					execl("/bin/sh", "sh", "-c", task->cmd, (char *)NULL);
 				}
