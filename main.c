@@ -11903,9 +11903,9 @@ static struct wm_toplevel *desktop_toplevel_at(
 		struct wlr_scene_surface *scene_surface =
 			wlr_scene_surface_try_from_buffer(scene_buffer);
 		if (!scene_surface) return NULL;
-		*surface = scene_surface->surface;
+		if (surface) *surface = scene_surface->surface;
 	} else if (node->type == WLR_SCENE_NODE_RECT) {
-		*surface = NULL;
+		if (surface) *surface = NULL;
 	} else {
 		return NULL;
 	}
@@ -19544,8 +19544,12 @@ static bool is_desktop_shortcuts_active(struct wm_server *server) {
 	if (!server->cfg.desktop_icons_enabled || server->desktop_icons_hidden) return false;
 	if (server->seat->keyboard_state.focused_surface != NULL) return false;
 	if (focused_wm_toplevel(server) != NULL) return false;
-	if (server->cursor && desktop_toplevel_at(server, server->cursor->x, server->cursor->y, NULL, NULL, NULL) != NULL) {
-		return false;
+	if (server->cursor) {
+		struct wlr_surface *hit_s = NULL;
+		double hit_sx = 0.0, hit_sy = 0.0;
+		if (desktop_toplevel_at(server, server->cursor->x, server->cursor->y, &hit_s, &hit_sx, &hit_sy) != NULL) {
+			return false;
+		}
 	}
 	return true;
 }
