@@ -19531,6 +19531,25 @@ static void init_ipc_server(struct wm_server *server) {
 	);
 }
 
+static bool is_desktop_shortcuts_active(struct wm_server *server) {
+	if (!server || !server->seat) return false;
+	if (server->overview_mode || server->lock_active || server->launcher_active ||
+	    server->switcher_active || server->screenshot_mode ||
+	    server->desktop_rename_active || server->desktop_menu_active ||
+	    server->pm_active || server->pk_active || server->wifi_pw_active ||
+	    server->cc_active || server->vol_active || server->cal_active ||
+	    server->sys_active || server->min_active || server->tray_menu_active) {
+		return false;
+	}
+	if (!server->cfg.desktop_icons_enabled || server->desktop_icons_hidden) return false;
+	if (server->seat->keyboard_state.focused_surface != NULL) return false;
+	if (focused_wm_toplevel(server) != NULL) return false;
+	if (server->cursor && desktop_toplevel_at(server, server->cursor->x, server->cursor->y, NULL, NULL, NULL) != NULL) {
+		return false;
+	}
+	return true;
+}
+
 static bool handle_keybinding(
 	struct wm_server *server,
 	uint32_t modifiers,
@@ -19544,14 +19563,8 @@ static bool handle_keybinding(
 		uint32_t expected = b->mods | (b->uses_mod ? server->mod_mask : 0);
 		if (relevant != expected) continue;
 		if (b->sym != sym && b->sym != lower) continue;
-		if (!b->uses_mod && is_desktop_file_action(b->action)) {
-			if (server->overview_mode || server->lock_active || server->launcher_active ||
-			    server->switcher_active || server->screenshot_mode ||
-			    server->desktop_rename_active || server->desktop_menu_active ||
-			    !server->cfg.desktop_icons_enabled || server->desktop_icons_hidden ||
-			    server->seat->keyboard_state.focused_surface != NULL) {
-				continue;
-			}
+		if (!b->uses_mod && is_desktop_file_action(b->action) && !is_desktop_shortcuts_active(server)) {
+			continue;
 		}
 		if (b->action == ACT_NEXT_WINDOW || b->action == ACT_PREV_WINDOW) {
 			uint32_t hold = expected & ~WLR_MODIFIER_SHIFT;
@@ -19923,10 +19936,7 @@ static void keyboard_handle_key(struct wl_listener *listener, void *data) {
 			goto swallow_key;
 		}
 	}
-	if (!server->overview_mode && !server->lock_active && !server->launcher_active &&
-	    !server->switcher_active && !server->screenshot_mode &&
-	    server->seat->keyboard_state.focused_surface == NULL &&
-	    server->cfg.desktop_icons_enabled && !server->desktop_icons_hidden &&
+	if (is_desktop_shortcuts_active(server) &&
 	    event->state == WL_KEYBOARD_KEY_STATE_PRESSED) {
 		xkb_keysym_t sym = xkb_state_key_get_one_sym(keyboard->wlr_keyboard->xkb_state, keycode);
 		bool dhandled = false;
