@@ -8,18 +8,10 @@
 gcc
 glibc
 wlroots-0.20
-libxbcommon
 pixman
-libdrm
 pango
-elogind/systemd
 libpng16
-wayland
-wayland-protocols
-wayland-scanner
 xdg-desktop-portal-gnome
-pam
-dbus
 polkit
 grim
 wl-clipboard
@@ -27,7 +19,7 @@ ffmpeg
 librsvg
 pipewire
 wireplumber
-pulseaudio-utils/pipewire-pulse
+pipewire-pulse
 networkmanager
 power-profiles-daemon
 xwayland-satellite
