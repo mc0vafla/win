@@ -990,6 +990,29 @@ static const struct wlr_buffer_impl pixel_buffer_impl = {
 };
 
 
+static inline uint8_t wm_div255(uint32_t x) {
+	return (uint8_t)((x + (x >> 8) + 1u) >> 8);
+}
+
+static inline void wm_premul_bgra_write(uint8_t *dst, uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
+	if (a == 255) {
+		dst[0] = b;
+		dst[1] = g;
+		dst[2] = r;
+		dst[3] = 255;
+	} else if (a == 0) {
+		dst[0] = 0;
+		dst[1] = 0;
+		dst[2] = 0;
+		dst[3] = 0;
+	} else {
+		dst[0] = wm_div255((uint32_t)b * a);
+		dst[1] = wm_div255((uint32_t)g * a);
+		dst[2] = wm_div255((uint32_t)r * a);
+		dst[3] = a;
+	}
+}
+
 static void draw_placeholder_app_icon(uint32_t *dst, int dst_w, int dst_h, int x0, int y0, int sz) {
 	if (!dst || sz < 8) return;
 	float r_bg = (float)sz * 0.22f;
@@ -1080,10 +1103,10 @@ static void draw_placeholder_app_icon(uint32_t *dst, int dst_w, int dst_h, int x
 			} else {
 				uint32_t dp = dst[dy * dst_w + dx];
 				uint8_t inv = (uint8_t)(255 - sa);
-				uint8_t oa = (uint8_t)(sa + (((dp >> 24) & 0xFF) * inv) / 255);
-				uint8_t or_ = (uint8_t)(sr + (((dp >> 16) & 0xFF) * inv) / 255);
-				uint8_t og = (uint8_t)(sg + (((dp >> 8) & 0xFF) * inv) / 255);
-				uint8_t ob = (uint8_t)(sb + ((dp & 0xFF) * inv) / 255);
+				uint8_t oa = (uint8_t)(sa + wm_div255(((dp >> 24) & 0xFFu) * inv));
+				uint8_t or_ = (uint8_t)(sr + wm_div255(((dp >> 16) & 0xFFu) * inv));
+				uint8_t og = (uint8_t)(sg + wm_div255(((dp >> 8) & 0xFFu) * inv));
+				uint8_t ob = (uint8_t)(sb + wm_div255((dp & 0xFFu) * inv));
 				dst[dy * dst_w + dx] = ((uint32_t)oa << 24) | ((uint32_t)or_ << 16) | ((uint32_t)og << 8) | ob;
 			}
 		}
@@ -1187,16 +1210,11 @@ static struct wlr_buffer *load_image_via_pixbuf(const char *path) {
 		return NULL;
 	}
 	for (int y = 0; y < h; y++) {
-		const guchar *row = pixels + y * rowstride;
+		const guchar *row = pixels + (size_t)y * (size_t)rowstride;
+		uint8_t *drow = argb + (size_t)y * stride;
 		for (int x = 0; x < w; x++) {
-			uint8_t r = row[x * 4 + 0];
-			uint8_t g = row[x * 4 + 1];
-			uint8_t b = row[x * 4 + 2];
-			uint8_t a = row[x * 4 + 3];
-			argb[(size_t)y * stride + x * 4 + 0] = (uint8_t)((b * a) / 255);
-			argb[(size_t)y * stride + x * 4 + 1] = (uint8_t)((g * a) / 255);
-			argb[(size_t)y * stride + x * 4 + 2] = (uint8_t)((r * a) / 255);
-			argb[(size_t)y * stride + x * 4 + 3] = a;
+			const guchar *sp = row + (size_t)x * 4;
+			wm_premul_bgra_write(drow + (size_t)x * 4, sp[0], sp[1], sp[2], sp[3]);
 		}
 	}
 	g_object_unref(pb);
@@ -1282,10 +1300,18 @@ static struct wlr_buffer *load_png_from_fp_max(FILE *fp, int max_w, int max_h) {
 
 	if (interlace == PNG_INTERLACE_NONE && (out_w != width || out_h != height)) {
 		uint8_t *row_buf = malloc((size_t)width * 4);
-		if (!row_buf) {
+		int *sx_lut = malloc((size_t)out_w * sizeof(*sx_lut));
+		if (!row_buf || !sx_lut) {
+			free(sx_lut);
+			free(row_buf);
 			free(out_rgba);
 			png_destroy_read_struct(&png, &info, NULL);
 			return NULL;
+		}
+		for (int x = 0; x < out_w; x++) {
+			int sx_i = (int)((long long)x * width / out_w);
+			if (sx_i >= width) sx_i = width - 1;
+			sx_lut[x] = sx_i * 4;
 		}
 		int next_dy = 0;
 		int next_sy = 0;
@@ -1294,22 +1320,15 @@ static struct wlr_buffer *load_png_from_fp_max(FILE *fp, int max_w, int max_h) {
 			while (next_dy < out_h && y == next_sy) {
 				uint8_t *drow = out_rgba + (size_t)next_dy * out_stride;
 				for (int x = 0; x < out_w; x++) {
-					int sx_i = (int)((long long)x * width / out_w);
-					if (sx_i >= width) sx_i = width - 1;
-					uint8_t r = row_buf[sx_i * 4 + 0];
-					uint8_t g = row_buf[sx_i * 4 + 1];
-					uint8_t b = row_buf[sx_i * 4 + 2];
-					uint8_t a = row_buf[sx_i * 4 + 3];
-					drow[x * 4 + 0] = (uint8_t)((b * a) / 255);
-					drow[x * 4 + 1] = (uint8_t)((g * a) / 255);
-					drow[x * 4 + 2] = (uint8_t)((r * a) / 255);
-					drow[x * 4 + 3] = a;
+					const uint8_t *sp = row_buf + sx_lut[x];
+					wm_premul_bgra_write(drow + (size_t)x * 4, sp[0], sp[1], sp[2], sp[3]);
 				}
 				next_dy++;
 				next_sy = (next_dy < out_h) ? (int)((long long)next_dy * height / out_h) : height;
 				if (next_sy >= height) next_sy = height - 1;
 			}
 		}
+		free(sx_lut);
 		free(row_buf);
 		png_destroy_read_struct(&png, &info, NULL);
 	} else if (out_w == width && out_h == height) {
@@ -1323,15 +1342,10 @@ static struct wlr_buffer *load_png_from_fp_max(FILE *fp, int max_w, int max_h) {
 		png_read_image(png, rows);
 		free(rows);
 		png_destroy_read_struct(&png, &info, NULL);
-		for (int i = 0; i < out_w * out_h; i++) {
-			uint8_t r = out_rgba[i * 4 + 0];
-			uint8_t g = out_rgba[i * 4 + 1];
-			uint8_t b = out_rgba[i * 4 + 2];
-			uint8_t a = out_rgba[i * 4 + 3];
-			out_rgba[i * 4 + 0] = (uint8_t)((b * a) / 255);
-			out_rgba[i * 4 + 1] = (uint8_t)((g * a) / 255);
-			out_rgba[i * 4 + 2] = (uint8_t)((r * a) / 255);
-			out_rgba[i * 4 + 3] = a;
+		size_t total_px = (size_t)out_w * (size_t)out_h;
+		for (size_t i = 0; i < total_px; i++) {
+			uint8_t *p = out_rgba + i * 4;
+			wm_premul_bgra_write(p, p[0], p[1], p[2], p[3]);
 		}
 	} else {
 		size_t full_stride = (size_t)width * 4;
@@ -1348,24 +1362,26 @@ static struct wlr_buffer *load_png_from_fp_max(FILE *fp, int max_w, int max_h) {
 		png_read_image(png, rows);
 		free(rows);
 		png_destroy_read_struct(&png, &info, NULL);
+		int *sx_lut = malloc((size_t)out_w * sizeof(*sx_lut));
+		if (sx_lut) {
+			for (int x = 0; x < out_w; x++) {
+				int sx_i = (int)((long long)x * width / out_w);
+				if (sx_i >= width) sx_i = width - 1;
+				sx_lut[x] = sx_i * 4;
+			}
+		}
 		for (int y = 0; y < out_h; y++) {
 			int sy_i = (int)((long long)y * height / out_h);
 			if (sy_i >= height) sy_i = height - 1;
 			const uint8_t *srow = full_rgba + (size_t)sy_i * full_stride;
 			uint8_t *drow = out_rgba + (size_t)y * out_stride;
 			for (int x = 0; x < out_w; x++) {
-				int sx_i = (int)((long long)x * width / out_w);
-				if (sx_i >= width) sx_i = width - 1;
-				uint8_t r = srow[sx_i * 4 + 0];
-				uint8_t g = srow[sx_i * 4 + 1];
-				uint8_t b = srow[sx_i * 4 + 2];
-				uint8_t a = srow[sx_i * 4 + 3];
-				drow[x * 4 + 0] = (uint8_t)((b * a) / 255);
-				drow[x * 4 + 1] = (uint8_t)((g * a) / 255);
-				drow[x * 4 + 2] = (uint8_t)((r * a) / 255);
-				drow[x * 4 + 3] = a;
+				int off = sx_lut ? sx_lut[x] : ((int)((long long)x * width / out_w < width ? (long long)x * width / out_w : width - 1) * 4);
+				const uint8_t *sp = srow + off;
+				wm_premul_bgra_write(drow + (size_t)x * 4, sp[0], sp[1], sp[2], sp[3]);
 			}
 		}
+		free(sx_lut);
 		free(full_rgba);
 	}
 
@@ -5781,16 +5797,127 @@ static const char *str_ifind(const char *hay, const char *needle) {
 	return NULL;
 }
 
+struct wm_compiled_query {
+	uint32_t lower_cps[128];
+	char ascii_lower[128];
+	size_t cp_count;
+	size_t byte_len;
+	bool is_ascii;
+};
+
+static inline unsigned char wm_ascii_lower_byte(unsigned char c) {
+	return (c >= 'A' && c <= 'Z') ? (unsigned char)(c + 32) : c;
+}
+
+static void wm_compile_query(struct wm_compiled_query *out, const char *q) {
+	out->cp_count = 0;
+	out->byte_len = 0;
+	out->is_ascii = true;
+	if (!q || !q[0]) {
+		out->ascii_lower[0] = '\0';
+		return;
+	}
+	const char *p = q;
+	while (*p && out->cp_count < 127) {
+		unsigned char c0 = (unsigned char)*p;
+		if (c0 < 0x80) {
+			unsigned char lc = wm_ascii_lower_byte(c0);
+			out->lower_cps[out->cp_count] = lc;
+			out->ascii_lower[out->cp_count] = (char)lc;
+			out->cp_count++;
+			p++;
+		} else {
+			out->is_ascii = false;
+			uint32_t cp = cp_to_lower(utf8_next_cp(&p));
+			out->lower_cps[out->cp_count++] = cp;
+		}
+	}
+	out->byte_len = (size_t)(p - q);
+	if (out->is_ascii) out->ascii_lower[out->cp_count] = '\0';
+	else out->ascii_lower[0] = '\0';
+}
+
+static int wm_cq_casecmp(const char *a, const struct wm_compiled_query *q) {
+	if (q->cp_count == 0) return a[0] ? 1 : 0;
+	if (q->is_ascii) {
+		size_t i = 0;
+		while (i < q->cp_count && a[i]) {
+			unsigned char ca = wm_ascii_lower_byte((unsigned char)a[i]);
+			unsigned char cb = (unsigned char)q->ascii_lower[i];
+			if (ca != cb) return (ca < cb) ? -1 : 1;
+			i++;
+		}
+		if (a[i]) return 1;
+		if (i < q->cp_count) return -1;
+		return 0;
+	}
+	size_t i = 0;
+	while (*a && i < q->cp_count) {
+		uint32_t ca = cp_to_lower(utf8_next_cp(&a));
+		uint32_t cb = q->lower_cps[i++];
+		if (ca != cb) return (ca < cb) ? -1 : 1;
+	}
+	if (*a) return 1;
+	if (i < q->cp_count) return -1;
+	return 0;
+}
+
+static bool wm_cq_starts_with_ci(const char *hay, const struct wm_compiled_query *q) {
+	if (q->is_ascii) {
+		for (size_t i = 0; i < q->cp_count; i++) {
+			unsigned char c = (unsigned char)hay[i];
+			if (!c || wm_ascii_lower_byte(c) != (unsigned char)q->ascii_lower[i]) return false;
+		}
+		return true;
+	}
+	for (size_t i = 0; i < q->cp_count; i++) {
+		if (!*hay) return false;
+		if (cp_to_lower(utf8_next_cp(&hay)) != q->lower_cps[i]) return false;
+	}
+	return true;
+}
+
+static const char *wm_cq_ifind(const char *hay, const struct wm_compiled_query *q) {
+	if (q->cp_count == 0) return hay;
+	if (q->is_ascii) {
+		unsigned char first = (unsigned char)q->ascii_lower[0];
+		size_t qlen = q->cp_count;
+		for (const char *p = hay; *p; p++) {
+			if (wm_ascii_lower_byte((unsigned char)*p) != first) continue;
+			size_t i = 1;
+			while (i < qlen) {
+				unsigned char c = (unsigned char)p[i];
+				if (!c || wm_ascii_lower_byte(c) != (unsigned char)q->ascii_lower[i]) break;
+				i++;
+			}
+			if (i == qlen) return p;
+		}
+		return NULL;
+	}
+	uint32_t first = q->lower_cps[0];
+	size_t qlen = q->cp_count;
+	const char *p = hay;
+	while (*p) {
+		const char *cur = p;
+		uint32_t cp = cp_to_lower(utf8_next_cp(&p));
+		if (cp != first) continue;
+		const char *s = p;
+		size_t i = 1;
+		while (i < qlen) {
+			if (!*s || cp_to_lower(utf8_next_cp(&s)) != q->lower_cps[i]) break;
+			i++;
+		}
+		if (i == qlen) return cur;
+	}
+	return NULL;
+}
+
 static bool ru_layout_to_en(const char *src, char *dst, size_t dst_sz) {
-	static const uint32_t ru_cps[] = {
-		0x0439,0x0446,0x0443,0x043A,0x0435,0x043D,0x0433,0x0448,0x0449,0x0437,0x0445,0x044A,
-		0x0444,0x044B,0x0432,0x0430,0x043F,0x0440,0x043E,0x043B,0x0434,0x0436,0x044D,
-		0x044F,0x0447,0x0441,0x043C,0x0438,0x0442,0x044C,0x0431,0x044E,0x0451
-	};
-	static const char en_chs[] = {
-		'q','w','e','r','t','y','u','i','o','p','[',']',
-		'a','s','d','f','g','h','j','k','l',';','\'',
-		'z','x','c','v','b','n','m',',','.','`'
+	static const char ru_to_en_lut[32] = {
+		'f', ',', 'd', 'u', 'l', 't', ';', 'p',
+		'b', 'q', 'r', 'k', 'v', 'y', 'j', 'g',
+		'h', 'c', 'n', 'e', 'a', '[', 'w', 'x',
+		'i', 'o', ']', 's', 'm', '\'', '.', 'z'
 	};
 	bool changed = false;
 	size_t di = 0;
@@ -5798,16 +5925,13 @@ static bool ru_layout_to_en(const char *src, char *dst, size_t dst_sz) {
 	while (*p && di + 4 < dst_sz) {
 		const char *prev = p;
 		uint32_t cp = cp_to_lower(utf8_next_cp(&p));
-		bool mapped = false;
-		for (size_t k = 0; k < sizeof(en_chs); k++) {
-			if (cp == ru_cps[k]) {
-				dst[di++] = en_chs[k];
-				mapped = true;
-				changed = true;
-				break;
-			}
-		}
-		if (!mapped) {
+		char mapped = 0;
+		if (cp >= 0x0430 && cp <= 0x044F) mapped = ru_to_en_lut[cp - 0x0430];
+		else if (cp == 0x0451) mapped = '`';
+		if (mapped) {
+			dst[di++] = mapped;
+			changed = true;
+		} else {
 			size_t clen = (size_t)(p - prev);
 			if (di + clen >= dst_sz) break;
 			memcpy(dst + di, prev, clen);
@@ -5819,10 +5943,34 @@ static bool ru_layout_to_en(const char *src, char *dst, size_t dst_sz) {
 }
 
 struct wm_emoji_entry {
+	uint32_t cp;
 	char emoji[24];
 	char name[96];
 	char keywords[160];
 };
+
+struct wm_emoji_cp_idx {
+	uint32_t cp;
+	int idx;
+};
+
+static int cmp_emoji_cp_idx(const void *a, const void *b) {
+	uint32_t ca = ((const struct wm_emoji_cp_idx *)a)->cp;
+	uint32_t cb = ((const struct wm_emoji_cp_idx *)b)->cp;
+	return (ca < cb) ? -1 : ((ca > cb) ? 1 : 0);
+}
+
+static int wm_emoji_find_by_cp(const struct wm_emoji_cp_idx *map, int n, uint32_t cp) {
+	int lo = 0, hi = n - 1;
+	while (lo <= hi) {
+		int mid = lo + (hi - lo) / 2;
+		uint32_t mc = map[mid].cp;
+		if (mc == cp) return map[mid].idx;
+		if (mc < cp) lo = mid + 1;
+		else hi = mid - 1;
+	}
+	return -1;
+}
 
 static struct wm_emoji_entry *launcher_emojis = NULL;
 static int launcher_emoji_count = 0;
@@ -5874,6 +6022,7 @@ static void add_noto_emoji_cp(uint32_t cp, int *cap) {
 	}
 	struct wm_emoji_entry *e = &launcher_emojis[launcher_emoji_count++];
 	memset(e, 0, sizeof(*e));
+	e->cp = cp;
 	int n = cp_to_utf8(cp, e->emoji);
 	if (cp < 0x10000 && n + 3 < (int)sizeof(e->emoji)) {
 		e->emoji[n++] = (char)0xEF;
@@ -5964,8 +6113,20 @@ static void ensure_noto_emojis_loaded(void) {
 	if (os && p_FcObjectSetDestroy) p_FcObjectSetDestroy(os);
 	dlclose(fc_dl);
 
+	struct wm_emoji_cp_idx *cp_map = NULL;
+	if (launcher_emoji_count > 0) {
+		cp_map = malloc((size_t)launcher_emoji_count * sizeof(*cp_map));
+		if (cp_map) {
+			for (int i = 0; i < launcher_emoji_count; i++) {
+				cp_map[i].cp = launcher_emojis[i].cp;
+				cp_map[i].idx = i;
+			}
+			qsort(cp_map, (size_t)launcher_emoji_count, sizeof(*cp_map), cmp_emoji_cp_idx);
+		}
+	}
+
 	FILE *ef = fopen("/usr/share/unicode/emoji/emoji-test.txt", "r");
-	if (ef && launcher_emoji_count > 0) {
+	if (ef && cp_map) {
 		char line[512];
 		while (fgets(line, sizeof(line), ef)) {
 			if (line[0] == '#' || line[0] == '\n') continue;
@@ -5979,6 +6140,8 @@ static void ensure_noto_emojis_loaded(void) {
 			while (isxdigit((unsigned char)*p)) p++;
 			while (*p == ' ') p++;
 			if (*p != ';') continue;
+			int ei = wm_emoji_find_by_cp(cp_map, launcher_emoji_count, (uint32_t)cp1);
+			if (ei < 0 || strncmp(launcher_emojis[ei].name, "U+", 2) != 0) continue;
 			char *nm = hash + 1;
 			while (*nm && (unsigned char)*nm != ' ') nm++;
 			while (*nm == ' ') nm++;
@@ -5989,14 +6152,7 @@ static void ensure_noto_emojis_loaded(void) {
 			char *nl = strpbrk(nm, "\r\n");
 			if (nl) *nl = '\0';
 			if (!nm[0]) continue;
-			char ubuf[24];
-			snprintf(ubuf, sizeof(ubuf), "U+%lX", cp1);
-			for (int i = 0; i < launcher_emoji_count; i++) {
-				if (strcmp(launcher_emojis[i].name, ubuf) == 0) {
-					snprintf(launcher_emojis[i].name, sizeof(launcher_emojis[i].name), "%s", nm);
-					break;
-				}
-			}
+			snprintf(launcher_emojis[ei].name, sizeof(launcher_emojis[ei].name), "%s", nm);
 		}
 		fclose(ef);
 	}
@@ -6006,7 +6162,7 @@ static void ensure_noto_emojis_loaded(void) {
 		"/usr/share/unicode/ucd/UnicodeData.txt",
 		NULL
 	};
-	for (int up = 0; ucd_paths[up] && launcher_emoji_count > 0; up++) {
+	for (int up = 0; ucd_paths[up] && cp_map; up++) {
 		FILE *uf = fopen(ucd_paths[up], "r");
 		if (!uf) continue;
 		char line[512];
@@ -6016,31 +6172,26 @@ static void ensure_noto_emojis_loaded(void) {
 			*s1 = '\0';
 			unsigned long cp1 = strtoul(line, NULL, 16);
 			if (cp1 < 0x203C) continue;
+			int ei = wm_emoji_find_by_cp(cp_map, launcher_emoji_count, (uint32_t)cp1);
+			if (ei < 0 || strncmp(launcher_emojis[ei].name, "U+", 2) != 0) continue;
 			char *nm = s1 + 1;
 			char *s2 = strchr(nm, ';');
 			if (!s2) continue;
 			*s2 = '\0';
 			if (!nm[0] || nm[0] == '<') continue;
-			char ubuf[24];
-			snprintf(ubuf, sizeof(ubuf), "U+%lX", cp1);
-			for (int i = 0; i < launcher_emoji_count; i++) {
-				if (strcmp(launcher_emojis[i].name, ubuf) == 0) {
-					bool new_word = true;
-					size_t j = 0;
-					for (; nm[j] && j + 1 < sizeof(launcher_emojis[i].name); j++) {
-						unsigned char c = (unsigned char)nm[j];
-						if (c == ' ' || c == '-') {
-							launcher_emojis[i].name[j] = (char)c;
-							new_word = true;
-						} else {
-							launcher_emojis[i].name[j] = (char)(new_word ? toupper(c) : tolower(c));
-							new_word = false;
-						}
-					}
-					launcher_emojis[i].name[j] = '\0';
-					break;
+			bool new_word = true;
+			size_t j = 0;
+			for (; nm[j] && j + 1 < sizeof(launcher_emojis[ei].name); j++) {
+				unsigned char c = (unsigned char)nm[j];
+				if (c == ' ' || c == '-') {
+					launcher_emojis[ei].name[j] = (char)c;
+					new_word = true;
+				} else {
+					launcher_emojis[ei].name[j] = (char)(new_word ? toupper(c) : tolower(c));
+					new_word = false;
 				}
 			}
+			launcher_emojis[ei].name[j] = '\0';
 		}
 		fclose(uf);
 		break;
@@ -6053,7 +6204,7 @@ static void ensure_noto_emojis_loaded(void) {
 			break;
 		}
 	}
-	if (has_unnamed) {
+	if (has_unnamed && cp_map) {
 		FILE *pf = popen(
 			"python3 -c 'import unicodedata\n"
 			"for a,b in ((0x203C,0x3299),(0x1F000,0x1FAFF)):\n"
@@ -6069,22 +6220,18 @@ static void ensure_noto_emojis_loaded(void) {
 				if (!tab) continue;
 				*tab = '\0';
 				unsigned long cp1 = strtoul(line, NULL, 16);
+				int ei = wm_emoji_find_by_cp(cp_map, launcher_emoji_count, (uint32_t)cp1);
+				if (ei < 0 || strncmp(launcher_emojis[ei].name, "U+", 2) != 0) continue;
 				char *nm = tab + 1;
 				char *nl = strpbrk(nm, "\r\n");
 				if (nl) *nl = '\0';
 				if (!nm[0]) continue;
-				char ubuf[24];
-				snprintf(ubuf, sizeof(ubuf), "U+%lX", cp1);
-				for (int i = 0; i < launcher_emoji_count; i++) {
-					if (strcmp(launcher_emojis[i].name, ubuf) == 0) {
-						snprintf(launcher_emojis[i].name, sizeof(launcher_emojis[i].name), "%s", nm);
-						break;
-					}
-				}
+				snprintf(launcher_emojis[ei].name, sizeof(launcher_emojis[ei].name), "%s", nm);
 			}
 			pclose(pf);
 		}
 	}
+	free(cp_map);
 }
 
 static bool launcher_is_emoji_mode(const struct wm_server *server) {
@@ -6110,30 +6257,33 @@ static int filter_launcher_emojis(const char *q, int *out_indices, int max_out) 
 		for (int i = 0; i < n; i++) out_indices[i] = i;
 		return n;
 	}
+	struct wm_compiled_query cq;
+	wm_compile_query(&cq, needle);
 	char en_needle[128];
+	struct wm_compiled_query en_cq;
 	bool has_en = ru_layout_to_en(needle, en_needle, sizeof(en_needle));
+	if (has_en) wm_compile_query(&en_cq, en_needle);
 	int mc = 0;
 	for (int i = 0; i < launcher_emoji_count && mc < max_out; i++) {
-		if (str_ifind(launcher_emojis[i].name, needle) ||
-		    str_ifind(launcher_emojis[i].keywords, needle) ||
-		    (has_en && (str_ifind(launcher_emojis[i].name, en_needle) ||
-		                str_ifind(launcher_emojis[i].keywords, en_needle)))) {
+		if (wm_cq_ifind(launcher_emojis[i].name, &cq) ||
+		    wm_cq_ifind(launcher_emojis[i].keywords, &cq) ||
+		    (has_en && (wm_cq_ifind(launcher_emojis[i].name, &en_cq) ||
+		                wm_cq_ifind(launcher_emojis[i].keywords, &en_cq)))) {
 			out_indices[mc++] = i;
 		}
 	}
 	return mc;
 }
 
-static int score_launcher_app_direct(const struct wm_app_entry *app, const char *q) {
-	if (!q || !q[0]) return 1;
-	size_t qlen = strlen(q);
+static int score_launcher_app_cq(const struct wm_app_entry *app, const struct wm_compiled_query *q) {
+	if (q->cp_count == 0) return 1;
 	size_t nlen = strlen(app->name);
-	if (utf8_casecmp(app->name, q) == 0) return 10000;
-	if (utf8_starts_with_ci(app->name, q)) {
+	if (wm_cq_casecmp(app->name, q) == 0) return 10000;
+	if (wm_cq_starts_with_ci(app->name, q)) {
 		int sc = 8000 - (int)nlen;
 		return sc > 7000 ? sc : 7000;
 	}
-	const char *nm = str_ifind(app->name, q);
+	const char *nm = wm_cq_ifind(app->name, q);
 	if (nm) {
 		int pos = (int)(nm - app->name);
 		bool word_start = (pos == 0) ||
@@ -6154,26 +6304,16 @@ static int score_launcher_app_direct(const struct wm_app_entry *app, const char 
 	cmd[clen] = '\0';
 	const char *base_cmd = strrchr(cmd, '/');
 	base_cmd = base_cmd ? base_cmd + 1 : cmd;
-	if (utf8_casecmp(base_cmd, q) == 0) return 2500 - (int)(nlen > 200 ? 200 : nlen);
-	if (utf8_starts_with_ci(base_cmd, q)) return 2000 - (int)(nlen > 200 ? 200 : nlen);
-	const char *em = str_ifind(base_cmd, q);
+	int nlen_cap = (int)(nlen > 200 ? 200 : nlen);
+	if (wm_cq_casecmp(base_cmd, q) == 0) return 2500 - nlen_cap;
+	if (wm_cq_starts_with_ci(base_cmd, q)) return 2000 - nlen_cap;
+	const char *em = wm_cq_ifind(base_cmd, q);
 	if (em) {
 		int pos = (int)(em - base_cmd);
-		return 1500 - pos * 10 - (int)(nlen > 200 ? 200 : nlen);
+		return 1500 - pos * 10 - nlen_cap;
 	}
-	if (qlen >= 2 && str_ifind(app->exec, q)) {
-		return 500 - (int)(nlen > 200 ? 200 : nlen);
-	}
-	return 0;
-}
-
-static int score_launcher_app(const struct wm_app_entry *app, const char *q) {
-	int sc = score_launcher_app_direct(app, q);
-	if (sc > 0) return sc;
-	char en_q[128];
-	if (q && q[0] && ru_layout_to_en(q, en_q, sizeof(en_q))) {
-		int sc2 = score_launcher_app_direct(app, en_q);
-		if (sc2 > 0) return sc2 > 100 ? sc2 - 50 : sc2;
+	if (q->byte_len >= 2 && wm_cq_ifind(app->exec, q)) {
+		return 500 - nlen_cap;
 	}
 	return 0;
 }
@@ -6191,10 +6331,20 @@ static int filter_launcher_apps(
 		for (int i = 0; i < n; i++) out_indices[i] = i;
 		return n;
 	}
+	struct wm_compiled_query cq;
+	wm_compile_query(&cq, server->launcher_query);
+	char en_q[128];
+	struct wm_compiled_query en_cq;
+	bool has_en = ru_layout_to_en(server->launcher_query, en_q, sizeof(en_q));
+	if (has_en) wm_compile_query(&en_cq, en_q);
 	struct launcher_match matches[MAX_LAUNCHER_APPS];
 	int mc = 0;
 	for (int i = 0; i < server->app_count && mc < MAX_LAUNCHER_APPS; i++) {
-		int sc = score_launcher_app(&server->apps[i], server->launcher_query);
+		int sc = score_launcher_app_cq(&server->apps[i], &cq);
+		if (sc == 0 && has_en) {
+			int sc2 = score_launcher_app_cq(&server->apps[i], &en_cq);
+			if (sc2 > 0) sc = sc2 > 100 ? sc2 - 50 : sc2;
+		}
 		if (sc > 0) {
 			matches[mc].idx = i;
 			matches[mc].score = sc;
@@ -13132,15 +13282,10 @@ static struct wlr_buffer *tray_buffer_from_argb32(int w, int h, const uint8_t *a
 	size_t stride = (size_t)w * 4;
 	uint8_t *raw = malloc(stride * (size_t)h);
 	if (!raw) return NULL;
-	for (int i = 0; i < w * h; i++) {
-		uint8_t a = argb_be[i * 4 + 0];
-		uint8_t r = argb_be[i * 4 + 1];
-		uint8_t g = argb_be[i * 4 + 2];
-		uint8_t b = argb_be[i * 4 + 3];
-		raw[i * 4 + 0] = (uint8_t)((b * a) / 255);
-		raw[i * 4 + 1] = (uint8_t)((g * a) / 255);
-		raw[i * 4 + 2] = (uint8_t)((r * a) / 255);
-		raw[i * 4 + 3] = a;
+	size_t total_px = (size_t)w * (size_t)h;
+	for (size_t i = 0; i < total_px; i++) {
+		const uint8_t *sp = argb_be + i * 4;
+		wm_premul_bgra_write(raw + i * 4, sp[1], sp[2], sp[3], sp[0]);
 	}
 	struct wm_pixel_buffer *buf = calloc(1, sizeof(*buf));
 	if (!buf) { free(raw); return NULL; }
@@ -16244,10 +16389,10 @@ static void render_minimized_menu_ui(struct wm_server *server) {
 					uint32_t dst = px[px_y * w + px_x];
 					uint8_t da = (dst >> 24) & 0xFF, dr = (dst >> 16) & 0xFF, dg = (dst >> 8) & 0xFF, db = dst & 0xFF;
 					uint8_t inv = (uint8_t)(255 - sa);
-					px[px_y * w + px_x] = ((uint32_t)((uint8_t)(sa + (da * inv) / 255)) << 24) |
-						((uint32_t)((uint8_t)(sp[2] + (dr * inv) / 255)) << 16) |
-						((uint32_t)((uint8_t)(sp[1] + (dg * inv) / 255)) << 8) |
-						(uint8_t)(sp[0] + (db * inv) / 255);
+					px[px_y * w + px_x] = ((uint32_t)((uint8_t)(sa + wm_div255((uint32_t)da * inv))) << 24) |
+						((uint32_t)((uint8_t)(sp[2] + wm_div255((uint32_t)dr * inv))) << 16) |
+						((uint32_t)((uint8_t)(sp[1] + wm_div255((uint32_t)dg * inv))) << 8) |
+						(uint8_t)(sp[0] + wm_div255((uint32_t)db * inv));
 				}
 			}
 		} else {
