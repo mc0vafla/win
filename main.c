@@ -865,8 +865,6 @@ struct wm_toplevel {
 	struct wlr_scene_rect *border_right;
 	struct wlr_scene_buffer *border_corners[4];
 	struct wlr_scene_rect *titlebar_bg;
-	struct wlr_scene_rect *titlebar_side_l;
-	struct wlr_scene_rect *titlebar_side_r;
 
 	struct wlr_scene_rect *btn_min_bar;
 	struct wlr_scene_rect *btn_max_edges[4];
@@ -1113,8 +1111,25 @@ static void draw_placeholder_app_icon(uint32_t *dst, int dst_w, int dst_h, int x
 	}
 }
 
+typedef struct {
+	int sz;
+	struct wlr_buffer *buf;
+} WinPlaceholderCacheEntry;
+
+static WinPlaceholderCacheEntry win_ph_cache[8];
+static pthread_mutex_t win_ph_cache_mu = PTHREAD_MUTEX_INITIALIZER;
+
 static struct wlr_buffer *create_placeholder_app_icon_buffer(int sz) {
 	if (sz < 8) sz = 8;
+	pthread_mutex_lock(&win_ph_cache_mu);
+	for (int i = 0; i < 8; i++) {
+		if (win_ph_cache[i].sz == sz && win_ph_cache[i].buf) {
+			struct wlr_buffer *cb = wlr_buffer_lock(win_ph_cache[i].buf);
+			pthread_mutex_unlock(&win_ph_cache_mu);
+			return cb;
+		}
+	}
+	pthread_mutex_unlock(&win_ph_cache_mu);
 	size_t stride = (size_t)sz * 4;
 	uint8_t *raw = calloc((size_t)sz, stride);
 	if (!raw) return NULL;
@@ -1126,6 +1141,15 @@ static struct wlr_buffer *create_placeholder_app_icon_buffer(int sz) {
 	buf->width = sz;
 	buf->height = sz;
 	buf->stride = stride;
+	pthread_mutex_lock(&win_ph_cache_mu);
+	for (int i = 0; i < 8; i++) {
+		if (!win_ph_cache[i].buf) {
+			win_ph_cache[i].sz = sz;
+			win_ph_cache[i].buf = wlr_buffer_lock(&buf->base);
+			break;
+		}
+	}
+	pthread_mutex_unlock(&win_ph_cache_mu);
 	return &buf->base;
 }
 
@@ -1601,7 +1625,68 @@ static bool find_desktop_icon_name(
 	return false;
 }
 
+typedef struct {
+	bool used;
+	char key[128];
+	struct wlr_buffer *buf;
+	uint64_t stamp;
+} WinAppIconCacheEntry;
+
+static WinAppIconCacheEntry win_app_icon_cache[128];
+static uint64_t win_app_icon_stamp = 1;
+static pthread_mutex_t win_app_icon_cache_mu = PTHREAD_MUTEX_INITIALIZER;
+
+static struct wlr_buffer *win_app_icon_cache_store(const char *key, struct wlr_buffer *b) {
+	if (!key || !key[0]) return b;
+	pthread_mutex_lock(&win_app_icon_cache_mu);
+	int slot = -1;
+	uint64_t oldest = UINT64_MAX;
+	int oldest_idx = 0;
+	for (int i = 0; i < 128; i++) {
+		if (win_app_icon_cache[i].used && strcmp(win_app_icon_cache[i].key, key) == 0) {
+			if (win_app_icon_cache[i].buf) wlr_buffer_drop(win_app_icon_cache[i].buf);
+			win_app_icon_cache[i].buf = b ? wlr_buffer_lock(b) : NULL;
+			win_app_icon_cache[i].stamp = ++win_app_icon_stamp;
+			pthread_mutex_unlock(&win_app_icon_cache_mu);
+			return b;
+		}
+		if (!win_app_icon_cache[i].used && slot < 0) slot = i;
+		if (win_app_icon_cache[i].used && win_app_icon_cache[i].stamp < oldest) {
+			oldest = win_app_icon_cache[i].stamp;
+			oldest_idx = i;
+		}
+	}
+	if (slot < 0) {
+		slot = oldest_idx;
+		if (win_app_icon_cache[slot].buf) wlr_buffer_drop(win_app_icon_cache[slot].buf);
+	}
+	win_app_icon_cache[slot].used = true;
+	snprintf(win_app_icon_cache[slot].key, sizeof(win_app_icon_cache[slot].key), "%s", key);
+	win_app_icon_cache[slot].buf = b ? wlr_buffer_lock(b) : NULL;
+	win_app_icon_cache[slot].stamp = ++win_app_icon_stamp;
+	pthread_mutex_unlock(&win_app_icon_cache_mu);
+	return b;
+}
+
+static struct wlr_buffer *load_app_icon_buffer_uncached(const char *app_id);
+
 static struct wlr_buffer *load_app_icon_buffer(const char *app_id) {
+	if (!app_id || !app_id[0]) return NULL;
+	pthread_mutex_lock(&win_app_icon_cache_mu);
+	for (int i = 0; i < 128; i++) {
+		if (win_app_icon_cache[i].used && strcmp(win_app_icon_cache[i].key, app_id) == 0) {
+			win_app_icon_cache[i].stamp = ++win_app_icon_stamp;
+			struct wlr_buffer *cb = win_app_icon_cache[i].buf ? wlr_buffer_lock(win_app_icon_cache[i].buf) : NULL;
+			pthread_mutex_unlock(&win_app_icon_cache_mu);
+			return cb;
+		}
+	}
+	pthread_mutex_unlock(&win_app_icon_cache_mu);
+	struct wlr_buffer *b = load_app_icon_buffer_uncached(app_id);
+	return win_app_icon_cache_store(app_id, b);
+}
+
+static struct wlr_buffer *load_app_icon_buffer_uncached(const char *app_id) {
 	char icon_name[256] = "";
 	if (!find_desktop_icon_name(app_id, icon_name, sizeof(icon_name))) {
 		wlr_log(WLR_INFO, "No .desktop entry for app_id='%s', trying direct icon name", app_id ? app_id : "");
@@ -10417,8 +10502,6 @@ static void create_toplevel_decorations(struct wm_toplevel *toplevel) {
 		wlr_scene_node_set_enabled(&toplevel->border_corners[i]->node, false);
 	}
 	toplevel->titlebar_bg = wlr_scene_rect_create(parent, 1, 1, COL_TITLE_ACTIVE);
-	toplevel->titlebar_side_l = wlr_scene_rect_create(parent, 1, 1, COL_TITLE_ACTIVE);
-	toplevel->titlebar_side_r = wlr_scene_rect_create(parent, 1, 1, COL_TITLE_ACTIVE);
 
 	toplevel->btn_min_bar = wlr_scene_rect_create(parent, 8, 1, COL_ICON);
 	for (int i = 0; i < 4; i++) {
@@ -10525,8 +10608,6 @@ static void update_toplevel_decorations(struct wm_toplevel *toplevel) {
 	const float *tcol = toplevel->active ? COL_TITLE_ACTIVE : COL_TITLE_INACTIVE;
 	wlr_scene_rect_set_color(toplevel->titlebar_bg, tcol);
 	wlr_scene_node_set_enabled(&toplevel->titlebar_bg->node, show_tb);
-	wlr_scene_node_set_enabled(&toplevel->titlebar_side_l->node, false);
-	wlr_scene_node_set_enabled(&toplevel->titlebar_side_r->node, false);
 	wlr_scene_node_set_enabled(&toplevel->btn_min_bar->node, show_tb);
 	for (int i = 0; i < 4; i++) wlr_scene_node_set_enabled(&toplevel->btn_max_edges[i]->node, show_tb);
 	for (int i = 0; i < 10; i++) wlr_scene_node_set_enabled(&toplevel->btn_close_dots[i]->node, show_tb);
@@ -11667,8 +11748,6 @@ static void layout_overview(struct wm_server *server) {
 				wlr_scene_rect_set_size(t->border_right, 1, sh > 0 ? sh : 1);
 				for (int i = 0; i < 4; i++) wlr_scene_node_set_enabled(&t->border_corners[i]->node, false);
 				wlr_scene_node_set_enabled(&t->titlebar_bg->node, false);
-				wlr_scene_node_set_enabled(&t->titlebar_side_l->node, false);
-				wlr_scene_node_set_enabled(&t->titlebar_side_r->node, false);
 				wlr_scene_node_set_enabled(&t->btn_min_bar->node, false);
 				for (int i = 0; i < 4; i++) wlr_scene_node_set_enabled(&t->btn_max_edges[i]->node, false);
 				for (int i = 0; i < 10; i++) wlr_scene_node_set_enabled(&t->btn_close_dots[i]->node, false);
@@ -17322,6 +17401,10 @@ static bool ensure_pipewire_loaded(struct wm_server *server) {
 typedef struct {
 	bool active;
 	char session_handle[256];
+	char app_id[128];
+	char restore_output[128];
+	char selected_output[128];
+	uint32_t persist_mode;
 	int sc_slot;
 	void *pending_start_msg;
 	struct wm_server *server;
@@ -17333,6 +17416,105 @@ typedef struct {
 } WinPortalSession;
 
 static WinPortalSession win_portal_sessions[8];
+
+typedef struct {
+	bool used;
+	char app_id[128];
+	char output[128];
+} WinPortalSavedOutput;
+
+static WinPortalSavedOutput win_portal_saved_outputs[16];
+static bool win_portal_saved_loaded = false;
+
+static void win_portal_saved_path(char *out, size_t out_sz) {
+	const char *home = getenv("HOME");
+	if (!home || !home[0]) {
+		out[0] = '\0';
+		return;
+	}
+	snprintf(out, out_sz, "%s/.config/win/screencast_outputs.conf", home);
+}
+
+static void win_portal_load_saved_outputs(void) {
+	if (win_portal_saved_loaded) return;
+	win_portal_saved_loaded = true;
+	char p[512];
+	win_portal_saved_path(p, sizeof(p));
+	if (!p[0]) return;
+	FILE *f = fopen(p, "r");
+	if (!f) return;
+	char line[320];
+	int idx = 0;
+	while (fgets(line, sizeof(line), f) && idx < 16) {
+		size_t len = strlen(line);
+		while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r')) line[--len] = '\0';
+		char *eq = strchr(line, '=');
+		if (!eq) continue;
+		*eq = '\0';
+		char *out = eq + 1;
+		if (!out[0]) continue;
+		win_portal_saved_outputs[idx].used = true;
+		snprintf(win_portal_saved_outputs[idx].app_id, sizeof(win_portal_saved_outputs[idx].app_id), "%s", line);
+		snprintf(win_portal_saved_outputs[idx].output, sizeof(win_portal_saved_outputs[idx].output), "%s", out);
+		idx++;
+	}
+	fclose(f);
+}
+
+static void win_portal_save_output(const char *app_id, const char *output) {
+	if (!output || !output[0]) return;
+	const char *key = (app_id && app_id[0]) ? app_id : "_default";
+	win_portal_load_saved_outputs();
+	int slot = -1;
+	for (int i = 0; i < 16; i++) {
+		if (win_portal_saved_outputs[i].used && strcmp(win_portal_saved_outputs[i].app_id, key) == 0) {
+			if (strcmp(win_portal_saved_outputs[i].output, output) == 0) return;
+			slot = i;
+			break;
+		}
+		if (!win_portal_saved_outputs[i].used && slot < 0) slot = i;
+	}
+	if (slot < 0) slot = 0;
+	win_portal_saved_outputs[slot].used = true;
+	snprintf(win_portal_saved_outputs[slot].app_id, sizeof(win_portal_saved_outputs[slot].app_id), "%s", key);
+	snprintf(win_portal_saved_outputs[slot].output, sizeof(win_portal_saved_outputs[slot].output), "%s", output);
+	const char *home = getenv("HOME");
+	if (!home || !home[0]) return;
+	char dir[512], p[512];
+	snprintf(dir, sizeof(dir), "%s/.config/win", home);
+	mkdir(dir, 0755);
+	win_portal_saved_path(p, sizeof(p));
+	if (!p[0]) return;
+	FILE *f = fopen(p, "w");
+	if (!f) return;
+	for (int i = 0; i < 16; i++) {
+		if (win_portal_saved_outputs[i].used && win_portal_saved_outputs[i].output[0]) {
+			fprintf(f, "%s=%s\n", win_portal_saved_outputs[i].app_id, win_portal_saved_outputs[i].output);
+		}
+	}
+	fclose(f);
+}
+
+static bool win_portal_lookup_saved_output(const char *app_id, char *out, size_t out_sz) {
+	win_portal_load_saved_outputs();
+	const char *key = (app_id && app_id[0]) ? app_id : "_default";
+	for (int i = 0; i < 16; i++) {
+		if (win_portal_saved_outputs[i].used && strcmp(win_portal_saved_outputs[i].app_id, key) == 0) {
+			snprintf(out, out_sz, "%s", win_portal_saved_outputs[i].output);
+			return out[0] != '\0';
+		}
+	}
+	return false;
+}
+
+static bool win_portal_output_exists(struct wm_server *server, const char *name) {
+	if (!name || !name[0]) return false;
+	struct wm_output *o;
+	wl_list_for_each(o, &server->outputs, link) {
+		if (o->wlr_output && o->wlr_output->name && strcmp(o->wlr_output->name, name) == 0) return true;
+	}
+	return false;
+}
 
 static void win_portal_send_empty_reply(struct wm_server *server, void *m, uint32_t code) {
 	if (!server || !server->tray_bus || !m) return;
@@ -17346,7 +17528,7 @@ static void win_portal_send_empty_reply(struct wm_server *server, void *m, uint3
 	if (p_sd_bus_flush) p_sd_bus_flush(server->tray_bus);
 }
 
-static void win_portal_send_start_reply(struct wm_server *server, void *m, uint32_t node_id) {
+static void win_portal_send_start_reply(struct wm_server *server, void *m, uint32_t node_id, WinPortalSession *ps) {
 	if (!server || !server->tray_bus || !m) return;
 	void *reply = NULL;
 	uint32_t code = 0;
@@ -17372,6 +17554,30 @@ static void win_portal_send_start_reply(struct wm_server *server, void *m, uint3
 	p_sd_bus_message_close_container(reply);
 	p_sd_bus_message_close_container(reply);
 	p_sd_bus_message_close_container(reply);
+	if (ps && ps->persist_mode > 0 && ps->selected_output[0]) {
+		uint32_t ver = 1;
+		const char *vendor = "WIN";
+		const char *out_name = ps->selected_output;
+		uint32_t pm = ps->persist_mode;
+		p_sd_bus_message_open_container(reply, 'e', "sv");
+		p_sd_bus_message_append_basic(reply, 's', "persist_mode");
+		p_sd_bus_message_open_container(reply, 'v', "u");
+		p_sd_bus_message_append_basic(reply, 'u', &pm);
+		p_sd_bus_message_close_container(reply);
+		p_sd_bus_message_close_container(reply);
+		p_sd_bus_message_open_container(reply, 'e', "sv");
+		p_sd_bus_message_append_basic(reply, 's', "restore_data");
+		p_sd_bus_message_open_container(reply, 'v', "(suv)");
+		p_sd_bus_message_open_container(reply, 'r', "suv");
+		p_sd_bus_message_append_basic(reply, 's', vendor);
+		p_sd_bus_message_append_basic(reply, 'u', &ver);
+		p_sd_bus_message_open_container(reply, 'v', "s");
+		p_sd_bus_message_append_basic(reply, 's', out_name);
+		p_sd_bus_message_close_container(reply);
+		p_sd_bus_message_close_container(reply);
+		p_sd_bus_message_close_container(reply);
+		p_sd_bus_message_close_container(reply);
+	}
 	p_sd_bus_message_close_container(reply);
 	p_sd_bus_send(server->tray_bus, reply, NULL);
 	p_sd_bus_message_unref(reply);
@@ -17413,7 +17619,7 @@ static void win_portal_notify_node(struct wm_server *server, int sc_slot, uint32
 		if (ps->active && ps->sc_slot == sc_slot && ps->pending_start_msg) {
 			void *msg = ps->pending_start_msg;
 			ps->pending_start_msg = NULL;
-			win_portal_send_start_reply(server, msg, nid);
+			win_portal_send_start_reply(server, msg, nid, ps);
 			if (p_sd_bus_message_unref) p_sd_bus_message_unref(msg);
 		}
 	}
@@ -17925,6 +18131,10 @@ static int mutter_screencast_cb(void *m, void *userdata, void *ret_error) {
 }
 
 static void win_portal_start_on_output(struct wm_server *server, WinPortalSession *ps, const char *conn) {
+	if (ps && conn && conn[0]) {
+		snprintf(ps->selected_output, sizeof(ps->selected_output), "%s", conn);
+		win_portal_save_output(ps->app_id, conn);
+	}
 	if (!ps || !ps->pending_start_msg) return;
 	struct wm_output *target = NULL, *o;
 	wl_list_for_each(o, &server->outputs, link) {
@@ -18070,6 +18280,16 @@ static void win_portal_cleanup_picker(WinPortalSession *ps) {
 }
 
 static void win_portal_launch_picker(struct wm_server *server, WinPortalSession *ps) {
+	if (ps->restore_output[0] && win_portal_output_exists(server, ps->restore_output)) {
+		win_portal_start_on_output(server, ps, ps->restore_output);
+		return;
+	}
+	char saved_out[128] = "";
+	if (win_portal_lookup_saved_output(ps->app_id, saved_out, sizeof(saved_out)) &&
+	    win_portal_output_exists(server, saved_out)) {
+		win_portal_start_on_output(server, ps, saved_out);
+		return;
+	}
 	char names[16][128];
 	int count = 0;
 	struct wm_output *o;
@@ -18431,8 +18651,58 @@ static int win_portal_screencast_cb(void *m, void *userdata, void *ret_error) {
 		p_sd_bus_message_read_basic(m, 'o', &handle);
 		p_sd_bus_message_read_basic(m, 'o', &sess_handle);
 		p_sd_bus_message_read_basic(m, 's', &app_id);
-		if (p_sd_bus_message_skip) p_sd_bus_message_skip(m, "a{sv}");
-		if (sess_handle && sess_handle[0]) win_portal_alloc(server, sess_handle);
+		WinPortalSession *ps = (sess_handle && sess_handle[0]) ? win_portal_alloc(server, sess_handle) : NULL;
+		if (ps && app_id && app_id[0]) {
+			snprintf(ps->app_id, sizeof(ps->app_id), "%s", app_id);
+		}
+		if (p_sd_bus_message_enter_container && p_sd_bus_message_exit_container &&
+		    p_sd_bus_message_enter_container(m, 'a', "{sv}") >= 0) {
+			while (p_sd_bus_message_enter_container(m, 'e', "sv") > 0) {
+				const char *opt = NULL;
+				if (p_sd_bus_message_read_basic(m, 's', &opt) > 0 && opt && ps) {
+					if (strcmp(opt, "persist_mode") == 0) {
+						if (p_sd_bus_message_enter_container(m, 'v', "u") >= 0) {
+							uint32_t pm = 0;
+							if (p_sd_bus_message_read_basic(m, 'u', &pm) > 0) ps->persist_mode = pm;
+							p_sd_bus_message_exit_container(m);
+						} else if (p_sd_bus_message_skip) {
+							p_sd_bus_message_skip(m, "v");
+						}
+					} else if (strcmp(opt, "restore_data") == 0) {
+						if (p_sd_bus_message_enter_container(m, 'v', "(suv)") >= 0) {
+							if (p_sd_bus_message_enter_container(m, 'r', "suv") >= 0) {
+								const char *vendor = NULL;
+								uint32_t ver = 0;
+								p_sd_bus_message_read_basic(m, 's', &vendor);
+								p_sd_bus_message_read_basic(m, 'u', &ver);
+								if (vendor && strcmp(vendor, "WIN") == 0 &&
+								    p_sd_bus_message_enter_container(m, 'v', "s") >= 0) {
+									const char *rname = NULL;
+									if (p_sd_bus_message_read_basic(m, 's', &rname) > 0 && rname && rname[0]) {
+										snprintf(ps->restore_output, sizeof(ps->restore_output), "%s", rname);
+									}
+									p_sd_bus_message_exit_container(m);
+								} else if (p_sd_bus_message_skip) {
+									p_sd_bus_message_skip(m, "v");
+								}
+								p_sd_bus_message_exit_container(m);
+							}
+							p_sd_bus_message_exit_container(m);
+						} else if (p_sd_bus_message_skip) {
+							p_sd_bus_message_skip(m, "v");
+						}
+					} else if (p_sd_bus_message_skip) {
+						p_sd_bus_message_skip(m, "v");
+					}
+				} else if (p_sd_bus_message_skip) {
+					p_sd_bus_message_skip(m, "v");
+				}
+				p_sd_bus_message_exit_container(m);
+			}
+			p_sd_bus_message_exit_container(m);
+		} else if (p_sd_bus_message_skip) {
+			p_sd_bus_message_skip(m, "a{sv}");
+		}
 		win_portal_send_empty_reply(server, m, 0);
 		return 1;
 	}
@@ -18444,6 +18714,9 @@ static int win_portal_screencast_cb(void *m, void *userdata, void *ret_error) {
 		p_sd_bus_message_read_basic(m, 's', &parent);
 		if (p_sd_bus_message_skip) p_sd_bus_message_skip(m, "a{sv}");
 		WinPortalSession *ps = win_portal_alloc(server, sess_handle ? sess_handle : "");
+		if (ps && !ps->app_id[0] && app_id && app_id[0]) {
+			snprintf(ps->app_id, sizeof(ps->app_id), "%s", app_id);
+		}
 		if (!ps || !p_sd_bus_message_ref) {
 			win_portal_send_empty_reply(server, m, 2);
 			return 1;
