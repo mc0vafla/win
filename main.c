@@ -5028,6 +5028,7 @@ static void update_output_bar(struct wm_server *server, struct wm_output *out) {
 static void apply_output_warmth(struct wm_server *server, struct wm_output *out);
 static void tray_redraw_bars(struct wm_server *server);
 static void poll_cc_async(struct wm_server *server);
+static void apply_output_config_mode_ex(struct wm_server *server, struct wlr_output *wlr_output, bool force_commit);
 static void apply_output_config_mode(struct wm_server *server, struct wlr_output *wlr_output);
 static void update_output_manager_config(struct wm_server *server);
 static void render_tray_menu_ui(struct wm_server *server);
@@ -22340,7 +22341,7 @@ static void output_destroy(struct wl_listener *listener, void *data) {
 	dump_windows_state(server);
 }
 
-static void apply_output_config_mode(struct wm_server *server, struct wlr_output *wlr_output) {
+static void apply_output_config_mode_ex(struct wm_server *server, struct wlr_output *wlr_output, bool force_commit) {
 	int target_w = server->cfg.output_w;
 	int target_h = server->cfg.output_h;
 	int target_hz = server->cfg.output_refresh_mhz;
@@ -22385,7 +22386,7 @@ static void apply_output_config_mode(struct wm_server *server, struct wlr_output
 	} else {
 		same_mode = true;
 	}
-	if (wlr_output->enabled && same_mode &&
+	if (!force_commit && wlr_output->enabled && same_mode &&
 	    fabsf(wlr_output->scale - scale) < 0.001f &&
 	    wlr_output->transform == tr) {
 		return;
@@ -22406,12 +22407,16 @@ static void apply_output_config_mode(struct wm_server *server, struct wlr_output
 	wlr_output_state_finish(&state);
 }
 
+static void apply_output_config_mode(struct wm_server *server, struct wlr_output *wlr_output) {
+	apply_output_config_mode_ex(server, wlr_output, false);
+}
+
 static void server_new_output(struct wl_listener *listener, void *data) {
 	struct wm_server *server = wl_container_of(listener, server, new_output);
 	struct wlr_output *wlr_output = data;
 
 	wlr_output_init_render(wlr_output, server->allocator, server->renderer);
-	apply_output_config_mode(server, wlr_output);
+	apply_output_config_mode_ex(server, wlr_output, true);
 
 	struct wm_output *output = calloc(1, sizeof(*output));
 	output->wlr_output = wlr_output;
@@ -22451,6 +22456,7 @@ static void server_new_output(struct wl_listener *listener, void *data) {
 
 	layout_tiling(server, focused_wm_toplevel(server));
 	if (!server->user_pointer_active) center_cursor_on_startup_output(server);
+	wlr_output_schedule_frame(wlr_output);
 }
 
 static struct wm_output *output_for_wlr_output(struct wm_server *server, struct wlr_output *wlr_out) {
