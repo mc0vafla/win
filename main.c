@@ -17509,7 +17509,7 @@ static void win_portal_saved_path(char *out, size_t out_sz) {
 		out[0] = '\0';
 		return;
 	}
-	snprintf(out, out_sz, "%s/.config/win/screencast_outputs.conf", home);
+	snprintf(out, out_sz, "%s/.cache/win/screencast_outputs.conf", home);
 }
 
 static void win_portal_load_saved_outputs(void) {
@@ -17557,8 +17557,10 @@ static void win_portal_save_output(const char *app_id, const char *output) {
 	snprintf(win_portal_saved_outputs[slot].output, sizeof(win_portal_saved_outputs[slot].output), "%s", output);
 	const char *home = getenv("HOME");
 	if (!home || !home[0]) return;
-	char dir[512], p[512];
-	snprintf(dir, sizeof(dir), "%s/.config/win", home);
+	char dir0[512], dir[512], p[512];
+	snprintf(dir0, sizeof(dir0), "%s/.cache", home);
+	mkdir(dir0, 0755);
+	snprintf(dir, sizeof(dir), "%s/.cache/win", home);
 	mkdir(dir, 0755);
 	win_portal_saved_path(p, sizeof(p));
 	if (!p[0]) return;
