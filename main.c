@@ -22057,14 +22057,20 @@ static void xdg_toplevel_map(struct wl_listener *listener, void *data) {
 			wl_list_insert(&cur_focused->tile_link, &toplevel->tile_link);
 		}
 	}
-	if (toplevel->xdg_toplevel->parent != NULL) {
+	bool is_dmenu_picker = false;
+	if (toplevel->xdg_toplevel->app_id && strcmp(toplevel->xdg_toplevel->app_id, "fm-dmenu") == 0) {
+		is_dmenu_picker = true;
+	} else if (toplevel->xdg_toplevel->title && strcmp(toplevel->xdg_toplevel->title, "Select monitor") == 0) {
+		is_dmenu_picker = true;
+	}
+	if (toplevel->xdg_toplevel->parent != NULL || is_dmenu_picker) {
 		toplevel->force_floating = true;
 	}
 	struct wlr_box init_geo = toplevel->xdg_toplevel->base->geometry;
 	int init_w = init_geo.width > 0 ? init_geo.width : 640;
 	int init_h = init_geo.height > 0 ? init_geo.height : 400;
 	bool init_want_fs = (toplevel->pending_fullscreen || toplevel->xdg_toplevel->requested.fullscreen);
-	if (!toplevel_is_tiled(toplevel) && !toplevel->maximized && !toplevel->xdg_toplevel->current.fullscreen && !init_want_fs) {
+	if (!is_dmenu_picker && !toplevel_is_tiled(toplevel) && !toplevel->maximized && !toplevel->xdg_toplevel->current.fullscreen && !init_want_fs) {
 		int target_w = (int)llround(init_w * 1.5);
 		int target_h = (int)llround(init_h * 1.5);
 		int max_w = out_box.width - 24;
@@ -22075,8 +22081,12 @@ static void xdg_toplevel_map(struct wl_listener *listener, void *data) {
 		init_w = target_w;
 		init_h = target_h;
 	}
-	int start_x = (int)llround(server->cursor->x) - init_w / 2;
-	int start_y = (int)llround(server->cursor->y) - init_h / 2;
+	int start_x = is_dmenu_picker
+		? (out_box.x + (out_box.width - init_w) / 2)
+		: ((int)llround(server->cursor->x) - init_w / 2);
+	int start_y = is_dmenu_picker
+		? (out_box.y + (out_box.height - init_h) / 2)
+		: ((int)llround(server->cursor->y) - init_h / 2);
 	if (toplevel->xdg_toplevel->parent != NULL) {
 		struct wm_toplevel *pt = NULL;
 		struct wm_toplevel *cand;
