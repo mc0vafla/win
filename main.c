@@ -22657,17 +22657,19 @@ static void xdg_toplevel_map(struct wl_listener *listener, void *data) {
 	toplevel->animating_alpha = false;
 
 	if (server->overview_mode) {
-		if (toplevel_is_tiled(toplevel)) {
-			int count = 0;
-			struct wm_toplevel *it;
-			wl_list_for_each(it, &server->tile_order, tile_link) {
-				if (!it->minimized && !it->force_floating && it->workspace == toplevel->workspace) count++;
+		if (toplevel_is_tiled(toplevel) && !toplevel->force_floating && !toplevel->is_fullscreen && !toplevel->maximized) {
+			int cw_t = 0, ch_t = 0;
+			if (toplevel->output) {
+				get_tile_content_size(toplevel, toplevel->output, &cw_t, &ch_t);
+			} else {
+				cw_t = (int)llround((out_box.width - 2 * TILING_GAP) * server->cfg.default_proportion) - 2 * TILING_ACTIVE_BORDER_PX;
+				ch_t = out_box.height - 2 * TILING_GAP - 2 * TILING_ACTIVE_BORDER_PX;
 			}
-			(void)count;
-			int cw_t = (int)llround((out_box.width - 2 * TILING_GAP) * server->cfg.default_proportion) - 2 * TILING_ACTIVE_BORDER_PX;
-			int ch_t = out_box.height - 2 * TILING_GAP - 2 * TILING_ACTIVE_BORDER_PX;
 			if (cw_t < 120) cw_t = 120;
 			if (ch_t < 120) ch_t = 120;
+			toplevel->last_cfg_w = cw_t;
+			toplevel->last_cfg_h = ch_t;
+			wlr_xdg_toplevel_set_tiled(toplevel->xdg_toplevel, WLR_EDGE_TOP | WLR_EDGE_BOTTOM | WLR_EDGE_LEFT | WLR_EDGE_RIGHT);
 			wlr_xdg_toplevel_set_size(toplevel->xdg_toplevel, cw_t, ch_t);
 			wl_display_flush_clients(server->wl_display);
 		}
@@ -22877,6 +22879,28 @@ static void xdg_toplevel_commit(struct wl_listener *listener, void *data) {
 		if (tout && toplevel_is_tiled(toplevel) && !toplevel->is_fullscreen && !toplevel->maximized) {
 			int tile_cw, tile_ch;
 			get_tile_content_size(toplevel, tout, &tile_cw, &tile_ch);
+			const struct wlr_xdg_toplevel_state *cs = &toplevel->xdg_toplevel->current;
+			if (cs->min_width > 0 && tile_cw < cs->min_width) tile_cw = cs->min_width;
+			if (cs->max_width > 0 && tile_cw > cs->max_width) tile_cw = cs->max_width;
+			if (cs->min_height > 0 && tile_ch < cs->min_height) tile_ch = cs->min_height;
+			if (cs->max_height > 0 && tile_ch > cs->max_height) tile_ch = cs->max_height;
+			if (!(toplevel == server->grabbed_toplevel && server->cursor_mode == CURSOR_RESIZE)) {
+				uint32_t want_tiled = WLR_EDGE_TOP | WLR_EDGE_BOTTOM | WLR_EDGE_LEFT | WLR_EDGE_RIGHT;
+				bool need_size = (geo.width != tile_cw || geo.height != tile_ch) &&
+				                 (toplevel->xdg_toplevel->scheduled.width != tile_cw ||
+				                  toplevel->xdg_toplevel->scheduled.height != tile_ch) &&
+				                 (toplevel->last_cfg_w != tile_cw || toplevel->last_cfg_h != tile_ch);
+				bool need_tiled = (cs->tiled != want_tiled && toplevel->xdg_toplevel->scheduled.tiled != want_tiled);
+				if (need_tiled || need_size) {
+					if (need_tiled) wlr_xdg_toplevel_set_tiled(toplevel->xdg_toplevel, want_tiled);
+					if (need_size) {
+						toplevel->last_cfg_w = tile_cw;
+						toplevel->last_cfg_h = tile_ch;
+						wlr_xdg_toplevel_set_size(toplevel->xdg_toplevel, tile_cw, tile_ch);
+					}
+					wl_display_flush_clients(server->wl_display);
+				}
+			}
 			if (tile_cw > 0 && ov_fw > tile_cw) ov_fw = tile_cw;
 			if (tile_ch > 0 && ov_fh > tile_ch) ov_fh = tile_ch;
 		}
@@ -22897,14 +22921,15 @@ static void xdg_toplevel_commit(struct wl_listener *listener, void *data) {
 		wlr_scene_node_set_enabled(&toplevel->border_left->node, true);
 		wlr_scene_node_set_enabled(&toplevel->border_right->node, true);
 		for (int ci = 0; ci < 4; ci++) if (toplevel->border_corners[ci]) wlr_scene_node_set_enabled(&toplevel->border_corners[ci]->node, false);
+		int bth = toplevel->active ? 2 : 1;
 		wlr_scene_node_set_position(&toplevel->border_top->node, 0, 0);
-		wlr_scene_rect_set_size(toplevel->border_top, sw > 0 ? sw : 1, 1);
-		wlr_scene_node_set_position(&toplevel->border_bottom->node, 0, sh > 1 ? sh - 1 : 0);
-		wlr_scene_rect_set_size(toplevel->border_bottom, sw > 0 ? sw : 1, 1);
+		wlr_scene_rect_set_size(toplevel->border_top, sw > 0 ? sw : 1, bth);
+		wlr_scene_node_set_position(&toplevel->border_bottom->node, 0, sh > bth ? sh - bth : 0);
+		wlr_scene_rect_set_size(toplevel->border_bottom, sw > 0 ? sw : 1, bth);
 		wlr_scene_node_set_position(&toplevel->border_left->node, 0, 0);
-		wlr_scene_rect_set_size(toplevel->border_left, 1, sh > 0 ? sh : 1);
-		wlr_scene_node_set_position(&toplevel->border_right->node, sw > 1 ? sw - 1 : 0, 0);
-		wlr_scene_rect_set_size(toplevel->border_right, 1, sh > 0 ? sh : 1);
+		wlr_scene_rect_set_size(toplevel->border_left, bth, sh > 0 ? sh : 1);
+		wlr_scene_node_set_position(&toplevel->border_right->node, sw > bth ? sw - bth : 0, 0);
+		wlr_scene_rect_set_size(toplevel->border_right, bth, sh > 0 ? sh : 1);
 		if (toplevel == server->grabbed_toplevel && server->cursor_mode == CURSOR_RESIZE) {
 			int new_x = toplevel->scene_tree->node.x;
 			int new_y = toplevel->scene_tree->node.y;
