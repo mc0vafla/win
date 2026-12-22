@@ -13297,6 +13297,8 @@ static int (*p_sd_bus_open_user)(void **ret);
 static void (*p_sd_bus_unref)(void *bus);
 static int (*p_sd_bus_request_name)(void *bus, const char *name, uint64_t flags);
 static int (*p_sd_bus_add_object)(void *bus, void **slot, const char *path, sdbus_msg_cb_t cb, void *userdata);
+static int (*p_sd_bus_add_fallback)(void *bus, void **slot, const char *prefix, sdbus_msg_cb_t cb, void *userdata);
+static const char *(*p_sd_bus_message_get_path)(void *m);
 static int (*p_sd_bus_add_match)(void *bus, void **slot, const char *match, sdbus_msg_cb_t cb, void *userdata);
 static int (*p_sd_bus_get_fd)(void *bus);
 static int (*p_sd_bus_process)(void *bus, void **r);
@@ -17317,6 +17319,106 @@ static bool ensure_pipewire_loaded(struct wm_server *server) {
 	return true;
 }
 
+typedef struct {
+	bool active;
+	char session_handle[256];
+	int sc_slot;
+	void *pending_start_msg;
+	struct wm_server *server;
+	pid_t picker_pid;
+	int picker_fd;
+	struct wl_event_source *picker_src;
+	char picker_buf[256];
+	size_t picker_len;
+} WinPortalSession;
+
+static WinPortalSession win_portal_sessions[8];
+
+static void win_portal_send_empty_reply(struct wm_server *server, void *m, uint32_t code) {
+	if (!server || !server->tray_bus || !m) return;
+	void *reply = NULL;
+	p_sd_bus_message_new_method_return(m, &reply);
+	p_sd_bus_message_append_basic(reply, 'u', &code);
+	p_sd_bus_message_open_container(reply, 'a', "{sv}");
+	p_sd_bus_message_close_container(reply);
+	p_sd_bus_send(server->tray_bus, reply, NULL);
+	p_sd_bus_message_unref(reply);
+	if (p_sd_bus_flush) p_sd_bus_flush(server->tray_bus);
+}
+
+static void win_portal_send_start_reply(struct wm_server *server, void *m, uint32_t node_id) {
+	if (!server || !server->tray_bus || !m) return;
+	void *reply = NULL;
+	uint32_t code = 0;
+	uint32_t src_type = 1;
+	p_sd_bus_message_new_method_return(m, &reply);
+	p_sd_bus_message_append_basic(reply, 'u', &code);
+	p_sd_bus_message_open_container(reply, 'a', "{sv}");
+	p_sd_bus_message_open_container(reply, 'e', "sv");
+	p_sd_bus_message_append_basic(reply, 's', "streams");
+	p_sd_bus_message_open_container(reply, 'v', "a(ua{sv})");
+	p_sd_bus_message_open_container(reply, 'a', "(ua{sv})");
+	p_sd_bus_message_open_container(reply, 'r', "ua{sv}");
+	p_sd_bus_message_append_basic(reply, 'u', &node_id);
+	p_sd_bus_message_open_container(reply, 'a', "{sv}");
+	p_sd_bus_message_open_container(reply, 'e', "sv");
+	p_sd_bus_message_append_basic(reply, 's', "source_type");
+	p_sd_bus_message_open_container(reply, 'v', "u");
+	p_sd_bus_message_append_basic(reply, 'u', &src_type);
+	p_sd_bus_message_close_container(reply);
+	p_sd_bus_message_close_container(reply);
+	p_sd_bus_message_close_container(reply);
+	p_sd_bus_message_close_container(reply);
+	p_sd_bus_message_close_container(reply);
+	p_sd_bus_message_close_container(reply);
+	p_sd_bus_message_close_container(reply);
+	p_sd_bus_message_close_container(reply);
+	p_sd_bus_send(server->tray_bus, reply, NULL);
+	p_sd_bus_message_unref(reply);
+	if (p_sd_bus_flush) p_sd_bus_flush(server->tray_bus);
+}
+
+static WinPortalSession *win_portal_find(const char *session_handle) {
+	if (!session_handle || !session_handle[0]) return NULL;
+	for (int i = 0; i < 8; i++) {
+		if (win_portal_sessions[i].active &&
+		    strcmp(win_portal_sessions[i].session_handle, session_handle) == 0) {
+			return &win_portal_sessions[i];
+		}
+	}
+	return NULL;
+}
+
+static WinPortalSession *win_portal_alloc(struct wm_server *server, const char *session_handle) {
+	WinPortalSession *ps = win_portal_find(session_handle);
+	if (ps) return ps;
+	for (int i = 0; i < 8; i++) {
+		if (!win_portal_sessions[i].active) {
+			memset(&win_portal_sessions[i], 0, sizeof(win_portal_sessions[i]));
+			win_portal_sessions[i].active = true;
+			win_portal_sessions[i].sc_slot = -1;
+			win_portal_sessions[i].picker_fd = -1;
+			win_portal_sessions[i].server = server;
+			snprintf(win_portal_sessions[i].session_handle,
+			         sizeof(win_portal_sessions[i].session_handle), "%s", session_handle);
+			return &win_portal_sessions[i];
+		}
+	}
+	return NULL;
+}
+
+static void win_portal_notify_node(struct wm_server *server, int sc_slot, uint32_t nid) {
+	for (int i = 0; i < 8; i++) {
+		WinPortalSession *ps = &win_portal_sessions[i];
+		if (ps->active && ps->sc_slot == sc_slot && ps->pending_start_msg) {
+			void *msg = ps->pending_start_msg;
+			ps->pending_start_msg = NULL;
+			win_portal_send_start_reply(server, msg, nid);
+			if (p_sd_bus_message_unref) p_sd_bus_message_unref(msg);
+		}
+	}
+}
+
 static int handle_sc_notify(int fd, uint32_t mask, void *data) {
 	(void)mask;
 	struct wm_server *server = data;
@@ -17332,6 +17434,7 @@ static int handle_sc_notify(int fd, uint32_t mask, void *data) {
 			if (p_sd_bus_flush) p_sd_bus_flush(server->tray_bus);
 			wlr_log(WLR_INFO, "ScreenCast emitted PipeWireStreamAdded(%u) on %s",
 				nid, server->sc_sessions[i].stream_path);
+			win_portal_notify_node(server, i, nid);
 		}
 	}
 	return 0;
@@ -17821,6 +17924,342 @@ static int mutter_screencast_cb(void *m, void *userdata, void *ret_error) {
 	return 0;
 }
 
+static void win_portal_start_on_output(struct wm_server *server, WinPortalSession *ps, const char *conn) {
+	if (!ps || !ps->pending_start_msg) return;
+	struct wm_output *target = NULL, *o;
+	wl_list_for_each(o, &server->outputs, link) {
+		if (!conn || !conn[0] || (o->wlr_output->name && strcmp(o->wlr_output->name, conn) == 0)) {
+			target = o;
+			break;
+		}
+	}
+	if (!target && !wl_list_empty(&server->outputs)) {
+		target = wl_container_of(server->outputs.next, target, link);
+	}
+	if (!target || !ensure_pipewire_loaded(server)) {
+		void *msg = ps->pending_start_msg;
+		ps->pending_start_msg = NULL;
+		win_portal_send_empty_reply(server, msg, 2);
+		if (p_sd_bus_message_unref) p_sd_bus_message_unref(msg);
+		return;
+	}
+	int slot = -1;
+	for (int i = 0; i < 8; i++) {
+		if (!server->sc_sessions[i].active) { slot = i; break; }
+	}
+	if (slot < 0) {
+		void *msg = ps->pending_start_msg;
+		ps->pending_start_msg = NULL;
+		win_portal_send_empty_reply(server, msg, 2);
+		if (p_sd_bus_message_unref) p_sd_bus_message_unref(msg);
+		return;
+	}
+	uint32_t sid = ++server->sc_next_id;
+	memset(&server->sc_sessions[slot], 0, sizeof(server->sc_sessions[slot]));
+	server->sc_sessions[slot].active = true;
+	server->sc_sessions[slot].id = sid;
+	server->sc_sessions[slot].output = target;
+	snprintf(server->sc_sessions[slot].session_path, sizeof(server->sc_sessions[slot].session_path),
+	         "/org/gnome/Mutter/ScreenCast/Session/u%u", sid);
+	snprintf(server->sc_sessions[slot].stream_path, sizeof(server->sc_sessions[slot].stream_path),
+	         "/org/gnome/Mutter/ScreenCast/Stream/u%u", sid);
+	snprintf(server->sc_sessions[slot].connector, sizeof(server->sc_sessions[slot].connector),
+	         "%s", target->wlr_output->name ? target->wlr_output->name : "WL-1");
+	server->sc_sessions[slot].w = target->wlr_output->width > 0 ? target->wlr_output->width : 1920;
+	server->sc_sessions[slot].h = target->wlr_output->height > 0 ? target->wlr_output->height : 1080;
+	sc_pw_contexts[slot].server = server;
+	sc_pw_contexts[slot].slot = slot;
+	ps->sc_slot = slot;
+	server->sc_sessions[slot].started = true;
+	p_pw_thread_loop_lock(server->pw_loop);
+	void *props = p_pw_properties_new(
+		"media.type", "Video",
+		"media.category", "Capture",
+		"media.role", "Screen",
+		NULL);
+	void *stream = p_pw_stream_new_simple(
+		p_pw_thread_loop_get_loop(server->pw_loop),
+		"win-screencast",
+		props,
+		&sc_pw_events,
+		&sc_pw_contexts[slot]);
+	if (stream) {
+		server->sc_sessions[slot].pw_stream = stream;
+		uint8_t fpod[256], bpod[256];
+		spa_pod_build_format(fpod, server->sc_sessions[slot].w, server->sc_sessions[slot].h);
+		spa_pod_build_buffers(bpod, server->sc_sessions[slot].w, server->sc_sessions[slot].h);
+		const void *params[2] = { fpod, bpod };
+		p_pw_stream_connect(stream, 1, 0xffffffffu, (1 << 2) | (1 << 3), params, 2);
+	}
+	p_pw_thread_loop_unlock(server->pw_loop);
+	if (!stream) {
+		sc_stop_session(server, slot);
+		ps->sc_slot = -1;
+		void *msg = ps->pending_start_msg;
+		ps->pending_start_msg = NULL;
+		win_portal_send_empty_reply(server, msg, 2);
+		if (p_sd_bus_message_unref) p_sd_bus_message_unref(msg);
+		return;
+	}
+	wlr_output_schedule_frame(target->wlr_output);
+}
+
+static int win_portal_picker_cb(int fd, uint32_t mask, void *data) {
+	WinPortalSession *ps = data;
+	struct wm_server *server = ps->server;
+	ssize_t n = 0;
+	if (mask & WL_EVENT_READABLE) {
+		while (ps->picker_len + 1 < sizeof(ps->picker_buf)) {
+			n = read(fd, ps->picker_buf + ps->picker_len, sizeof(ps->picker_buf) - 1 - ps->picker_len);
+			if (n > 0) {
+				ps->picker_len += (size_t)n;
+				ps->picker_buf[ps->picker_len] = '\0';
+			} else {
+				break;
+			}
+		}
+	}
+	if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) && !(mask & (WL_EVENT_HANGUP | WL_EVENT_ERROR))) {
+		return 0;
+	}
+	if (ps->picker_src) {
+		wl_event_source_remove(ps->picker_src);
+		ps->picker_src = NULL;
+	}
+	if (ps->picker_fd >= 0) {
+		close(ps->picker_fd);
+		ps->picker_fd = -1;
+	}
+	int status = 0;
+	if (ps->picker_pid > 0) {
+		waitpid(ps->picker_pid, &status, 0);
+		ps->picker_pid = 0;
+	}
+	while (ps->picker_len > 0 &&
+	       (ps->picker_buf[ps->picker_len - 1] == '\n' || ps->picker_buf[ps->picker_len - 1] == '\r')) {
+		ps->picker_buf[--ps->picker_len] = '\0';
+	}
+	if (!WIFEXITED(status) || WEXITSTATUS(status) != 0 || ps->picker_len == 0) {
+		if (ps->pending_start_msg) {
+			void *msg = ps->pending_start_msg;
+			ps->pending_start_msg = NULL;
+			win_portal_send_empty_reply(server, msg, 1);
+			if (p_sd_bus_message_unref) p_sd_bus_message_unref(msg);
+		}
+		return 0;
+	}
+	win_portal_start_on_output(server, ps, ps->picker_buf);
+	return 0;
+}
+
+static void win_portal_cleanup_picker(WinPortalSession *ps) {
+	if (!ps) return;
+	if (ps->picker_src) {
+		wl_event_source_remove(ps->picker_src);
+		ps->picker_src = NULL;
+	}
+	if (ps->picker_fd >= 0) {
+		close(ps->picker_fd);
+		ps->picker_fd = -1;
+	}
+	if (ps->picker_pid > 0) {
+		kill(ps->picker_pid, SIGTERM);
+		waitpid(ps->picker_pid, NULL, WNOHANG);
+		ps->picker_pid = 0;
+	}
+}
+
+static void win_portal_launch_picker(struct wm_server *server, WinPortalSession *ps) {
+	char names[16][128];
+	int count = 0;
+	struct wm_output *o;
+	wl_list_for_each(o, &server->outputs, link) {
+		if (count < 16 && o->wlr_output && o->wlr_output->name && o->wlr_output->name[0]) {
+			snprintf(names[count], sizeof(names[count]), "%s", o->wlr_output->name);
+			count++;
+		}
+	}
+	if (count <= 1) {
+		win_portal_start_on_output(server, ps, count == 1 ? names[0] : "");
+		return;
+	}
+	int in_pipe[2], out_pipe[2];
+	if (pipe(in_pipe) != 0) {
+		win_portal_start_on_output(server, ps, names[0]);
+		return;
+	}
+	if (pipe(out_pipe) != 0) {
+		close(in_pipe[0]);
+		close(in_pipe[1]);
+		win_portal_start_on_output(server, ps, names[0]);
+		return;
+	}
+	pid_t pid = fork();
+	if (pid == 0) {
+		struct sigaction dfl = {0};
+		dfl.sa_handler = SIG_DFL;
+		sigaction(SIGCHLD, &dfl, NULL);
+		dup2(in_pipe[0], STDIN_FILENO);
+		dup2(out_pipe[1], STDOUT_FILENO);
+		close(in_pipe[0]);
+		close(in_pipe[1]);
+		close(out_pipe[0]);
+		close(out_pipe[1]);
+		execlp("fm", "fm", "--dmenu", "-p", "Select monitor", (char *)NULL);
+		_exit(127);
+	}
+	close(in_pipe[0]);
+	close(out_pipe[1]);
+	if (pid < 0) {
+		close(in_pipe[1]);
+		close(out_pipe[0]);
+		win_portal_start_on_output(server, ps, names[0]);
+		return;
+	}
+	for (int i = 0; i < count; i++) {
+		size_t len = strlen(names[i]);
+		ssize_t w1 = write(in_pipe[1], names[i], len);
+		ssize_t w2 = write(in_pipe[1], "\n", 1);
+		(void)w1;
+		(void)w2;
+	}
+	close(in_pipe[1]);
+	int fl = fcntl(out_pipe[0], F_GETFL, 0);
+	if (fl >= 0) fcntl(out_pipe[0], F_SETFL, fl | O_NONBLOCK | O_CLOEXEC);
+	ps->picker_pid = pid;
+	ps->picker_fd = out_pipe[0];
+	ps->picker_len = 0;
+	ps->picker_buf[0] = '\0';
+	ps->picker_src = wl_event_loop_add_fd(
+		wl_display_get_event_loop(server->wl_display),
+		ps->picker_fd,
+		WL_EVENT_READABLE | WL_EVENT_HANGUP | WL_EVENT_ERROR,
+		win_portal_picker_cb,
+		ps);
+	if (!ps->picker_src) {
+		win_portal_cleanup_picker(ps);
+		win_portal_start_on_output(server, ps, names[0]);
+	}
+}
+
+static void win_portal_append_u32_prop(void *reply, const char *name, uint32_t val) {
+	p_sd_bus_message_open_container(reply, 'e', "sv");
+	p_sd_bus_message_append_basic(reply, 's', name);
+	p_sd_bus_message_open_container(reply, 'v', "u");
+	p_sd_bus_message_append_basic(reply, 'u', &val);
+	p_sd_bus_message_close_container(reply);
+	p_sd_bus_message_close_container(reply);
+}
+
+static int win_portal_session_cb(void *m, void *userdata, void *ret_error) {
+	(void)ret_error;
+	struct wm_server *server = userdata;
+	if (p_sd_bus_message_is_method_call(m, "org.freedesktop.impl.portal.Session", "Close")) {
+		const char *path = p_sd_bus_message_get_path ? p_sd_bus_message_get_path(m) : NULL;
+		WinPortalSession *ps = win_portal_find(path);
+		p_sd_bus_reply_method_return(m, "");
+		if (ps) {
+			win_portal_cleanup_picker(ps);
+			if (ps->pending_start_msg) {
+				void *pm = ps->pending_start_msg;
+				ps->pending_start_msg = NULL;
+				win_portal_send_empty_reply(server, pm, 1);
+				if (p_sd_bus_message_unref) p_sd_bus_message_unref(pm);
+			}
+			if (ps->sc_slot >= 0) {
+				sc_stop_session(server, ps->sc_slot);
+				ps->sc_slot = -1;
+			}
+			if (p_sd_bus_emit_signal) {
+				p_sd_bus_emit_signal(server->tray_bus, ps->session_handle,
+				                     "org.freedesktop.impl.portal.Session", "Closed", "");
+				if (p_sd_bus_flush) p_sd_bus_flush(server->tray_bus);
+			}
+			memset(ps, 0, sizeof(*ps));
+			ps->sc_slot = -1;
+			ps->picker_fd = -1;
+		}
+		return 1;
+	}
+	return 0;
+}
+
+static int win_portal_screencast_cb(void *m, void *userdata, void *ret_error) {
+	(void)ret_error;
+	struct wm_server *server = userdata;
+	if (p_sd_bus_message_is_method_call(m, "org.freedesktop.DBus.Properties", "GetAll")) {
+		void *reply = NULL;
+		p_sd_bus_message_new_method_return(m, &reply);
+		p_sd_bus_message_open_container(reply, 'a', "{sv}");
+		win_portal_append_u32_prop(reply, "AvailableSourceTypes", 1);
+		win_portal_append_u32_prop(reply, "AvailableCursorModes", 3);
+		win_portal_append_u32_prop(reply, "version", 4);
+		p_sd_bus_message_close_container(reply);
+		p_sd_bus_send(server->tray_bus, reply, NULL);
+		p_sd_bus_message_unref(reply);
+		return 1;
+	}
+	if (p_sd_bus_message_is_method_call(m, "org.freedesktop.DBus.Properties", "Get")) {
+		const char *iface = NULL, *prop = NULL;
+		p_sd_bus_message_read_basic(m, 's', &iface);
+		p_sd_bus_message_read_basic(m, 's', &prop);
+		uint32_t val = 0;
+		if (prop && strcmp(prop, "AvailableSourceTypes") == 0) val = 1;
+		else if (prop && strcmp(prop, "AvailableCursorModes") == 0) val = 3;
+		else if (prop && strcmp(prop, "version") == 0) val = 4;
+		void *reply = NULL;
+		p_sd_bus_message_new_method_return(m, &reply);
+		p_sd_bus_message_open_container(reply, 'v', "u");
+		p_sd_bus_message_append_basic(reply, 'u', &val);
+		p_sd_bus_message_close_container(reply);
+		p_sd_bus_send(server->tray_bus, reply, NULL);
+		p_sd_bus_message_unref(reply);
+		return 1;
+	}
+	if (p_sd_bus_message_is_method_call(m, "org.freedesktop.impl.portal.ScreenCast", "CreateSession")) {
+		const char *handle = NULL, *sess_handle = NULL, *app_id = NULL;
+		p_sd_bus_message_read_basic(m, 'o', &handle);
+		p_sd_bus_message_read_basic(m, 'o', &sess_handle);
+		p_sd_bus_message_read_basic(m, 's', &app_id);
+		if (p_sd_bus_message_skip) p_sd_bus_message_skip(m, "a{sv}");
+		if (sess_handle && sess_handle[0]) win_portal_alloc(server, sess_handle);
+		win_portal_send_empty_reply(server, m, 0);
+		return 1;
+	}
+	if (p_sd_bus_message_is_method_call(m, "org.freedesktop.impl.portal.ScreenCast", "SelectSources")) {
+		const char *handle = NULL, *sess_handle = NULL, *app_id = NULL;
+		p_sd_bus_message_read_basic(m, 'o', &handle);
+		p_sd_bus_message_read_basic(m, 'o', &sess_handle);
+		p_sd_bus_message_read_basic(m, 's', &app_id);
+		if (p_sd_bus_message_skip) p_sd_bus_message_skip(m, "a{sv}");
+		if (sess_handle && sess_handle[0]) win_portal_alloc(server, sess_handle);
+		win_portal_send_empty_reply(server, m, 0);
+		return 1;
+	}
+	if (p_sd_bus_message_is_method_call(m, "org.freedesktop.impl.portal.ScreenCast", "Start")) {
+		const char *handle = NULL, *sess_handle = NULL, *app_id = NULL, *parent = NULL;
+		p_sd_bus_message_read_basic(m, 'o', &handle);
+		p_sd_bus_message_read_basic(m, 'o', &sess_handle);
+		p_sd_bus_message_read_basic(m, 's', &app_id);
+		p_sd_bus_message_read_basic(m, 's', &parent);
+		if (p_sd_bus_message_skip) p_sd_bus_message_skip(m, "a{sv}");
+		WinPortalSession *ps = win_portal_alloc(server, sess_handle ? sess_handle : "");
+		if (!ps || !p_sd_bus_message_ref) {
+			win_portal_send_empty_reply(server, m, 2);
+			return 1;
+		}
+		win_portal_cleanup_picker(ps);
+		if (ps->pending_start_msg) {
+			p_sd_bus_message_unref(ps->pending_start_msg);
+			ps->pending_start_msg = NULL;
+		}
+		ps->pending_start_msg = p_sd_bus_message_ref(m);
+		win_portal_launch_picker(server, ps);
+		return 1;
+	}
+	return 0;
+}
+
 static void filemanager1_launch_uri(struct wm_server *server, const char *uri, bool parent_if_file) {
 	if (!uri || !uri[0]) return;
 	char decoded[1024];
@@ -17918,6 +18357,8 @@ static void init_tray_watcher(struct wm_server *server) {
 	p_sd_bus_unref = dlsym(dl, "sd_bus_unref");
 	p_sd_bus_request_name = dlsym(dl, "sd_bus_request_name");
 	p_sd_bus_add_object = dlsym(dl, "sd_bus_add_object");
+	p_sd_bus_add_fallback = dlsym(dl, "sd_bus_add_fallback");
+	p_sd_bus_message_get_path = dlsym(dl, "sd_bus_message_get_path");
 	p_sd_bus_add_match = dlsym(dl, "sd_bus_add_match");
 	p_sd_bus_get_fd = dlsym(dl, "sd_bus_get_fd");
 	p_sd_bus_process = dlsym(dl, "sd_bus_process");
@@ -17998,6 +18439,12 @@ static void init_tray_watcher(struct wm_server *server) {
 	p_sd_bus_add_object(bus, NULL, "/org/freedesktop/FileManager1", filemanager1_dbus_cb, server);
 	int fmret = p_sd_bus_request_name(bus, "org.freedesktop.FileManager1", 3);
 	wlr_log(WLR_INFO, "org.freedesktop.FileManager1 request_name=%d", fmret);
+	p_sd_bus_add_object(bus, NULL, "/org/freedesktop/portal/desktop", win_portal_screencast_cb, server);
+	if (p_sd_bus_add_fallback) {
+		p_sd_bus_add_fallback(bus, NULL, "/org/freedesktop/portal/desktop/session", win_portal_session_cb, server);
+	}
+	int pscret = p_sd_bus_request_name(bus, "org.freedesktop.impl.portal.desktop.win", 3);
+	wlr_log(WLR_INFO, "org.freedesktop.impl.portal.desktop.win request_name=%d", pscret);
 	server->sc_notify_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
 	if (server->sc_notify_fd >= 0) {
 		server->sc_notify_source = wl_event_loop_add_fd(
@@ -22497,9 +22944,28 @@ int main(int argc, char *argv[]) {
 					"org.freedesktop.impl.portal.FileChooser=gtk;\n"
 					"org.freedesktop.impl.portal.Notification=gtk;\n"
 					"org.freedesktop.impl.portal.OpenURI=gtk;\n"
-					"org.freedesktop.impl.portal.ScreenCast=wlr;\n"
+					"org.freedesktop.impl.portal.ScreenCast=win;\n"
 					"org.freedesktop.impl.portal.Screenshot=wlr;\n");
 				fclose(pf);
+			}
+			char ldir1[512], ldir2[512], ldir3[512], ldir4[512], pfile[512];
+			snprintf(ldir1, sizeof(ldir1), "%s/.local", home);
+			snprintf(ldir2, sizeof(ldir2), "%s/.local/share", home);
+			snprintf(ldir3, sizeof(ldir3), "%s/.local/share/xdg-desktop-portal", home);
+			snprintf(ldir4, sizeof(ldir4), "%s/.local/share/xdg-desktop-portal/portals", home);
+			snprintf(pfile, sizeof(pfile), "%s/.local/share/xdg-desktop-portal/portals/win.portal", home);
+			mkdir(ldir1, 0755);
+			mkdir(ldir2, 0755);
+			mkdir(ldir3, 0755);
+			mkdir(ldir4, 0755);
+			FILE *wpf = fopen(pfile, "w");
+			if (wpf) {
+				fprintf(wpf,
+					"[portal]\n"
+					"DBusName=org.freedesktop.impl.portal.desktop.win\n"
+					"Interfaces=org.freedesktop.impl.portal.ScreenCast;\n"
+					"UseIn=win\n");
+				fclose(wpf);
 			}
 		}
 		pid_t env_pid = fork();
