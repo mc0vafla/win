@@ -8120,6 +8120,25 @@ static int desktop_poll_timer_cb(void *data) {
 	return 0;
 }
 
+static void desktop_shell_escape(const char *src, char *dst, size_t dst_sz) {
+	size_t j = 0;
+	if (!src || dst_sz == 0) {
+		if (dst_sz > 0) dst[0] = '\0';
+		return;
+	}
+	for (size_t i = 0; src[i] && j + 5 < dst_sz; i++) {
+		if (src[i] == '\'') {
+			dst[j++] = '\'';
+			dst[j++] = '\\';
+			dst[j++] = '\'';
+			dst[j++] = '\'';
+		} else {
+			dst[j++] = src[i];
+		}
+	}
+	dst[j] = '\0';
+}
+
 static void desktop_open_item(struct wm_server *server, const char *full_path) {
 	if (full_path && strncmp(full_path, "__TRASH__", 9) == 0) {
 		const char *xdg_d = getenv("XDG_DATA_HOME");
@@ -8132,26 +8151,23 @@ static void desktop_open_item(struct wm_server *server, const char *full_path) {
 		mkdir(tdir, 0700);
 		snprintf(tfiles, sizeof(tfiles), "%s/files", tdir);
 		mkdir(tfiles, 0700);
-		char cmd[800];
-		snprintf(cmd, sizeof(cmd), "xdg-open trash:/// 2>/dev/null || xdg-open '%s'", tfiles);
+		char escaped_t[1200];
+		desktop_shell_escape(tfiles, escaped_t, sizeof(escaped_t));
+		char cmd[1280];
+		snprintf(cmd, sizeof(cmd), "fm '%s'", escaped_t);
 		spawn_command_async(server, cmd);
 		return;
 	}
+	if (!full_path || !full_path[0]) return;
 	char escaped[1200];
-	size_t j = 0;
-	for (size_t i = 0; full_path[i] && j + 5 < sizeof(escaped); i++) {
-		if (full_path[i] == '\'') {
-			escaped[j++] = '\'';
-			escaped[j++] = '\\';
-			escaped[j++] = '\'';
-			escaped[j++] = '\'';
-		} else {
-			escaped[j++] = full_path[i];
-		}
-	}
-	escaped[j] = '\0';
+	desktop_shell_escape(full_path, escaped, sizeof(escaped));
+	struct stat st;
 	char cmd[1280];
-	snprintf(cmd, sizeof(cmd), "xdg-open '%s'", escaped);
+	if (stat(full_path, &st) == 0 && S_ISDIR(st.st_mode)) {
+		snprintf(cmd, sizeof(cmd), "fm '%s'", escaped);
+	} else {
+		snprintf(cmd, sizeof(cmd), "xdg-open '%s'", escaped);
+	}
 	spawn_command_async(server, cmd);
 }
 
@@ -17805,6 +17821,92 @@ static int mutter_screencast_cb(void *m, void *userdata, void *ret_error) {
 	return 0;
 }
 
+static void filemanager1_launch_uri(struct wm_server *server, const char *uri, bool parent_if_file) {
+	if (!uri || !uri[0]) return;
+	char decoded[1024];
+	if (strncmp(uri, "file://", 7) == 0) {
+		const char *p = uri + 7;
+		if (strncmp(p, "localhost/", 10) == 0) p += 9;
+		if (p[0] != '/') return;
+		desktop_url_decode(p, decoded, sizeof(decoded));
+	} else if (uri[0] == '/') {
+		snprintf(decoded, sizeof(decoded), "%s", uri);
+	} else {
+		return;
+	}
+	size_t len = strlen(decoded);
+	while (len > 1 && decoded[len - 1] == '/') {
+		decoded[--len] = '\0';
+	}
+	if (parent_if_file) {
+		struct stat st;
+		if (stat(decoded, &st) != 0 || !S_ISDIR(st.st_mode)) {
+			char *slash = strrchr(decoded, '/');
+			if (slash) {
+				if (slash == decoded) decoded[1] = '\0';
+				else *slash = '\0';
+			}
+		}
+	}
+	char escaped[1200];
+	desktop_shell_escape(decoded, escaped, sizeof(escaped));
+	char cmd[1280];
+	snprintf(cmd, sizeof(cmd), "fm '%s'", escaped);
+	spawn_command_async(server, cmd);
+}
+
+static int filemanager1_dbus_cb(void *m, void *userdata, void *ret_error) {
+	(void)ret_error;
+	struct wm_server *server = userdata;
+	if (p_sd_bus_message_is_method_call(m, "org.freedesktop.DBus.Introspectable", "Introspect")) {
+		static const char *xml =
+			"<!DOCTYPE node PUBLIC \"-//freedesktop//DTD D-BUS Object Introspection 1.0//EN\" "
+			"\"http://www.freedesktop.org/standards/dbus/1.0/introspect.dtd\">"
+			"<node><interface name=\"org.freedesktop.FileManager1\">"
+			"<method name=\"ShowFolders\">"
+			"<arg name=\"URIs\" type=\"as\" direction=\"in\"/>"
+			"<arg name=\"StartupId\" type=\"s\" direction=\"in\"/>"
+			"</method>"
+			"<method name=\"ShowItems\">"
+			"<arg name=\"URIs\" type=\"as\" direction=\"in\"/>"
+			"<arg name=\"StartupId\" type=\"s\" direction=\"in\"/>"
+			"</method>"
+			"<method name=\"ShowItemProperties\">"
+			"<arg name=\"URIs\" type=\"as\" direction=\"in\"/>"
+			"<arg name=\"StartupId\" type=\"s\" direction=\"in\"/>"
+			"</method>"
+			"</interface></node>";
+		p_sd_bus_reply_method_return(m, "s", xml);
+		return 1;
+	}
+	int is_folders = p_sd_bus_message_is_method_call(m, "org.freedesktop.FileManager1", "ShowFolders");
+	int is_items = p_sd_bus_message_is_method_call(m, "org.freedesktop.FileManager1", "ShowItems");
+	int is_props = p_sd_bus_message_is_method_call(m, "org.freedesktop.FileManager1", "ShowItemProperties");
+	if (is_folders || is_items || is_props) {
+		bool opened = false;
+		if (p_sd_bus_message_enter_container && p_sd_bus_message_read_basic &&
+		    p_sd_bus_message_exit_container) {
+			if (p_sd_bus_message_enter_container(m, 'a', "s") > 0) {
+				const char *uri = NULL;
+				while (p_sd_bus_message_read_basic(m, 's', &uri) > 0) {
+					if (uri && uri[0]) {
+						filemanager1_launch_uri(server, uri, !is_folders);
+						opened = true;
+					}
+				}
+				p_sd_bus_message_exit_container(m);
+			}
+		}
+		if (!opened) {
+			const char *hm = getenv("HOME");
+			if (hm && hm[0]) filemanager1_launch_uri(server, hm, false);
+		}
+		p_sd_bus_reply_method_return(m, "");
+		return 1;
+	}
+	return 0;
+}
+
 static void init_tray_watcher(struct wm_server *server) {
 	void *dl = dlopen("libelogind.so.0", RTLD_LAZY);
 	if (!dl) dl = dlopen("libsystemd.so.0", RTLD_LAZY);
@@ -17893,6 +17995,9 @@ static void init_tray_watcher(struct wm_server *server) {
 	p_sd_bus_request_name(bus, "org.gnome.Mutter.DisplayConfig", 0);
 	p_sd_bus_add_object(bus, NULL, "/org/gnome/Mutter/ScreenCast", mutter_screencast_cb, server);
 	p_sd_bus_request_name(bus, "org.gnome.Mutter.ScreenCast", 0);
+	p_sd_bus_add_object(bus, NULL, "/org/freedesktop/FileManager1", filemanager1_dbus_cb, server);
+	int fmret = p_sd_bus_request_name(bus, "org.freedesktop.FileManager1", 3);
+	wlr_log(WLR_INFO, "org.freedesktop.FileManager1 request_name=%d", fmret);
 	server->sc_notify_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
 	if (server->sc_notify_fd >= 0) {
 		server->sc_notify_source = wl_event_loop_add_fd(
@@ -22386,9 +22491,12 @@ int main(int argc, char *argv[]) {
 			if (pf) {
 				fprintf(pf,
 					"[preferred]\n"
-					"default=gnome;gtk;\n"
+					"default=gtk;\n"
 					"org.freedesktop.impl.portal.Access=gtk;\n"
+					"org.freedesktop.impl.portal.AppChooser=gtk;\n"
+					"org.freedesktop.impl.portal.FileChooser=gtk;\n"
 					"org.freedesktop.impl.portal.Notification=gtk;\n"
+					"org.freedesktop.impl.portal.OpenURI=gtk;\n"
 					"org.freedesktop.impl.portal.ScreenCast=gnome;\n"
 					"org.freedesktop.impl.portal.Screenshot=gnome;wlr;\n");
 				fclose(pf);
