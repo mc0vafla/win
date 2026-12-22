@@ -17494,98 +17494,6 @@ typedef struct {
 
 static WinPortalSession win_portal_sessions[8];
 
-typedef struct {
-	bool used;
-	char app_id[128];
-	char output[128];
-} WinPortalSavedOutput;
-
-static WinPortalSavedOutput win_portal_saved_outputs[16];
-static bool win_portal_saved_loaded = false;
-
-static void win_portal_saved_path(char *out, size_t out_sz) {
-	const char *home = getenv("HOME");
-	if (!home || !home[0]) {
-		out[0] = '\0';
-		return;
-	}
-	snprintf(out, out_sz, "%s/.cache/win/screencast_outputs.conf", home);
-}
-
-static void win_portal_load_saved_outputs(void) {
-	if (win_portal_saved_loaded) return;
-	win_portal_saved_loaded = true;
-	char p[512];
-	win_portal_saved_path(p, sizeof(p));
-	if (!p[0]) return;
-	FILE *f = fopen(p, "r");
-	if (!f) return;
-	char line[320];
-	int idx = 0;
-	while (fgets(line, sizeof(line), f) && idx < 16) {
-		size_t len = strlen(line);
-		while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r')) line[--len] = '\0';
-		char *eq = strchr(line, '=');
-		if (!eq) continue;
-		*eq = '\0';
-		char *out = eq + 1;
-		if (!out[0]) continue;
-		win_portal_saved_outputs[idx].used = true;
-		snprintf(win_portal_saved_outputs[idx].app_id, sizeof(win_portal_saved_outputs[idx].app_id), "%s", line);
-		snprintf(win_portal_saved_outputs[idx].output, sizeof(win_portal_saved_outputs[idx].output), "%s", out);
-		idx++;
-	}
-	fclose(f);
-}
-
-static void win_portal_save_output(const char *app_id, const char *output) {
-	if (!output || !output[0]) return;
-	const char *key = (app_id && app_id[0]) ? app_id : "_default";
-	win_portal_load_saved_outputs();
-	int slot = -1;
-	for (int i = 0; i < 16; i++) {
-		if (win_portal_saved_outputs[i].used && strcmp(win_portal_saved_outputs[i].app_id, key) == 0) {
-			if (strcmp(win_portal_saved_outputs[i].output, output) == 0) return;
-			slot = i;
-			break;
-		}
-		if (!win_portal_saved_outputs[i].used && slot < 0) slot = i;
-	}
-	if (slot < 0) slot = 0;
-	win_portal_saved_outputs[slot].used = true;
-	snprintf(win_portal_saved_outputs[slot].app_id, sizeof(win_portal_saved_outputs[slot].app_id), "%s", key);
-	snprintf(win_portal_saved_outputs[slot].output, sizeof(win_portal_saved_outputs[slot].output), "%s", output);
-	const char *home = getenv("HOME");
-	if (!home || !home[0]) return;
-	char dir0[512], dir[512], p[512];
-	snprintf(dir0, sizeof(dir0), "%s/.cache", home);
-	mkdir(dir0, 0755);
-	snprintf(dir, sizeof(dir), "%s/.cache/win", home);
-	mkdir(dir, 0755);
-	win_portal_saved_path(p, sizeof(p));
-	if (!p[0]) return;
-	FILE *f = fopen(p, "w");
-	if (!f) return;
-	for (int i = 0; i < 16; i++) {
-		if (win_portal_saved_outputs[i].used && win_portal_saved_outputs[i].output[0]) {
-			fprintf(f, "%s=%s\n", win_portal_saved_outputs[i].app_id, win_portal_saved_outputs[i].output);
-		}
-	}
-	fclose(f);
-}
-
-static bool win_portal_lookup_saved_output(const char *app_id, char *out, size_t out_sz) {
-	win_portal_load_saved_outputs();
-	const char *key = (app_id && app_id[0]) ? app_id : "_default";
-	for (int i = 0; i < 16; i++) {
-		if (win_portal_saved_outputs[i].used && strcmp(win_portal_saved_outputs[i].app_id, key) == 0) {
-			snprintf(out, out_sz, "%s", win_portal_saved_outputs[i].output);
-			return out[0] != '\0';
-		}
-	}
-	return false;
-}
-
 static bool win_portal_output_exists(struct wm_server *server, const char *name) {
 	if (!name || !name[0]) return false;
 	struct wm_output *o;
@@ -18212,7 +18120,6 @@ static int mutter_screencast_cb(void *m, void *userdata, void *ret_error) {
 static void win_portal_start_on_output(struct wm_server *server, WinPortalSession *ps, const char *conn) {
 	if (ps && conn && conn[0]) {
 		snprintf(ps->selected_output, sizeof(ps->selected_output), "%s", conn);
-		win_portal_save_output(ps->app_id, conn);
 	}
 	if (!ps || !ps->pending_start_msg) return;
 	struct wm_output *target = NULL, *o;
@@ -18361,12 +18268,6 @@ static void win_portal_cleanup_picker(WinPortalSession *ps) {
 static void win_portal_launch_picker(struct wm_server *server, WinPortalSession *ps) {
 	if (ps->restore_output[0] && win_portal_output_exists(server, ps->restore_output)) {
 		win_portal_start_on_output(server, ps, ps->restore_output);
-		return;
-	}
-	char saved_out[128] = "";
-	if (win_portal_lookup_saved_output(ps->app_id, saved_out, sizeof(saved_out)) &&
-	    win_portal_output_exists(server, saved_out)) {
-		win_portal_start_on_output(server, ps, saved_out);
 		return;
 	}
 	char names[16][128];
