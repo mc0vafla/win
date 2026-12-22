@@ -8829,12 +8829,32 @@ static void desktop_start_rename(struct wm_server *server, int idx) {
 	server->desktop_rename_sel_all = false;
 	server->desktop_rename_idx = idx;
 	snprintf(server->desktop_rename_buf, sizeof(server->desktop_rename_buf), "%s", server->desktop_items[idx].name);
-	server->desktop_rename_w = 220;
-	server->desktop_rename_h = 30;
-	server->desktop_rename_x = server->desktop_items[idx].x + (server->desktop_items[idx].cell_w - server->desktop_rename_w) / 2;
-	server->desktop_rename_y = server->desktop_items[idx].y + server->desktop_items[idx].cell_h - 24;
-	if (server->desktop_rename_x < 8) server->desktop_rename_x = 8;
-	if (server->desktop_rename_y < BAR_H + 8) server->desktop_rename_y = BAR_H + 8;
+	struct wm_output *out = server->desktop_items[idx].output;
+	if (!out) {
+		out = desktop_output_for_point(server,
+			server->desktop_items[idx].x + server->desktop_items[idx].cell_w / 2.0,
+			server->desktop_items[idx].y + server->desktop_items[idx].cell_h / 2.0);
+	}
+	struct wlr_box ob = {0, 0, 1280, 720};
+	if (out && out->wlr_output) {
+		wlr_output_layout_get_box(server->output_layout, out->wlr_output, &ob);
+	} else if (!wl_list_empty(&server->outputs)) {
+		struct wm_output *first = wl_container_of(server->outputs.next, first, link);
+		if (first->wlr_output) wlr_output_layout_get_box(server->output_layout, first->wlr_output, &ob);
+	}
+	int w = 220;
+	if (ob.width > 32 && w > ob.width - 16) w = ob.width - 16;
+	int h = 30;
+	int x = server->desktop_items[idx].x + (server->desktop_items[idx].cell_w - w) / 2;
+	int y = server->desktop_items[idx].y + server->desktop_items[idx].cell_h - 24;
+	if (x < ob.x + 8) x = ob.x + 8;
+	if (x > ob.x + ob.width - w - 8) x = ob.x + ob.width - w - 8;
+	if (y < ob.y + BAR_H + 8) y = ob.y + BAR_H + 8;
+	if (y > ob.y + ob.height - h - 8) y = ob.y + ob.height - h - 8;
+	server->desktop_rename_w = w;
+	server->desktop_rename_h = h;
+	server->desktop_rename_x = x;
+	server->desktop_rename_y = y;
 	render_desktop_rename_ui(server);
 }
 
