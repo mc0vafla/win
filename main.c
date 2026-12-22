@@ -424,6 +424,9 @@ struct wm_server {
 	bool ss_has_saved_cursor;
 	bool user_pointer_active;
 	bool color_picker_mode;
+	bool cp_capturing;
+	int cp_pick_x, cp_pick_y;
+	struct wl_event_source *cp_timer;
 	bool cp_done;
 	int cp_r, cp_g, cp_b;
 	bool ss_full_done;
@@ -849,6 +852,7 @@ struct wm_output {
 	struct wlr_scene_rect *ov_ws_bdr_rect;
 	struct wlr_scene_rect *ov_ws_bg_rects[MAX_WORKSPACES];
 	bool ss_freeze_pending;
+	bool cp_pick_pending;
 	struct wlr_scene_buffer *ss_freeze_node;
 	uint8_t *ss_freeze_raw;
 	struct wlr_buffer *ss_freeze_buf;
@@ -10079,10 +10083,83 @@ static void take_fullscreen_screenshot(struct wm_server *server) {
 	pthread_mutex_unlock(&server->queue_mutex);
 }
 
+struct cp_clip_source {
+	struct wlr_data_source base;
+	char text[32];
+};
+
+static void cp_clip_source_send(struct wlr_data_source *wlr_src, const char *mime_type, int32_t fd) {
+	struct cp_clip_source *src = wl_container_of(wlr_src, src, base);
+	if (mime_type && src->text[0]) {
+		ssize_t w = write(fd, src->text, strlen(src->text));
+		(void)w;
+	}
+	close(fd);
+}
+
+static void cp_clip_source_destroy(struct wlr_data_source *wlr_src) {
+	struct cp_clip_source *src = wl_container_of(wlr_src, src, base);
+	free(src);
+}
+
+static const struct wlr_data_source_impl cp_clip_source_impl = {
+	.send = cp_clip_source_send,
+	.destroy = cp_clip_source_destroy,
+};
+
+static void cp_set_clipboard_text(struct wm_server *server, const char *text) {
+	if (!server || !server->seat || !server->wl_display || !text || !text[0]) return;
+	struct cp_clip_source *csrc = calloc(1, sizeof(*csrc));
+	if (!csrc) return;
+	wlr_data_source_init(&csrc->base, &cp_clip_source_impl);
+	snprintf(csrc->text, sizeof(csrc->text), "%s", text);
+	const char *mimes[2] = {"text/plain;charset=utf-8", "text/plain"};
+	for (int m = 0; m < 2; m++) {
+		char **slot = wl_array_add(&csrc->base.mime_types, sizeof(char *));
+		if (slot) *slot = strdup(mimes[m]);
+	}
+	wlr_seat_set_selection(server->seat, &csrc->base, wl_display_next_serial(server->wl_display));
+}
+
+static void cp_finish_capture(struct wm_server *server, int cr, int cg, int cb, bool ok) {
+	if (!server) return;
+	if (server->cp_timer) wl_event_source_timer_update(server->cp_timer, 0);
+	struct wm_output *out;
+	wl_list_for_each(out, &server->outputs, link) {
+		out->cp_pick_pending = false;
+	}
+	server->cp_capturing = false;
+	server->ss_cursor_hidden = false;
+	if (server->warmth_tree && server->cfg.color_temp > 0 && server->cfg.color_temp < 6500) {
+		wlr_scene_node_set_enabled(&server->warmth_tree->node, true);
+		wlr_scene_node_raise_to_top(&server->warmth_tree->node);
+	}
+	restore_cursor_after_screenshot(server);
+	if (ok) {
+		char hex[16];
+		char body[128];
+		snprintf(hex, sizeof(hex), "#%02x%02x%02x", cr, cg, cb);
+		snprintf(body, sizeof(body), "#%02x%02x%02x  rgb(%d,%d,%d)", cr, cg, cb, cr, cg, cb);
+		cp_set_clipboard_text(server, hex);
+		push_wm_notification(server, "Color Picked", body);
+	} else {
+		push_wm_notification(server, "Color Picker", "Failed to read pixel");
+	}
+}
+
+static int cp_timeout_cb(void *data) {
+	struct wm_server *server = data;
+	if (server && server->cp_capturing) {
+		cp_finish_capture(server, 0, 0, 0, false);
+	}
+	return 0;
+}
+
 static void start_color_picker_mode(struct wm_server *server) {
+	if (server->cp_capturing) return;
 	if (server->color_picker_mode) {
 		server->color_picker_mode = false;
-		wlr_cursor_set_xcursor(server->cursor, server->cursor_mgr, "default");
+		restore_cursor_after_screenshot(server);
 		return;
 	}
 	if (server->screenshot_mode) hide_screenshot_ui(server);
@@ -19061,19 +19138,44 @@ static void server_cursor_button(struct wl_listener *listener, void *data) {
 			int px_x = (int)llround(server->cursor->x);
 			int px_y = (int)llround(server->cursor->y);
 			server->color_picker_mode = false;
-			wlr_cursor_set_xcursor(server->cursor, server->cursor_mgr, "default");
 			if (event->button == BTN_LEFT) {
-				struct wm_task *t = calloc(1, sizeof(*t));
-				if (t) {
-					t->type = TASK_COLOR_PICK;
-					snprintf(t->cmd, sizeof(t->cmd), "grim -g \"%d,%d 1x1\" -t ppm - 2>/dev/null", px_x, px_y);
-					pthread_mutex_lock(&server->queue_mutex);
-					if (server->task_tail) server->task_tail->next = t;
-					else server->task_head = t;
-					server->task_tail = t;
-					pthread_cond_signal(&server->queue_cond);
-					pthread_mutex_unlock(&server->queue_mutex);
+				struct wlr_output *hit_out = wlr_output_layout_output_at(
+					server->output_layout, (double)px_x, (double)px_y
+				);
+				struct wm_output *target_out = NULL;
+				struct wm_output *o;
+				wl_list_for_each(o, &server->outputs, link) {
+					o->cp_pick_pending = false;
+					if (o->wlr_output && o->wlr_output->enabled && o->wlr_output == hit_out) {
+						target_out = o;
+					}
 				}
+				if (target_out) {
+					server->cp_pick_x = px_x;
+					server->cp_pick_y = px_y;
+					server->cp_capturing = true;
+					server->ss_cursor_hidden = true;
+					target_out->cp_pick_pending = true;
+					if (server->warmth_tree) {
+						wlr_scene_node_set_enabled(&server->warmth_tree->node, false);
+					}
+					wlr_cursor_unset_image(server->cursor);
+					if (!server->cp_timer) {
+						server->cp_timer = wl_event_loop_add_timer(
+							wl_display_get_event_loop(server->wl_display),
+							cp_timeout_cb, server
+						);
+					}
+					if (server->cp_timer) {
+						wl_event_source_timer_update(server->cp_timer, 250);
+					}
+					wlr_output_schedule_frame(target_out->wlr_output);
+				} else {
+					restore_cursor_after_screenshot(server);
+					push_wm_notification(server, "Color Picker", "No output under cursor");
+				}
+			} else {
+				restore_cursor_after_screenshot(server);
 			}
 		}
 		return;
@@ -21354,7 +21456,7 @@ static void keyboard_handle_key(struct wl_listener *listener, void *data) {
 		xkb_keysym_t sym = xkb_state_key_get_one_sym(keyboard->wlr_keyboard->xkb_state, keycode);
 		if (sym == XKB_KEY_Escape) {
 			server->color_picker_mode = false;
-			wlr_cursor_set_xcursor(server->cursor, server->cursor_mgr, "default");
+			restore_cursor_after_screenshot(server);
 		}
 		goto swallow_key;
 	}
@@ -21839,6 +21941,72 @@ static void output_commit_cb(struct wl_listener *listener, void *data) {
 					}
 					wlr_texture_destroy(tex);
 				}
+			}
+		}
+		if (output->cp_pick_pending) {
+			output->cp_pick_pending = false;
+			struct wm_server *server = output->server;
+			if (server->cp_capturing) {
+				bool picked = false;
+				int cr = 0, cg = 0, cb = 0;
+				struct wlr_buffer *buf = event->state->buffer;
+				struct wlr_texture *tex = wlr_texture_from_buffer(server->renderer, buf);
+				if (tex && buf->width > 0 && buf->height > 0) {
+					int bw = buf->width, bh = buf->height;
+					size_t stride = (size_t)bw * 4;
+					uint8_t *raw = malloc((size_t)bh * stride);
+					if (raw) {
+						struct wlr_texture_read_pixels_options opts = {
+							.data = raw,
+							.format = DRM_FORMAT_ARGB8888,
+							.stride = (uint32_t)stride,
+						};
+						bool ok = wlr_texture_read_pixels(tex, &opts);
+						if (!ok) {
+							opts.format = DRM_FORMAT_XRGB8888;
+							ok = wlr_texture_read_pixels(tex, &opts);
+						}
+						if (ok) {
+							struct wlr_box ob = {0};
+							wlr_output_layout_get_box(server->output_layout, output->wlr_output, &ob);
+							int lw = ob.width > 0 ? ob.width : bw;
+							int lh = ob.height > 0 ? ob.height : bh;
+							int lx = server->cp_pick_x - ob.x;
+							int ly = server->cp_pick_y - ob.y;
+							if (lx < 0) lx = 0;
+							if (lx >= lw) lx = lw - 1;
+							if (ly < 0) ly = 0;
+							if (ly >= lh) ly = lh - 1;
+							double u = ((double)lx + 0.5) / (double)lw;
+							double v = ((double)ly + 0.5) / (double)lh;
+							double bu = u, bv = v;
+							switch (output->wlr_output->transform) {
+							case WL_OUTPUT_TRANSFORM_90:          bu = 1.0 - v; bv = u;       break;
+							case WL_OUTPUT_TRANSFORM_180:         bu = 1.0 - u; bv = 1.0 - v; break;
+							case WL_OUTPUT_TRANSFORM_270:         bu = v;       bv = 1.0 - u; break;
+							case WL_OUTPUT_TRANSFORM_FLIPPED:     bu = 1.0 - u; bv = v;       break;
+							case WL_OUTPUT_TRANSFORM_FLIPPED_90:  bu = 1.0 - v; bv = 1.0 - u; break;
+							case WL_OUTPUT_TRANSFORM_FLIPPED_180: bu = u;       bv = 1.0 - v; break;
+							case WL_OUTPUT_TRANSFORM_FLIPPED_270: bu = v;       bv = u;       break;
+							default: break;
+							}
+							int bx = (int)(bu * (double)bw);
+							int by = (int)(bv * (double)bh);
+							if (bx < 0) bx = 0;
+							if (bx >= bw) bx = bw - 1;
+							if (by < 0) by = 0;
+							if (by >= bh) by = bh - 1;
+							const uint8_t *p = raw + ((size_t)by * (size_t)bw + (size_t)bx) * 4;
+							cr = p[2];
+							cg = p[1];
+							cb = p[0];
+							picked = true;
+						}
+						free(raw);
+					}
+				}
+				if (tex) wlr_texture_destroy(tex);
+				cp_finish_capture(server, cr, cg, cb, picked);
 			}
 		}
 	}
@@ -23530,6 +23698,7 @@ int main(int argc, char *argv[]) {
 	if (server->post_resize_timer) wl_event_source_remove(server->post_resize_timer);
 	if (server->ss_cursor_timer) wl_event_source_remove(server->ss_cursor_timer);
 	if (server->ss_freeze_timer) wl_event_source_remove(server->ss_freeze_timer);
+	if (server->cp_timer) wl_event_source_remove(server->cp_timer);
 	pthread_mutex_destroy(&server->child_pid_mutex);
 	wl_display_destroy_clients(server->wl_display);
 	wlr_scene_node_destroy(&server->scene->tree.node);
