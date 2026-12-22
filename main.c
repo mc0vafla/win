@@ -11728,6 +11728,7 @@ static void layout_overview(struct wm_server *server) {
 	}
 	server->overview_tree = wlr_scene_tree_create(&server->scene->tree);
 	wlr_scene_node_place_above(&server->overview_tree->node, &server->bg_tree->node);
+	struct wlr_scene_tree *ov_icons_tree = wlr_scene_tree_create(server->overview_tree);
 
 	float COL_OV_BG[4] = {server->cfg.canvas_color[0] * 0.7f, server->cfg.canvas_color[1] * 0.7f, server->cfg.canvas_color[2] * 0.7f, 0.94f};
 	float COL_OV_WS_BORDER[4] = {server->cfg.accent_color[0], server->cfg.accent_color[1], server->cfg.accent_color[2], 0.80f};
@@ -11834,12 +11835,11 @@ static void layout_overview(struct wm_server *server) {
 							if (dy < wy) dy = wy;
 							if (dx + dw > start_x + ws_w) dx = start_x + ws_w - dw;
 							if (dy + dh > wy + ws_h) dy = wy + ws_h - dh;
-							struct wlr_scene_buffer *ov_sb = wlr_scene_buffer_create(server->overview_tree, sb->buffer);
+							struct wlr_scene_buffer *ov_sb = wlr_scene_buffer_create(ov_icons_tree, sb->buffer);
 							if (ov_sb) {
 								wlr_scene_buffer_set_dest_size(ov_sb, dw, dh);
 								wlr_scene_node_set_position(&ov_sb->node, dx, dy);
 								wlr_scene_node_set_enabled(&ov_sb->node, true);
-								wlr_scene_node_raise_to_top(&ov_sb->node);
 							}
 						}
 					}
@@ -12051,8 +12051,14 @@ static void layout_overview(struct wm_server *server) {
 		wlr_scene_node_raise_to_top(&server->grabbed_toplevel->scene_tree->node);
 	}
 	raise_overlays(server);
+	if (ov_icons_tree) {
+		wlr_scene_node_raise_to_top(&ov_icons_tree->node);
+	}
 	if (server->overview_tree) {
 		wlr_scene_node_for_each_buffer(&server->overview_tree->node, opacity_iter, &oa);
+	}
+	wl_list_for_each(cur_wm_out, &server->outputs, link) {
+		if (cur_wm_out->wlr_output) wlr_output_schedule_frame(cur_wm_out->wlr_output);
 	}
 	start_anim_loop(server);
 }
@@ -12234,9 +12240,9 @@ static void toggle_overview(struct wm_server *server) {
 	server->ov_cur_scale = 1.0;
 	server->ov_last_scale = 1.0;
 	server->ov_vel_scale = 0.0;
-	server->ov_alpha = 0.85;
+	server->ov_alpha = 1.0;
 	server->ov_vel_alpha = 0.0;
-	server->ov_animating_scale = true;
+	server->ov_animating_scale = false;
 	wlr_seat_pointer_clear_focus(server->seat);
 	desktop_sync_visibility(server);
 	if (server->desktop_tree) {
@@ -12277,6 +12283,10 @@ static void toggle_overview(struct wm_server *server) {
 		wlr_scene_node_set_position(&grabbed->scene_tree->node, gnx, gny);
 		wlr_scene_node_raise_to_top(&grabbed->scene_tree->node);
 		raise_overlays(server);
+	}
+	struct wm_output *oo_f;
+	wl_list_for_each(oo_f, &server->outputs, link) {
+		if (oo_f->wlr_output) wlr_output_schedule_frame(oo_f->wlr_output);
 	}
 	wl_display_flush_clients(server->wl_display);
 }
