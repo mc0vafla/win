@@ -8130,6 +8130,7 @@ static void desktop_rescan_ws(struct wm_server *server, int ws) {
 
 static void desktop_rescan_and_render(struct wm_server *server) {
 	if (!server->desktop_tree) return;
+	bool any = false;
 	for (int ws = 0; ws < MAX_WORKSPACES; ws++) {
 		bool need = false;
 		struct wm_output *o;
@@ -8139,8 +8140,12 @@ static void desktop_rescan_and_render(struct wm_server *server) {
 				break;
 			}
 		}
-		if (need) desktop_rescan_ws(server, ws);
+		if (need) {
+			desktop_rescan_ws(server, ws);
+			any = true;
+		}
 	}
+	if (any && server->overview_mode) layout_overview(server);
 }
 
 struct desktop_drop_ctx {
@@ -8330,6 +8335,7 @@ static int desktop_poll_timer_cb(void *data) {
 	    !server->desktop_dragging && !server->desktop_rubber_banding) {
 		server->desktop_thumb_pending = false;
 		desktop_rescan_ws(server, desktop_current_ws(server));
+		if (server->overview_mode) layout_overview(server);
 	}
 	if (server->desktop_poll_timer) {
 		wl_event_source_timer_update(server->desktop_poll_timer, 1000);
@@ -11802,34 +11808,39 @@ static void layout_overview(struct wm_server *server) {
 				wlr_scene_node_set_position(&cur_wm_out->ov_ws_bg_rects[ws]->node, start_x, wy);
 			}
 
-			if (server->cfg.desktop_icons_enabled && !server->desktop_icons_hidden &&
-			    ws >= 0 && ws < MAX_WORKSPACES && cur_wm_out->desktop_ws_trees[ws]) {
-				struct wlr_scene_node *dn;
-				wl_list_for_each(dn, &cur_wm_out->desktop_ws_trees[ws]->children, link) {
-					if (!dn->enabled || dn->type != WLR_SCENE_NODE_TREE) continue;
-					struct wlr_scene_tree *itree = wlr_scene_tree_from_node(dn);
-					struct wlr_scene_node *cn;
-					wl_list_for_each(cn, &itree->children, link) {
-						if (!cn->enabled || cn->type != WLR_SCENE_NODE_BUFFER) continue;
-						struct wlr_scene_buffer *sb = wlr_scene_buffer_from_node(cn);
-						if (!sb->buffer || sb->buffer->width <= 0 || sb->buffer->height <= 0) continue;
-						int dw = (int)llround((double)sb->buffer->width * scale);
-						int dh = (int)llround((double)sb->buffer->height * scale);
-						if (dw < 4) dw = 4;
-						if (dh < 4) dh = 4;
-						if (dw > ws_w) dw = ws_w;
-						if (dh > ws_h) dh = ws_h;
-						int dx = start_x + (int)llround((double)(dn->x - out_box.x) * scale);
-						int dy = wy + (int)llround((double)(dn->y - out_box.y) * scale);
-						if (dx < start_x) dx = start_x;
-						if (dy < wy) dy = wy;
-						if (dx + dw > start_x + ws_w) dx = start_x + ws_w - dw;
-						if (dy + dh > wy + ws_h) dy = wy + ws_h - dh;
-						struct wlr_scene_buffer *ov_sb = wlr_scene_buffer_create(server->overview_tree, sb->buffer);
-						if (ov_sb) {
-							wlr_scene_buffer_set_dest_size(ov_sb, dw, dh);
-							wlr_scene_node_set_position(&ov_sb->node, dx, dy);
-							wlr_scene_node_set_enabled(&ov_sb->node, true);
+			if (ws >= 0 && ws < MAX_WORKSPACES) {
+				if (server->desktop_tree && !cur_wm_out->desktop_ws_trees[ws]) {
+					desktop_rescan_ws(server, ws);
+				}
+				if (cur_wm_out->desktop_ws_trees[ws]) {
+					struct wlr_scene_node *dn;
+					wl_list_for_each(dn, &cur_wm_out->desktop_ws_trees[ws]->children, link) {
+						if (dn->type != WLR_SCENE_NODE_TREE) continue;
+						struct wlr_scene_tree *itree = wlr_scene_tree_from_node(dn);
+						struct wlr_scene_node *cn;
+						wl_list_for_each(cn, &itree->children, link) {
+							if (cn->type != WLR_SCENE_NODE_BUFFER) continue;
+							struct wlr_scene_buffer *sb = wlr_scene_buffer_from_node(cn);
+							if (!sb->buffer || sb->buffer->width <= 0 || sb->buffer->height <= 0) continue;
+							int dw = (int)llround((double)sb->buffer->width * scale);
+							int dh = (int)llround((double)sb->buffer->height * scale);
+							if (dw < 4) dw = 4;
+							if (dh < 4) dh = 4;
+							if (dw > ws_w) dw = ws_w;
+							if (dh > ws_h) dh = ws_h;
+							int dx = start_x + (int)llround((double)(dn->x - out_box.x) * scale);
+							int dy = wy + (int)llround((double)(dn->y - out_box.y) * scale);
+							if (dx < start_x) dx = start_x;
+							if (dy < wy) dy = wy;
+							if (dx + dw > start_x + ws_w) dx = start_x + ws_w - dw;
+							if (dy + dh > wy + ws_h) dy = wy + ws_h - dh;
+							struct wlr_scene_buffer *ov_sb = wlr_scene_buffer_create(server->overview_tree, sb->buffer);
+							if (ov_sb) {
+								wlr_scene_buffer_set_dest_size(ov_sb, dw, dh);
+								wlr_scene_node_set_position(&ov_sb->node, dx, dy);
+								wlr_scene_node_set_enabled(&ov_sb->node, true);
+								wlr_scene_node_raise_to_top(&ov_sb->node);
+							}
 						}
 					}
 				}
@@ -20778,6 +20789,7 @@ static bool execute_wm_action(struct wm_server *server, enum bind_action action,
 	case ACT_TOGGLE_DESKTOP_ICONS:
 		server->desktop_icons_hidden = !server->desktop_icons_hidden;
 		desktop_sync_visibility(server);
+		if (server->overview_mode) layout_overview(server);
 		return true;
 	case ACT_DESKTOP_ICON_SIZE_INC:
 		if (server->cfg.desktop_icon_size < 128) {
