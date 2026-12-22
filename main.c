@@ -326,9 +326,15 @@ struct wm_app_entry {
 	bool icon_loading;
 };
 
+struct wm_shared_pixels {
+	int refcount;
+	uint8_t *data;
+};
+
 struct wm_pixel_buffer {
 	struct wlr_buffer base;
 	uint8_t *data;
+	struct wm_shared_pixels *shared;
 	int width;
 	int height;
 	size_t stride;
@@ -958,7 +964,14 @@ static const float COL_SW_MIN_DOT[4]      = {0.90f, 0.42f, 0.50f, 1.00f};
 
 static void pixel_buffer_destroy(struct wlr_buffer *wlr_buf) {
 	struct wm_pixel_buffer *buf = wl_container_of(wlr_buf, buf, base);
-	free(buf->data);
+	if (buf->shared) {
+		if (__atomic_sub_fetch(&buf->shared->refcount, 1, __ATOMIC_ACQ_REL) == 0) {
+			free(buf->shared->data);
+			free(buf->shared);
+		}
+	} else {
+		free(buf->data);
+	}
 	free(buf);
 }
 
@@ -1111,9 +1124,32 @@ static void draw_placeholder_app_icon(uint32_t *dst, int dst_w, int dst_h, int x
 	}
 }
 
+static void win_shared_pixels_unref(struct wm_shared_pixels *sp) {
+	if (!sp) return;
+	if (__atomic_sub_fetch(&sp->refcount, 1, __ATOMIC_ACQ_REL) == 0) {
+		free(sp->data);
+		free(sp);
+	}
+}
+
+static struct wlr_buffer *win_wrap_shared_pixels(struct wm_shared_pixels *sp, int w, int h, size_t stride) {
+	if (!sp || !sp->data || w <= 0 || h <= 0) return NULL;
+	struct wm_pixel_buffer *buf = calloc(1, sizeof(*buf));
+	if (!buf) return NULL;
+	__atomic_add_fetch(&sp->refcount, 1, __ATOMIC_RELAXED);
+	wlr_buffer_init(&buf->base, &pixel_buffer_impl, w, h);
+	buf->data = sp->data;
+	buf->shared = sp;
+	buf->width = w;
+	buf->height = h;
+	buf->stride = stride;
+	return &buf->base;
+}
+
 typedef struct {
 	int sz;
-	struct wlr_buffer *buf;
+	struct wm_shared_pixels *sp;
+	size_t stride;
 } WinPlaceholderCacheEntry;
 
 static WinPlaceholderCacheEntry win_ph_cache[8];
@@ -1123,8 +1159,8 @@ static struct wlr_buffer *create_placeholder_app_icon_buffer(int sz) {
 	if (sz < 8) sz = 8;
 	pthread_mutex_lock(&win_ph_cache_mu);
 	for (int i = 0; i < 8; i++) {
-		if (win_ph_cache[i].sz == sz && win_ph_cache[i].buf) {
-			struct wlr_buffer *cb = wlr_buffer_lock(win_ph_cache[i].buf);
+		if (win_ph_cache[i].sz == sz && win_ph_cache[i].sp) {
+			struct wlr_buffer *cb = win_wrap_shared_pixels(win_ph_cache[i].sp, sz, sz, win_ph_cache[i].stride);
 			pthread_mutex_unlock(&win_ph_cache_mu);
 			return cb;
 		}
@@ -1134,23 +1170,29 @@ static struct wlr_buffer *create_placeholder_app_icon_buffer(int sz) {
 	uint8_t *raw = calloc((size_t)sz, stride);
 	if (!raw) return NULL;
 	draw_placeholder_app_icon((uint32_t *)raw, sz, sz, 0, 0, sz);
-	struct wm_pixel_buffer *buf = calloc(1, sizeof(*buf));
-	if (!buf) { free(raw); return NULL; }
-	wlr_buffer_init(&buf->base, &pixel_buffer_impl, sz, sz);
-	buf->data = raw;
-	buf->width = sz;
-	buf->height = sz;
-	buf->stride = stride;
+	struct wm_shared_pixels *sp = calloc(1, sizeof(*sp));
+	if (!sp) { free(raw); return NULL; }
+	sp->refcount = 1;
+	sp->data = raw;
+	struct wlr_buffer *ret = win_wrap_shared_pixels(sp, sz, sz, stride);
+	if (!ret) {
+		win_shared_pixels_unref(sp);
+		return NULL;
+	}
 	pthread_mutex_lock(&win_ph_cache_mu);
+	bool stored = false;
 	for (int i = 0; i < 8; i++) {
-		if (!win_ph_cache[i].buf) {
+		if (!win_ph_cache[i].sp) {
 			win_ph_cache[i].sz = sz;
-			win_ph_cache[i].buf = wlr_buffer_lock(&buf->base);
+			win_ph_cache[i].sp = sp;
+			win_ph_cache[i].stride = stride;
+			stored = true;
 			break;
 		}
 	}
 	pthread_mutex_unlock(&win_ph_cache_mu);
-	return &buf->base;
+	if (!stored) win_shared_pixels_unref(sp);
+	return ret;
 }
 
 static struct wlr_buffer *wrap_raw_pixels(struct wm_raw_pixels *rp) {
@@ -1628,7 +1670,10 @@ static bool find_desktop_icon_name(
 typedef struct {
 	bool used;
 	char key[128];
-	struct wlr_buffer *buf;
+	struct wm_shared_pixels *sp;
+	int width;
+	int height;
+	size_t stride;
 	uint64_t stamp;
 } WinAppIconCacheEntry;
 
@@ -1636,16 +1681,43 @@ static WinAppIconCacheEntry win_app_icon_cache[128];
 static uint64_t win_app_icon_stamp = 1;
 static pthread_mutex_t win_app_icon_cache_mu = PTHREAD_MUTEX_INITIALIZER;
 
+static struct wm_shared_pixels *win_pixel_buf_promote_shared(struct wlr_buffer *b, int *out_w, int *out_h, size_t *out_stride) {
+	if (!b || b->impl != &pixel_buffer_impl) return NULL;
+	struct wm_pixel_buffer *pb = wl_container_of(b, pb, base);
+	if (!pb->shared) {
+		struct wm_shared_pixels *sp = calloc(1, sizeof(*sp));
+		if (!sp) return NULL;
+		sp->refcount = 1;
+		sp->data = pb->data;
+		pb->shared = sp;
+	}
+	__atomic_add_fetch(&pb->shared->refcount, 1, __ATOMIC_RELAXED);
+	*out_w = pb->width;
+	*out_h = pb->height;
+	*out_stride = pb->stride;
+	return pb->shared;
+}
+
 static struct wlr_buffer *win_app_icon_cache_store(const char *key, struct wlr_buffer *b) {
 	if (!key || !key[0]) return b;
+	int w = 0, h = 0;
+	size_t stride = 0;
+	struct wm_shared_pixels *sp = NULL;
+	if (b) {
+		sp = win_pixel_buf_promote_shared(b, &w, &h, &stride);
+		if (!sp) return b;
+	}
 	pthread_mutex_lock(&win_app_icon_cache_mu);
 	int slot = -1;
 	uint64_t oldest = UINT64_MAX;
 	int oldest_idx = 0;
 	for (int i = 0; i < 128; i++) {
 		if (win_app_icon_cache[i].used && strcmp(win_app_icon_cache[i].key, key) == 0) {
-			if (win_app_icon_cache[i].buf) wlr_buffer_drop(win_app_icon_cache[i].buf);
-			win_app_icon_cache[i].buf = b ? wlr_buffer_lock(b) : NULL;
+			if (win_app_icon_cache[i].sp) win_shared_pixels_unref(win_app_icon_cache[i].sp);
+			win_app_icon_cache[i].sp = sp;
+			win_app_icon_cache[i].width = w;
+			win_app_icon_cache[i].height = h;
+			win_app_icon_cache[i].stride = stride;
 			win_app_icon_cache[i].stamp = ++win_app_icon_stamp;
 			pthread_mutex_unlock(&win_app_icon_cache_mu);
 			return b;
@@ -1658,11 +1730,14 @@ static struct wlr_buffer *win_app_icon_cache_store(const char *key, struct wlr_b
 	}
 	if (slot < 0) {
 		slot = oldest_idx;
-		if (win_app_icon_cache[slot].buf) wlr_buffer_drop(win_app_icon_cache[slot].buf);
+		if (win_app_icon_cache[slot].sp) win_shared_pixels_unref(win_app_icon_cache[slot].sp);
 	}
 	win_app_icon_cache[slot].used = true;
 	snprintf(win_app_icon_cache[slot].key, sizeof(win_app_icon_cache[slot].key), "%s", key);
-	win_app_icon_cache[slot].buf = b ? wlr_buffer_lock(b) : NULL;
+	win_app_icon_cache[slot].sp = sp;
+	win_app_icon_cache[slot].width = w;
+	win_app_icon_cache[slot].height = h;
+	win_app_icon_cache[slot].stride = stride;
 	win_app_icon_cache[slot].stamp = ++win_app_icon_stamp;
 	pthread_mutex_unlock(&win_app_icon_cache_mu);
 	return b;
@@ -1676,7 +1751,9 @@ static struct wlr_buffer *load_app_icon_buffer(const char *app_id) {
 	for (int i = 0; i < 128; i++) {
 		if (win_app_icon_cache[i].used && strcmp(win_app_icon_cache[i].key, app_id) == 0) {
 			win_app_icon_cache[i].stamp = ++win_app_icon_stamp;
-			struct wlr_buffer *cb = win_app_icon_cache[i].buf ? wlr_buffer_lock(win_app_icon_cache[i].buf) : NULL;
+			struct wlr_buffer *cb = win_app_icon_cache[i].sp
+				? win_wrap_shared_pixels(win_app_icon_cache[i].sp, win_app_icon_cache[i].width, win_app_icon_cache[i].height, win_app_icon_cache[i].stride)
+				: NULL;
 			pthread_mutex_unlock(&win_app_icon_cache_mu);
 			return cb;
 		}
