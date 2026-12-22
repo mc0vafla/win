@@ -11,7 +11,7 @@ wlroots-0.20
 pixman
 pango
 libpng16
-xdg-desktop-portal-gnome
+xdg-desktop-portal-gtk
 polkit
 grim
 wl-clipboard
@@ -25,3 +25,4 @@ power-profiles-daemon
 xwayland-satellite
 fish
 ```
+
