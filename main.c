@@ -22005,9 +22005,12 @@ static void output_commit_cb(struct wl_listener *listener, void *data) {
 									float fr = ((float)cr / 255.0f - 1.0f * a) * inv;
 									float fg = ((float)cg / 255.0f - 0.58f * a) * inv;
 									float fb = ((float)cb / 255.0f - 0.16f * a) * inv;
-									if (fr < 0.0f) fr = 0.0f; if (fr > 1.0f) fr = 1.0f;
-									if (fg < 0.0f) fg = 0.0f; if (fg > 1.0f) fg = 1.0f;
-									if (fb < 0.0f) fb = 0.0f; if (fb > 1.0f) fb = 1.0f;
+									if (fr < 0.0f) fr = 0.0f;
+									if (fr > 1.0f) fr = 1.0f;
+									if (fg < 0.0f) fg = 0.0f;
+									if (fg > 1.0f) fg = 1.0f;
+									if (fb < 0.0f) fb = 0.0f;
+									if (fb > 1.0f) fb = 1.0f;
 									cr = (int)llround(fr * 255.0f);
 									cg = (int)llround(fg * 255.0f);
 									cb = (int)llround(fb * 255.0f);
