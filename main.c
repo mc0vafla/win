@@ -18184,16 +18184,199 @@ static int win_portal_session_cb(void *m, void *userdata, void *ret_error) {
 	return 0;
 }
 
+typedef struct {
+	bool active;
+	struct wm_server *server;
+	void *pending_msg;
+	pid_t pid;
+	int fd;
+	struct wl_event_source *src;
+	char out_path[640];
+} WinPortalScreenshotReq;
+
+static WinPortalScreenshotReq win_portal_ss_reqs[8];
+
+static void win_portal_path_to_file_uri(const char *path, char *out, size_t out_sz) {
+	static const char hex[] = "0123456789ABCDEF";
+	size_t o = 0;
+	const char *pfx = "file://";
+	while (*pfx && o + 1 < out_sz) out[o++] = *pfx++;
+	for (const unsigned char *p = (const unsigned char *)path; *p && o + 4 < out_sz; p++) {
+		unsigned char c = *p;
+		if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+		    c == '/' || c == '-' || c == '_' || c == '.' || c == '~') {
+			out[o++] = (char)c;
+		} else {
+			out[o++] = '%';
+			out[o++] = hex[(c >> 4) & 0xF];
+			out[o++] = hex[c & 0xF];
+		}
+	}
+	out[o] = '\0';
+}
+
+static void win_portal_send_screenshot_reply(struct wm_server *server, void *m, uint32_t code, const char *uri) {
+	void *reply = NULL;
+	if (p_sd_bus_message_new_method_return(m, &reply) < 0 || !reply) return;
+	p_sd_bus_message_append_basic(reply, 'u', &code);
+	p_sd_bus_message_open_container(reply, 'a', "{sv}");
+	if (code == 0 && uri && uri[0]) {
+		p_sd_bus_message_open_container(reply, 'e', "sv");
+		p_sd_bus_message_append_basic(reply, 's', "uri");
+		p_sd_bus_message_open_container(reply, 'v', "s");
+		p_sd_bus_message_append_basic(reply, 's', uri);
+		p_sd_bus_message_close_container(reply);
+		p_sd_bus_message_close_container(reply);
+	}
+	p_sd_bus_message_close_container(reply);
+	p_sd_bus_send(server->tray_bus, reply, NULL);
+	if (p_sd_bus_flush) p_sd_bus_flush(server->tray_bus);
+	p_sd_bus_message_unref(reply);
+}
+
+static int win_portal_ss_cb(int fd, uint32_t mask, void *data) {
+	WinPortalScreenshotReq *req = data;
+	char tmp[128];
+	ssize_t n;
+	bool eof = false;
+	while ((n = read(fd, tmp, sizeof(tmp))) > 0) {}
+	if (n == 0 || (mask & (WL_EVENT_HANGUP | WL_EVENT_ERROR))) eof = true;
+	if (!eof) return 0;
+	int st = 0;
+	bool ok = false;
+	if (req->pid > 0) {
+		pid_t w = waitpid(req->pid, &st, 0);
+		if (w > 0 && WIFEXITED(st) && WEXITSTATUS(st) == 0) ok = true;
+		req->pid = 0;
+	}
+	struct wm_server *server = req->server;
+	void *msg = req->pending_msg;
+	req->pending_msg = NULL;
+	if (req->src) {
+		wl_event_source_remove(req->src);
+		req->src = NULL;
+	}
+	if (req->fd >= 0) {
+		close(req->fd);
+		req->fd = -1;
+	}
+	if (msg) {
+		if (ok && access(req->out_path, R_OK) == 0) {
+			char uri[2048];
+			win_portal_path_to_file_uri(req->out_path, uri, sizeof(uri));
+			win_portal_send_screenshot_reply(server, msg, 0, uri);
+		} else {
+			win_portal_send_screenshot_reply(server, msg, 2, NULL);
+		}
+		if (p_sd_bus_message_unref) p_sd_bus_message_unref(msg);
+	}
+	req->active = false;
+	req->out_path[0] = '\0';
+	return 0;
+}
+
+static void win_portal_launch_screenshot(struct wm_server *server, void *m) {
+	WinPortalScreenshotReq *req = NULL;
+	for (int i = 0; i < 8; i++) {
+		if (!win_portal_ss_reqs[i].active) {
+			req = &win_portal_ss_reqs[i];
+			break;
+		}
+	}
+	if (!req || !p_sd_bus_message_ref) {
+		win_portal_send_screenshot_reply(server, m, 2, NULL);
+		return;
+	}
+	const char *home = getenv("HOME");
+	if (!home || !home[0]) {
+		win_portal_send_screenshot_reply(server, m, 2, NULL);
+		return;
+	}
+	char dir1[512], dir2[512];
+	snprintf(dir1, sizeof(dir1), "%s/Pictures", home);
+	snprintf(dir2, sizeof(dir2), "%s/Pictures/Screenshots", home);
+	mkdir(dir1, 0755);
+	mkdir(dir2, 0755);
+	time_t now_t = time(NULL);
+	struct tm tm_now;
+	localtime_r(&now_t, &tm_now);
+	char ts[64];
+	strftime(ts, sizeof(ts), "%Y-%m-%d_%H-%M-%S", &tm_now);
+	char out_path[640];
+	snprintf(out_path, sizeof(out_path), "%s/sc-portal-%s-%d.png", dir2, ts, (int)(req - win_portal_ss_reqs));
+	int pfd[2];
+	if (pipe(pfd) != 0) {
+		win_portal_send_screenshot_reply(server, m, 2, NULL);
+		return;
+	}
+	pid_t pid = fork();
+	if (pid == 0) {
+		struct sigaction dfl = {0};
+		dfl.sa_handler = SIG_DFL;
+		sigaction(SIGCHLD, &dfl, NULL);
+		close(pfd[0]);
+		int devnull = open("/dev/null", O_RDWR);
+		if (devnull >= 0) {
+			dup2(devnull, STDIN_FILENO);
+			dup2(devnull, STDOUT_FILENO);
+			dup2(devnull, STDERR_FILENO);
+			if (devnull > 2) close(devnull);
+		}
+		execlp("grim", "grim", out_path, (char *)NULL);
+		_exit(127);
+	}
+	close(pfd[1]);
+	if (pid < 0) {
+		close(pfd[0]);
+		win_portal_send_screenshot_reply(server, m, 2, NULL);
+		return;
+	}
+	int fl = fcntl(pfd[0], F_GETFL, 0);
+	if (fl >= 0) fcntl(pfd[0], F_SETFL, fl | O_NONBLOCK | O_CLOEXEC);
+	memset(req, 0, sizeof(*req));
+	req->active = true;
+	req->server = server;
+	req->pending_msg = p_sd_bus_message_ref(m);
+	req->pid = pid;
+	req->fd = pfd[0];
+	snprintf(req->out_path, sizeof(req->out_path), "%s", out_path);
+	req->src = wl_event_loop_add_fd(
+		wl_display_get_event_loop(server->wl_display),
+		req->fd,
+		WL_EVENT_READABLE | WL_EVENT_HANGUP | WL_EVENT_ERROR,
+		win_portal_ss_cb,
+		req);
+	if (!req->src) {
+		if (req->pending_msg) {
+			p_sd_bus_message_unref(req->pending_msg);
+			req->pending_msg = NULL;
+		}
+		close(req->fd);
+		req->fd = -1;
+		kill(req->pid, SIGTERM);
+		waitpid(req->pid, NULL, 0);
+		req->pid = 0;
+		req->active = false;
+		win_portal_send_screenshot_reply(server, m, 2, NULL);
+	}
+}
+
 static int win_portal_screencast_cb(void *m, void *userdata, void *ret_error) {
 	(void)ret_error;
 	struct wm_server *server = userdata;
 	if (p_sd_bus_message_is_method_call(m, "org.freedesktop.DBus.Properties", "GetAll")) {
+		const char *iface = NULL;
+		p_sd_bus_message_read_basic(m, 's', &iface);
 		void *reply = NULL;
 		p_sd_bus_message_new_method_return(m, &reply);
 		p_sd_bus_message_open_container(reply, 'a', "{sv}");
-		win_portal_append_u32_prop(reply, "AvailableSourceTypes", 1);
-		win_portal_append_u32_prop(reply, "AvailableCursorModes", 3);
-		win_portal_append_u32_prop(reply, "version", 4);
+		if (iface && strcmp(iface, "org.freedesktop.impl.portal.Screenshot") == 0) {
+			win_portal_append_u32_prop(reply, "version", 2);
+		} else {
+			win_portal_append_u32_prop(reply, "AvailableSourceTypes", 1);
+			win_portal_append_u32_prop(reply, "AvailableCursorModes", 3);
+			win_portal_append_u32_prop(reply, "version", 4);
+		}
 		p_sd_bus_message_close_container(reply);
 		p_sd_bus_send(server->tray_bus, reply, NULL);
 		p_sd_bus_message_unref(reply);
@@ -18204,9 +18387,13 @@ static int win_portal_screencast_cb(void *m, void *userdata, void *ret_error) {
 		p_sd_bus_message_read_basic(m, 's', &iface);
 		p_sd_bus_message_read_basic(m, 's', &prop);
 		uint32_t val = 0;
-		if (prop && strcmp(prop, "AvailableSourceTypes") == 0) val = 1;
-		else if (prop && strcmp(prop, "AvailableCursorModes") == 0) val = 3;
-		else if (prop && strcmp(prop, "version") == 0) val = 4;
+		if (iface && strcmp(iface, "org.freedesktop.impl.portal.Screenshot") == 0) {
+			if (prop && strcmp(prop, "version") == 0) val = 2;
+		} else {
+			if (prop && strcmp(prop, "AvailableSourceTypes") == 0) val = 1;
+			else if (prop && strcmp(prop, "AvailableCursorModes") == 0) val = 3;
+			else if (prop && strcmp(prop, "version") == 0) val = 4;
+		}
 		void *reply = NULL;
 		p_sd_bus_message_new_method_return(m, &reply);
 		p_sd_bus_message_open_container(reply, 'v', "u");
@@ -18214,6 +18401,19 @@ static int win_portal_screencast_cb(void *m, void *userdata, void *ret_error) {
 		p_sd_bus_message_close_container(reply);
 		p_sd_bus_send(server->tray_bus, reply, NULL);
 		p_sd_bus_message_unref(reply);
+		return 1;
+	}
+	if (p_sd_bus_message_is_method_call(m, "org.freedesktop.impl.portal.Screenshot", "Screenshot")) {
+		const char *handle = NULL, *app_id = NULL, *parent = NULL;
+		p_sd_bus_message_read_basic(m, 'o', &handle);
+		p_sd_bus_message_read_basic(m, 's', &app_id);
+		p_sd_bus_message_read_basic(m, 's', &parent);
+		if (p_sd_bus_message_skip) p_sd_bus_message_skip(m, "a{sv}");
+		win_portal_launch_screenshot(server, m);
+		return 1;
+	}
+	if (p_sd_bus_message_is_method_call(m, "org.freedesktop.impl.portal.Screenshot", "PickColor")) {
+		win_portal_send_screenshot_reply(server, m, 2, NULL);
 		return 1;
 	}
 	if (p_sd_bus_message_is_method_call(m, "org.freedesktop.impl.portal.ScreenCast", "CreateSession")) {
@@ -22945,7 +23145,7 @@ int main(int argc, char *argv[]) {
 					"org.freedesktop.impl.portal.Notification=gtk;\n"
 					"org.freedesktop.impl.portal.OpenURI=gtk;\n"
 					"org.freedesktop.impl.portal.ScreenCast=win;\n"
-					"org.freedesktop.impl.portal.Screenshot=wlr;\n");
+					"org.freedesktop.impl.portal.Screenshot=win;\n");
 				fclose(pf);
 			}
 			char ldir1[512], ldir2[512], ldir3[512], ldir4[512], pfile[512];
@@ -22963,7 +23163,7 @@ int main(int argc, char *argv[]) {
 				fprintf(wpf,
 					"[portal]\n"
 					"DBusName=org.freedesktop.impl.portal.desktop.win\n"
-					"Interfaces=org.freedesktop.impl.portal.ScreenCast;\n"
+					"Interfaces=org.freedesktop.impl.portal.ScreenCast;org.freedesktop.impl.portal.Screenshot;\n"
 					"UseIn=win\n");
 				fclose(wpf);
 			}
