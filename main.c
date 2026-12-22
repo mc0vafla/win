@@ -22444,7 +22444,7 @@ int main(int argc, char *argv[]) {
 
 	setenv("WAYLAND_DISPLAY", socket, 1);
 	setenv("XDG_SESSION_TYPE", "wayland", 1);
-	setenv("XDG_CURRENT_DESKTOP", "win:GNOME:wlroots", 1);
+	setenv("XDG_CURRENT_DESKTOP", "win:wlroots", 1);
 	setenv("MOZ_ENABLE_WAYLAND", "1", 0);
 	setenv("MOZ_DBUS_REMOTE", "1", 0);
 	{
@@ -22497,8 +22497,8 @@ int main(int argc, char *argv[]) {
 					"org.freedesktop.impl.portal.FileChooser=gtk;\n"
 					"org.freedesktop.impl.portal.Notification=gtk;\n"
 					"org.freedesktop.impl.portal.OpenURI=gtk;\n"
-					"org.freedesktop.impl.portal.ScreenCast=gnome;\n"
-					"org.freedesktop.impl.portal.Screenshot=gnome;wlr;\n");
+					"org.freedesktop.impl.portal.ScreenCast=wlr;\n"
+					"org.freedesktop.impl.portal.Screenshot=wlr;\n");
 				fclose(pf);
 			}
 		}
