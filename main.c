@@ -10130,10 +10130,6 @@ static void cp_finish_capture(struct wm_server *server, int cr, int cg, int cb, 
 	}
 	server->cp_capturing = false;
 	server->ss_cursor_hidden = false;
-	if (server->warmth_tree && server->cfg.color_temp > 0 && server->cfg.color_temp < 6500) {
-		wlr_scene_node_set_enabled(&server->warmth_tree->node, true);
-		wlr_scene_node_raise_to_top(&server->warmth_tree->node);
-	}
 	restore_cursor_after_screenshot(server);
 	if (ok) {
 		char hex[16];
@@ -19156,9 +19152,6 @@ static void server_cursor_button(struct wl_listener *listener, void *data) {
 					server->cp_capturing = true;
 					server->ss_cursor_hidden = true;
 					target_out->cp_pick_pending = true;
-					if (server->warmth_tree) {
-						wlr_scene_node_set_enabled(&server->warmth_tree->node, false);
-					}
 					wlr_cursor_unset_image(server->cursor);
 					if (!server->cp_timer) {
 						server->cp_timer = wl_event_loop_add_timer(
@@ -22000,6 +21993,26 @@ static void output_commit_cb(struct wl_listener *listener, void *data) {
 							cr = p[2];
 							cg = p[1];
 							cb = p[0];
+							if (server->warmth_tree && server->warmth_tree->node.enabled &&
+							    output->warmth_rect && output->warmth_rect->node.enabled &&
+							    server->cfg.color_temp > 0 && server->cfg.color_temp < 6500) {
+								float strength = (float)(6500 - server->cfg.color_temp) / 4500.0f;
+								if (strength < 0.0f) strength = 0.0f;
+								if (strength > 1.0f) strength = 1.0f;
+								float a = strength * 0.22f;
+								if (a > 0.0f && a < 1.0f) {
+									float inv = 1.0f / (1.0f - a);
+									float fr = ((float)cr / 255.0f - 1.0f * a) * inv;
+									float fg = ((float)cg / 255.0f - 0.58f * a) * inv;
+									float fb = ((float)cb / 255.0f - 0.16f * a) * inv;
+									if (fr < 0.0f) fr = 0.0f; if (fr > 1.0f) fr = 1.0f;
+									if (fg < 0.0f) fg = 0.0f; if (fg > 1.0f) fg = 1.0f;
+									if (fb < 0.0f) fb = 0.0f; if (fb > 1.0f) fb = 1.0f;
+									cr = (int)llround(fr * 255.0f);
+									cg = (int)llround(fg * 255.0f);
+									cb = (int)llround(fb * 255.0f);
+								}
+							}
 							picked = true;
 						}
 						free(raw);
