@@ -911,6 +911,9 @@ struct wm_toplevel {
 	int last_cfg_h;
 	bool closing;
 	bool force_floating;
+	bool rule_set_floating;
+	bool user_toggled_floating;
+	bool auto_floated;
 	bool pending_fullscreen;
 	bool pending_maximize;
 	struct wlr_box saved_geo;
@@ -4661,12 +4664,24 @@ static void layout_tiling(struct wm_server *server, struct wm_toplevel *focused_
 				wlr_scene_node_set_enabled(&t->scene_tree->node, in_view && !t->hidden_by_show_desktop);
 			}
 			if (in_view && (t->animating_alpha || t->anim_alpha < 0.999)) apply_toplevel_opacity(t);
-			if (fabs(t->anim_x - tx) > 0.5 || fabs(t->anim_y - ty) > 0.5) {
-				if (fabs(t->anim_x - tx) > 0.5) t->ws_y_anim = false;
+			bool dx_far = fabs(t->anim_x - tx) > 0.5;
+			bool dy_far = fabs(t->anim_y - ty) > 0.5;
+			if (out->scroll_animating && !t->ws_y_anim && !t->animating_pos) {
+				t->anim_x = tx;
+				t->vel_x = 0.0;
+				dx_far = false;
+			}
+			if (dx_far || dy_far) {
+				if (dx_far) t->ws_y_anim = false;
 				t->animating_pos = true;
 				clip_toplevel_to_output(t, out, &out_box);
 				start_anim_loop(server);
 			} else {
+				t->anim_x = tx;
+				t->anim_y = ty;
+				t->vel_x = 0.0;
+				t->vel_y = 0.0;
+				t->animating_pos = false;
 				wlr_scene_node_set_position(&t->scene_tree->node, (int)llround(tx), (int)llround(ty));
 				clip_toplevel_to_output(t, out, &out_box);
 			}
@@ -5148,6 +5163,7 @@ static int anim_timer_cb(void *data) {
 			else sync_pointer_to_focused(server, focused_wm_toplevel(server));
 		}
 		if (out->scroll_animating) {
+			double prev_sx = out->scroll_x;
 			out->scroll_animating = step_spring(
 				&out->scroll_x,
 				out->target_scroll_x,
@@ -5155,6 +5171,17 @@ static int anim_timer_cb(void *data) {
 				&server->cfg.anims.horizontal_view_movement,
 				dt
 			);
+			double scroll_delta = prev_sx - out->scroll_x;
+			if (!server->overview_mode && out->tiling_mode && fabs(scroll_delta) > 0.0001) {
+				struct wm_toplevel *st;
+				wl_list_for_each(st, &server->tile_order, tile_link) {
+					if (st->minimized || st->closing || st->force_floating || st->is_fullscreen || st->maximized || output_for_toplevel(st) != out || st->workspace != out->active_ws) continue;
+					if (st == server->grabbed_toplevel && server->cursor_mode == CURSOR_MOVE) continue;
+					if (st->animating_pos && !st->ws_y_anim) {
+						st->anim_x += scroll_delta;
+					}
+				}
+			}
 			if (out->scroll_animating) any_active = true;
 			else sync_pointer_to_focused(server, focused_wm_toplevel(server));
 		}
@@ -11295,7 +11322,10 @@ static void apply_window_rules(struct wm_toplevel *t) {
 		struct wm_window_rule *r = &server->cfg.window_rules[i];
 		if (r->app_id[0] && !wm_wildcard_match(r->app_id, aid)) continue;
 		if (r->title[0] && !wm_wildcard_match(r->title, ttl)) continue;
-		if (r->has_floating) t->force_floating = r->floating;
+		if (r->has_floating) {
+			t->force_floating = r->floating;
+			t->rule_set_floating = true;
+		}
 		if (r->monitor[0]) {
 			struct wm_output *mo;
 			wl_list_for_each(mo, &server->outputs, link) {
@@ -20369,6 +20399,8 @@ static void toggle_window_floating(struct wm_server *server) {
 		t->maximized = false;
 	}
 	t->force_floating = !t->force_floating;
+	t->user_toggled_floating = true;
+	t->auto_floated = false;
 	if (t->force_floating) {
 		wlr_xdg_toplevel_set_tiled(t->xdg_toplevel, 0);
 		wlr_scene_subsurface_tree_set_clip(&t->content_tree->node, NULL);
@@ -22205,6 +22237,94 @@ static struct wm_output *output_for_wlr_output(struct wm_server *server, struct 
 	return NULL;
 }
 
+static bool wm_str_icontains(const char *hay, const char *needle) {
+	if (!hay || !needle || !needle[0]) return false;
+	size_t nlen = strlen(needle);
+	for (const char *p = hay; *p; p++) {
+		size_t i = 0;
+		while (i < nlen && p[i] && tolower((unsigned char)p[i]) == tolower((unsigned char)needle[i])) i++;
+		if (i == nlen) return true;
+	}
+	return false;
+}
+
+static bool wm_title_is_dialog_like(const char *ttl) {
+	static const char *const k_words[] = {
+		"Settings", "Preferences", "About", "Properties", "Edit Instance",
+		"New Instance", "Add Instance", "Console", "Log", "Download",
+		"Progress", "Install", "Accounts", "Error", "Confirm", "Manage",
+		"Export", "Import", "Loading", "Updating", "Self Updater", "Sign in",
+		"Login", "Log in", "Authentication", "Password", "Special Offers",
+		"Friends", "Screenshot", "Launching", "Starting", "Preparing",
+		"Shader", "Vulkan", "Shutdown", "Choose", "Select", "Change Group",
+		"Copy Instance", "Create Shortcut", "Version", "World", "Server",
+		"Backup", "Java", "Theme", "Offline", "Microsoft"
+	};
+	if (!ttl || !ttl[0]) return false;
+	for (size_t i = 0; i < sizeof(k_words) / sizeof(k_words[0]); i++) {
+		if (wm_str_icontains(ttl, k_words[i])) return true;
+	}
+	return false;
+}
+
+static bool wm_should_auto_float(struct wm_server *server, struct wm_toplevel *t) {
+	if (!t || !t->xdg_toplevel) return false;
+	if (t->xdg_toplevel->parent != NULL) return true;
+	const char *aid = t->xdg_toplevel->app_id ? t->xdg_toplevel->app_id : "";
+	const char *ttl = t->xdg_toplevel->title ? t->xdg_toplevel->title : "";
+	if (strcmp(aid, "fm-dmenu") == 0 || strcmp(ttl, "Select monitor") == 0) return true;
+
+	const struct wlr_xdg_toplevel_state *cs = &t->xdg_toplevel->current;
+	if (cs->min_width > 0 && cs->min_width == cs->max_width &&
+	    cs->min_height > 0 && cs->min_height == cs->max_height) {
+		return true;
+	}
+	if (cs->max_width > 0 && cs->max_width <= 960 &&
+	    cs->max_height > 0 && cs->max_height <= 720) {
+		return true;
+	}
+
+	bool is_steam_client = wm_str_icontains(aid, "steam") &&
+	                       !wm_str_icontains(aid, "steam_app_") &&
+	                       !wm_str_icontains(aid, "steam_proton");
+	if (is_steam_client) {
+		if (ttl[0] == '\0') return true;
+		if (strcasecmp(ttl, "Steam") == 0 || wm_str_icontains(ttl, "Big Picture")) return false;
+		if (wm_title_is_dialog_like(ttl) || wm_str_icontains(ttl, "News") || wm_str_icontains(ttl, "Alert")) return true;
+		return true;
+	}
+
+	if (wm_str_icontains(aid, "prismlauncher")) {
+		bool has_other_prism = false;
+		if (server) {
+			struct wm_toplevel *cand;
+			wl_list_for_each(cand, &server->toplevels, link) {
+				if (cand == t || cand->closing || !cand->xdg_toplevel) continue;
+				const char *caid = cand->xdg_toplevel->app_id ? cand->xdg_toplevel->app_id : "";
+				if (wm_str_icontains(caid, "prismlauncher")) {
+					has_other_prism = true;
+					break;
+				}
+			}
+		}
+		if (has_other_prism) return true;
+		if (ttl[0] == '\0') return true;
+		if (wm_str_icontains(ttl, "Prism Launcher") && !wm_title_is_dialog_like(ttl)) return false;
+		return true;
+	}
+
+	static const char *const k_float_apps[] = {
+		"polkit", "pinentry", "pavucontrol", "xdg-desktop-portal",
+		"zenity", "kdialog", "yad", "nm-connection-editor",
+		"gnome-calculator", "qalculate", "gcr-prompter"
+	};
+	for (size_t i = 0; i < sizeof(k_float_apps) / sizeof(k_float_apps[0]); i++) {
+		if (wm_str_icontains(aid, k_float_apps[i])) return true;
+	}
+	if (wm_str_icontains(ttl, "Authentication Required")) return true;
+	return false;
+}
+
 static void xdg_toplevel_map(struct wl_listener *listener, void *data) {
 	(void)data;
 	struct wm_toplevel *toplevel = wl_container_of(listener, toplevel, map);
@@ -22258,14 +22378,18 @@ static void xdg_toplevel_map(struct wl_listener *listener, void *data) {
 	} else if (toplevel->xdg_toplevel->title && strcmp(toplevel->xdg_toplevel->title, "Select monitor") == 0) {
 		is_dmenu_picker = true;
 	}
-	if (toplevel->xdg_toplevel->parent != NULL || is_dmenu_picker) {
-		toplevel->force_floating = true;
+	bool auto_float = (!toplevel->rule_set_floating && !toplevel->user_toggled_floating) ? wm_should_auto_float(server, toplevel) : false;
+	if (is_dmenu_picker || toplevel->xdg_toplevel->parent != NULL || auto_float) {
+		if (!toplevel->rule_set_floating && !toplevel->user_toggled_floating) {
+			toplevel->force_floating = true;
+			toplevel->auto_floated = true;
+		}
 	}
 	struct wlr_box init_geo = toplevel->xdg_toplevel->base->geometry;
 	int init_w = init_geo.width > 0 ? init_geo.width : 640;
 	int init_h = init_geo.height > 0 ? init_geo.height : 400;
 	bool init_want_fs = (toplevel->pending_fullscreen || toplevel->xdg_toplevel->requested.fullscreen);
-	if (!is_dmenu_picker && !toplevel_is_tiled(toplevel) && !toplevel->maximized && !toplevel->xdg_toplevel->current.fullscreen && !init_want_fs) {
+	if (!is_dmenu_picker && !toplevel->auto_floated && !toplevel_is_tiled(toplevel) && !toplevel->maximized && !toplevel->xdg_toplevel->current.fullscreen && !init_want_fs) {
 		int target_w = (int)llround(init_w * 1.5);
 		int target_h = (int)llround(init_h * 1.5);
 		int max_w = out_box.width - 24;
@@ -22276,10 +22400,11 @@ static void xdg_toplevel_map(struct wl_listener *listener, void *data) {
 		init_w = target_w;
 		init_h = target_h;
 	}
-	int start_x = is_dmenu_picker
+	bool center_on_out = is_dmenu_picker || toplevel->auto_floated;
+	int start_x = center_on_out
 		? (out_box.x + (out_box.width - init_w) / 2)
 		: ((int)llround(server->cursor->x) - init_w / 2);
-	int start_y = is_dmenu_picker
+	int start_y = center_on_out
 		? (out_box.y + (out_box.height - init_h) / 2)
 		: ((int)llround(server->cursor->y) - init_h / 2);
 	if (toplevel->xdg_toplevel->parent != NULL) {
@@ -22501,6 +22626,10 @@ static void xdg_toplevel_commit(struct wl_listener *listener, void *data) {
 			effective_output_box(server, co, &ob);
 			if (ob.width > 0 && ob.height > 0) {
 				apply_window_rules(toplevel);
+				if (!toplevel->rule_set_floating && !toplevel->user_toggled_floating && wm_should_auto_float(server, toplevel)) {
+					toplevel->force_floating = true;
+					toplevel->auto_floated = true;
+				}
 				if (!toplevel->force_floating && !toplevel->pending_fullscreen) {
 					int def_w = (int)llround((ob.width - 2 * TILING_GAP) * server->cfg.default_proportion) - 2 * TILING_ACTIVE_BORDER_PX;
 					int cw_t = (toplevel->tile_width > 0) ? toplevel->tile_width : def_w;
