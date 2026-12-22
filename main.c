@@ -12247,12 +12247,7 @@ static void toggle_overview(struct wm_server *server) {
 	desktop_sync_visibility(server);
 	if (server->desktop_tree) {
 		for (int ws = 0; ws < MAX_WORKSPACES; ws++) {
-			bool miss = false;
-			struct wm_output *oo;
-			wl_list_for_each(oo, &server->outputs, link) {
-				if (!oo->desktop_ws_trees[ws]) { miss = true; break; }
-			}
-			if (miss) desktop_rescan_ws(server, ws);
+			desktop_rescan_ws(server, ws);
 		}
 	}
 	layout_overview(server);
