@@ -5766,37 +5766,6 @@ static uint32_t cp_to_lower(uint32_t cp) {
 	return cp;
 }
 
-static int utf8_casecmp(const char *a, const char *b) {
-	while (*a && *b) {
-		uint32_t ca = cp_to_lower(utf8_next_cp(&a));
-		uint32_t cb = cp_to_lower(utf8_next_cp(&b));
-		if (ca != cb) return (ca < cb) ? -1 : 1;
-	}
-	if (*a) return 1;
-	if (*b) return -1;
-	return 0;
-}
-
-static bool utf8_starts_with_ci(const char *hay, const char *needle) {
-	while (*needle) {
-		if (!*hay) return false;
-		uint32_t ca = cp_to_lower(utf8_next_cp(&hay));
-		uint32_t cb = cp_to_lower(utf8_next_cp(&needle));
-		if (ca != cb) return false;
-	}
-	return true;
-}
-
-static const char *str_ifind(const char *hay, const char *needle) {
-	if (!needle || !needle[0]) return hay;
-	const char *p = hay;
-	while (*p) {
-		if (utf8_starts_with_ci(p, needle)) return p;
-		utf8_next_cp(&p);
-	}
-	return NULL;
-}
-
 struct wm_compiled_query {
 	uint32_t lower_cps[128];
 	char ascii_lower[128];
@@ -8072,9 +8041,9 @@ static int desktop_drop_pipe_cb(int fd, uint32_t mask, void *data) {
 		if (ctx->has_drop_pos) {
 			struct wm_server *srv = ctx->server;
 			struct wlr_box ob = {0, 0, 1280, 720};
-			struct wlr_output *drop_wlr = wlr_output_layout_output_at(srv->output_layout, ctx->drop_x, ctx->drop_y);
-			if (drop_wlr) {
-				wlr_output_layout_get_box(srv->output_layout, drop_wlr, &ob);
+			struct wm_output *drop_out = desktop_output_for_point(srv, ctx->drop_x, ctx->drop_y);
+			if (drop_out && drop_out->wlr_output) {
+				wlr_output_layout_get_box(srv->output_layout, drop_out->wlr_output, &ob);
 			} else if (!wl_list_empty(&srv->outputs)) {
 				struct wm_output *first = wl_container_of(srv->outputs.next, first, link);
 				if (first->wlr_output) {
@@ -8093,16 +8062,7 @@ static int desktop_drop_pipe_cb(int fd, uint32_t mask, void *data) {
 						int nx = ctx->drop_x - cw / 2;
 						int ny = ctx->drop_y - ch / 2 + placed * (ch + 12);
 						if (srv->cfg.desktop_grid) {
-							int start_x = ob.x + 24;
-							int start_y = ob.y + BAR_H + 24;
-							int step_x = cw + 16;
-							int step_y = ch + 12;
-							int col = (int)llround((double)(nx - start_x) / (double)step_x);
-							int row = (int)llround((double)(ny - start_y) / (double)step_y);
-							if (col < 0) col = 0;
-							if (row < 0) row = 0;
-							nx = start_x + col * step_x;
-							ny = start_y + row * step_y;
+							desktop_snap_to_grid(srv, drop_out, cw, ch, &nx, &ny);
 						}
 						if (nx < ob.x + 8) nx = ob.x + 8;
 						if (nx > ob.x + ob.width - cw - 8) nx = ob.x + ob.width - cw - 8;
@@ -8110,6 +8070,13 @@ static int desktop_drop_pipe_cb(int fd, uint32_t mask, void *data) {
 						if (ny > ob.y + ob.height - ch - 8) ny = ob.y + ob.height - ch - 8;
 						srv->desktop_items[i].x = nx;
 						srv->desktop_items[i].y = ny;
+						if (drop_out) {
+							srv->desktop_items[i].output = drop_out;
+							int item_ws = srv->desktop_items[i].ws;
+							if (item_ws >= 0 && item_ws < MAX_WORKSPACES && drop_out->desktop_ws_trees[item_ws] && srv->desktop_items[i].tree) {
+								wlr_scene_node_reparent(&srv->desktop_items[i].tree->node, drop_out->desktop_ws_trees[item_ws]);
+							}
+						}
 						if (srv->desktop_items[i].tree) {
 							wlr_scene_node_set_position(&srv->desktop_items[i].tree->node, nx, ny);
 						}
@@ -8383,6 +8350,11 @@ static void desktop_paste(struct wm_server *server) {
 				if (dctx) {
 					dctx->server = server;
 					dctx->is_gnome_copied = is_gnome;
+					if (server->cursor) {
+						dctx->has_drop_pos = true;
+						dctx->drop_x = (int)llround(server->cursor->x);
+						dctx->drop_y = (int)llround(server->cursor->y);
+					}
 					dctx->ev = wl_event_loop_add_fd(
 						wl_display_get_event_loop(server->wl_display), pfd[0],
 						WL_EVENT_READABLE, desktop_drop_pipe_cb, dctx);
@@ -8397,8 +8369,31 @@ static void desktop_paste(struct wm_server *server) {
 		return;
 	}
 	char dir_path[512];
-	desktop_get_ws_dir(server, dir_path, sizeof(dir_path));
+	int target_ws = desktop_current_ws(server);
+	desktop_get_ws_dir_for(server, target_ws, dir_path, sizeof(dir_path));
 	mkdir(dir_path, 0755);
+	bool has_cur = server->cursor != NULL;
+	int cx = has_cur ? (int)llround(server->cursor->x) : 0;
+	int cy = has_cur ? (int)llround(server->cursor->y) : 0;
+	struct wm_output *cur_out = has_cur ? desktop_output_for_point(server, cx, cy) : NULL;
+	struct wlr_box ob = {0, 0, 1280, 720};
+	if (cur_out && cur_out->wlr_output) {
+		wlr_output_layout_get_box(server->output_layout, cur_out->wlr_output, &ob);
+	} else if (!wl_list_empty(&server->outputs)) {
+		struct wm_output *first = wl_container_of(server->outputs.next, first, link);
+		if (first->wlr_output) wlr_output_layout_get_box(server->output_layout, first->wlr_output, &ob);
+	}
+	const char *out_name = (cur_out && cur_out->wlr_output && cur_out->wlr_output->name) ? cur_out->wlr_output->name : "";
+	int icon_sz = server->cfg.desktop_icon_size;
+	if (icon_sz < 24) icon_sz = 24;
+	if (icon_sz > 128) icon_sz = 128;
+	int cell_w = icon_sz + 64;
+	if (cell_w < 108) cell_w = 108;
+	int cell_h = icon_sz + 58;
+	char paste_names[64][256];
+	int paste_xs[64];
+	int paste_ys[64];
+	int paste_cnt = 0;
 	for (int i = 0; i < server->desktop_clip_count; i++) {
 		const char *src_p = server->desktop_clip_paths[i];
 		const char *slash = strrchr(src_p, '/');
@@ -8409,6 +8404,25 @@ static void desktop_paste(struct wm_server *server) {
 		bool is_dir = S_ISDIR(st.st_mode);
 		char dst_p[768];
 		desktop_make_unique_path(dir_path, base, is_dir, dst_p, sizeof(dst_p));
+		if (has_cur && paste_cnt < 64) {
+			const char *dslash = strrchr(dst_p, '/');
+			const char *dbase = dslash ? (dslash + 1) : dst_p;
+			if (dbase[0]) {
+				int nx = cx - cell_w / 2;
+				int ny = cy - cell_h / 2 + paste_cnt * (cell_h + 12);
+				if (server->cfg.desktop_grid) {
+					desktop_snap_to_grid(server, cur_out, cell_w, cell_h, &nx, &ny);
+				}
+				if (nx < ob.x + 8) nx = ob.x + 8;
+				if (nx > ob.x + ob.width - cell_w - 8) nx = ob.x + ob.width - cell_w - 8;
+				if (ny < ob.y + BAR_H + 8) ny = ob.y + BAR_H + 8;
+				if (ny > ob.y + ob.height - cell_h - 8) ny = ob.y + ob.height - cell_h - 8;
+				snprintf(paste_names[paste_cnt], sizeof(paste_names[paste_cnt]), "%.*s", (int)sizeof(paste_names[paste_cnt]) - 1, dbase);
+				paste_xs[paste_cnt] = nx;
+				paste_ys[paste_cnt] = ny;
+				paste_cnt++;
+			}
+		}
 		char qsrc[1200], qdst[1200], cmd[2600];
 		desktop_shell_quote(src_p, qsrc, sizeof(qsrc));
 		desktop_shell_quote(dst_p, qdst, sizeof(qdst));
@@ -8426,6 +8440,9 @@ static void desktop_paste(struct wm_server *server) {
 			(void)!system(cmd);
 			desktop_rescan_and_render(server);
 		}
+	}
+	if (paste_cnt > 0) {
+		desktop_save_moved_positions_ws(target_ws, out_name, paste_names, paste_xs, paste_ys, paste_cnt);
 	}
 	if (server->desktop_clip_cut) {
 		server->desktop_clip_count = 0;
