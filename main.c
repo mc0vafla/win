@@ -19131,12 +19131,14 @@ static void server_cursor_button(struct wl_listener *listener, void *data) {
 	}
 	if (server->color_picker_mode) {
 		if (event->state == WL_POINTER_BUTTON_STATE_PRESSED) {
-			int px_x = (int)llround(server->cursor->x);
-			int px_y = (int)llround(server->cursor->y);
+			double cur_x = server->cursor->x;
+			double cur_y = server->cursor->y;
+			int px_x = (int)floor(cur_x);
+			int px_y = (int)floor(cur_y);
 			server->color_picker_mode = false;
 			if (event->button == BTN_LEFT) {
 				struct wlr_output *hit_out = wlr_output_layout_output_at(
-					server->output_layout, (double)px_x, (double)px_y
+					server->output_layout, cur_x, cur_y
 				);
 				struct wm_output *target_out = NULL;
 				struct wm_output *o;
@@ -21993,6 +21995,7 @@ static void output_commit_cb(struct wl_listener *listener, void *data) {
 							cr = p[2];
 							cg = p[1];
 							cb = p[0];
+							int raw_r = cr, raw_g = cg, raw_b = cb;
 							if (server->warmth_tree && server->warmth_tree->node.enabled &&
 							    output->warmth_rect && output->warmth_rect->node.enabled &&
 							    server->cfg.color_temp > 0 && server->cfg.color_temp < 6500) {
@@ -22016,6 +22019,14 @@ static void output_commit_cb(struct wl_listener *listener, void *data) {
 									cb = (int)llround(fb * 255.0f);
 								}
 							}
+							wlr_log(WLR_INFO,
+								"ColorPicker: out=%s cursor=(%d,%d) ob=(%d,%d %dx%d) buf=%dx%d tf=%d px=(%d,%d) fmt=0x%x raw=#%02x%02x%02x final=#%02x%02x%02x ct=%d",
+								output->wlr_output && output->wlr_output->name ? output->wlr_output->name : "?",
+								server->cp_pick_x, server->cp_pick_y,
+								ob.x, ob.y, ob.width, ob.height,
+								bw, bh, (int)output->wlr_output->transform,
+								bx, by, opts.format,
+								raw_r, raw_g, raw_b, cr, cg, cb, server->cfg.color_temp);
 							picked = true;
 						}
 						free(raw);
