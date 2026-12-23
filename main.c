@@ -4203,7 +4203,7 @@ static int handle_worker_notify(int fd, uint32_t mask, void *data) {
 			if (server->lock_wp_loading && strcmp(server->loading_lock_wp_path, cur->path) == 0) {
 				server->lock_wp_loading = false;
 				if (wbuf) {
-					if (server->lock_wp_buf) wlr_buffer_drop(server->lock_wp_buf);
+					if (server->lock_wp_buf) wlr_buffer_unlock(server->lock_wp_buf);
 					server->lock_wp_buf = wlr_buffer_lock(wbuf);
 					snprintf(server->cur_lock_wp_path, sizeof(server->cur_lock_wp_path), "%s", cur->path);
 					if (server->lock_active) render_lock_screen(server);
@@ -4218,7 +4218,7 @@ static int handle_worker_notify(int fd, uint32_t mask, void *data) {
 			if (out->wp_loading && strcmp(out->loading_wp_path, cur->path) == 0 && out->loading_wp_blur == cur->blur) {
 				out->wp_loading = false;
 				if (wbuf) {
-					if (out->wp_buf) wlr_buffer_drop(out->wp_buf);
+					if (out->wp_buf) wlr_buffer_unlock(out->wp_buf);
 					out->wp_buf = wlr_buffer_lock(wbuf);
 					snprintf(out->cur_wp_path, sizeof(out->cur_wp_path), "%s", cur->path);
 					out->cur_wp_blur = cur->blur;
@@ -9289,7 +9289,7 @@ static void apply_output_wallpaper(struct wm_output *output) {
 	}
 	if (output->wp_buf != NULL &&
 	    (strcmp(output->cur_wp_path, wp_path) != 0 || output->cur_wp_blur != server->cfg.blur_wallpaper)) {
-		wlr_buffer_drop(output->wp_buf);
+		wlr_buffer_unlock(output->wp_buf);
 		output->wp_buf = NULL;
 	}
 	if (output->wp_buf == NULL && wp_path[0] != '\0') {
@@ -9742,7 +9742,7 @@ static void reload_runtime_config(struct wm_server *server) {
 	{
 		const char *lwp = server->cfg.lock_wallpaper[0] ? server->cfg.lock_wallpaper : server->cfg.wallpaper;
 		if (strcmp(server->cur_lock_wp_path, lwp) != 0) {
-			if (server->lock_wp_buf) { wlr_buffer_drop(server->lock_wp_buf); server->lock_wp_buf = NULL; }
+			if (server->lock_wp_buf) { wlr_buffer_unlock(server->lock_wp_buf); server->lock_wp_buf = NULL; }
 			if (server->lock_active) render_lock_screen(server);
 			else preload_lock_wallpaper(server);
 		}
@@ -15612,7 +15612,7 @@ static void render_lock_screen(struct wm_server *server) {
 
 	const char *lwp = server->cfg.lock_wallpaper[0] ? server->cfg.lock_wallpaper : server->cfg.wallpaper;
 	if (server->lock_wp_buf && strcmp(server->cur_lock_wp_path, lwp) != 0) {
-		wlr_buffer_drop(server->lock_wp_buf);
+		wlr_buffer_unlock(server->lock_wp_buf);
 		server->lock_wp_buf = NULL;
 	}
 	if (!server->lock_wp_buf && lwp[0]) {
@@ -22433,7 +22433,7 @@ static void output_destroy(struct wl_listener *listener, void *data) {
 		}
 	}
 	if (output->ws_canvas_tree) wlr_scene_node_destroy(&output->ws_canvas_tree->node);
-	if (output->wp_buf) wlr_buffer_drop(output->wp_buf);
+	if (output->wp_buf) wlr_buffer_unlock(output->wp_buf);
 	wl_list_remove(&output->link);
 	if (server->ov_output == output) server->ov_output = NULL;
 	struct wm_output *fallback = !wl_list_empty(&server->outputs) ? wl_container_of(server->outputs.next, fallback, link) : NULL;
@@ -24181,7 +24181,7 @@ int main(int argc, char *argv[]) {
 	cleanup_session_processes(server);
 	hide_switcher(server);
 	if (server->corner_arc_active) wlr_buffer_drop(server->corner_arc_active);
-	if (server->lock_wp_buf) wlr_buffer_drop(server->lock_wp_buf);
+	if (server->lock_wp_buf) wlr_buffer_unlock(server->lock_wp_buf);
 	if (server->corner_arc_inactive) wlr_buffer_drop(server->corner_arc_inactive);
 	for (int i = 0; i < server->app_count; i++) {
 		if (server->apps[i].icon_buf) wlr_buffer_drop(server->apps[i].icon_buf);
