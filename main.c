@@ -347,6 +347,9 @@ struct wm_server {
 	struct wlr_session *session;
 	struct wl_listener session_active;
 	struct wm_toplevel *vt_saved_focus;
+	double vt_saved_cursor_x;
+	double vt_saved_cursor_y;
+	bool vt_has_saved_cursor;
 	struct wlr_renderer *renderer;
 	struct wlr_allocator *allocator;
 	struct wlr_scene *scene;
@@ -872,6 +875,10 @@ struct wm_toplevel {
 	struct wl_list tile_link;
 	struct wm_server *server;
 	struct wm_output *output;
+	struct wm_output *vt_saved_output;
+	int vt_saved_x;
+	int vt_saved_y;
+	bool vt_has_saved_pos;
 	struct wlr_xdg_toplevel *xdg_toplevel;
 	struct wlr_scene_tree *scene_tree;
 	struct wlr_scene_tree *content_tree;
@@ -13636,6 +13643,7 @@ static void process_cursor_motion(struct wm_server *server, uint32_t time) {
 
 static void server_cursor_motion(struct wl_listener *listener, void *data) {
 	struct wm_server *server = wl_container_of(listener, server, cursor_motion);
+	if (server->session && !server->session->active) return;
 	struct wlr_pointer_motion_event *event = data;
 	server->user_pointer_active = true;
 	if (server->relative_pointer_mgr && !server->screenshot_mode && !server->color_picker_mode && !server->lock_active) {
@@ -13719,6 +13727,7 @@ static void server_cursor_motion_absolute(
 	void *data
 ) {
 	struct wm_server *server = wl_container_of(listener, server, cursor_motion_absolute);
+	if (server->session && !server->session->active) return;
 	struct wlr_pointer_motion_absolute_event *event = data;
 	server->user_pointer_active = true;
 	update_pointer_constraint(server);
@@ -21946,6 +21955,21 @@ static void handle_session_active(struct wl_listener *listener, void *data) {
 		server->ln_repeat_kb = NULL;
 		if (server->ln_repeat_timer) wl_event_source_timer_update(server->ln_repeat_timer, 0);
 		if (server->anim_timer) wl_event_source_timer_update(server->anim_timer, 0);
+		if (server->cursor) {
+			server->vt_saved_cursor_x = server->cursor->x;
+			server->vt_saved_cursor_y = server->cursor->y;
+			server->vt_has_saved_cursor = true;
+		}
+		struct wm_toplevel *st;
+		wl_list_for_each(st, &server->toplevels, link) {
+			if (!st->scene_tree) continue;
+			st->vt_saved_output = st->output;
+			st->vt_saved_x = st->scene_tree->node.x;
+			st->vt_saved_y = st->scene_tree->node.y;
+			st->vt_has_saved_pos = true;
+		}
+		server->cursor_mode = CURSOR_PASSTHROUGH;
+		server->grabbed_toplevel = NULL;
 		server->vt_saved_focus = focused_wm_toplevel(server);
 		wlr_seat_keyboard_notify_clear_focus(server->seat);
 		wlr_seat_pointer_clear_focus(server->seat);
@@ -21954,12 +21978,42 @@ static void handle_session_active(struct wl_listener *listener, void *data) {
 	struct wm_output *out;
 	wl_list_for_each(out, &server->outputs, link) {
 		if (out->wlr_output) {
+			struct wlr_box ob = {0};
+			wlr_output_layout_get_box(server->output_layout, out->wlr_output, &ob);
+			struct wlr_scene_output *so = wlr_scene_get_scene_output(server->scene, out->wlr_output);
+			if (so) {
+				wlr_scene_output_set_position(so, ob.x, ob.y);
+			}
+			wlr_log(WLR_INFO, "vt restore output %s box=%d,%d %dx%d",
+				out->wlr_output->name ? out->wlr_output->name : "?",
+				ob.x, ob.y, ob.width, ob.height);
 			wlr_output_schedule_frame(out->wlr_output);
 		}
 		update_output_bar(server, out);
 	}
-	if (server->cursor && server->cursor_mgr) {
-		wlr_cursor_set_xcursor(server->cursor, server->cursor_mgr, "default");
+	struct wm_toplevel *rt;
+	wl_list_for_each(rt, &server->toplevels, link) {
+		if (!rt->vt_has_saved_pos || !rt->scene_tree) continue;
+		if (rt->vt_saved_output) {
+			struct wm_output *oc;
+			wl_list_for_each(oc, &server->outputs, link) {
+				if (oc == rt->vt_saved_output) {
+					rt->output = oc;
+					break;
+				}
+			}
+		}
+		wlr_scene_node_set_position(&rt->scene_tree->node, rt->vt_saved_x, rt->vt_saved_y);
+		rt->vt_has_saved_pos = false;
+	}
+	if (server->cursor) {
+		if (server->vt_has_saved_cursor) {
+			wlr_cursor_warp(server->cursor, NULL, server->vt_saved_cursor_x, server->vt_saved_cursor_y);
+			server->vt_has_saved_cursor = false;
+		}
+		if (server->cursor_mgr) {
+			wlr_cursor_set_xcursor(server->cursor, server->cursor_mgr, "default");
+		}
 	}
 	struct wlr_keyboard *kb = wlr_seat_get_keyboard(server->seat);
 	if (kb) {
