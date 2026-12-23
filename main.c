@@ -9225,9 +9225,12 @@ static bool desktop_snap_to_free_grid(struct wm_server *server, struct wm_output
 	if (col > max_col) col = max_col;
 	if (row < 0) row = 0;
 	if (row > max_row) row = max_row;
+	double req_x = (double)*x;
+	double req_y = (double)*y;
 	int best_x = start_x + col * step_x;
 	int best_y = start_y + row * step_y;
 	int best_dist = -1;
+	double best_pdist = -1.0;
 	bool found = false;
 	for (int c = 0; c <= max_col; c++) {
 		for (int r = 0; r <= max_row; r++) {
@@ -9249,9 +9252,13 @@ static bool desktop_snap_to_free_grid(struct wm_server *server, struct wm_output
 			int dc = c - col;
 			int dr = r - row;
 			int dist = dc * dc + dr * dr;
-			if (!found || dist < best_dist) {
+			double dx = (double)cx - req_x;
+			double dy = (double)cy - req_y;
+			double pdist = dx * dx + dy * dy;
+			if (!found || dist < best_dist || (dist == best_dist && pdist < best_pdist)) {
 				found = true;
 				best_dist = dist;
+				best_pdist = pdist;
 				best_x = cx;
 				best_y = cy;
 				if (dist == 0) break;
