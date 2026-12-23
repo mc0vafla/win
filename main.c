@@ -350,6 +350,15 @@ struct wm_server {
 	double vt_saved_cursor_x;
 	double vt_saved_cursor_y;
 	bool vt_has_saved_cursor;
+	struct {
+		char name[64];
+		int active_ws;
+		bool tiling_mode;
+		double scroll_x;
+		double target_scroll_x;
+		double ws_scroll_x[MAX_WORKSPACES];
+		bool valid;
+	} saved_outputs[8];
 	struct wlr_renderer *renderer;
 	struct wlr_allocator *allocator;
 	struct wlr_scene *scene;
@@ -875,10 +884,7 @@ struct wm_toplevel {
 	struct wl_list tile_link;
 	struct wm_server *server;
 	struct wm_output *output;
-	struct wm_output *vt_saved_output;
-	int vt_saved_x;
-	int vt_saved_y;
-	bool vt_has_saved_pos;
+	char vt_saved_output_name[64];
 	struct wlr_xdg_toplevel *xdg_toplevel;
 	struct wlr_scene_tree *scene_tree;
 	struct wlr_scene_tree *content_tree;
@@ -4382,6 +4388,15 @@ static bool step_spring(
 static struct wm_output *output_for_toplevel(struct wm_toplevel *t) {
 	struct wm_server *server = t->server;
 	if (t->output) return t->output;
+	if (t->vt_saved_output_name[0]) {
+		struct wm_output *so;
+		wl_list_for_each(so, &server->outputs, link) {
+			if (so->wlr_output && so->wlr_output->name && strcmp(so->wlr_output->name, t->vt_saved_output_name) == 0) {
+				return so;
+			}
+		}
+		return NULL;
+	}
 	double cx = t->scene_tree->node.x + t->frame_w / 2.0;
 	double cy = t->scene_tree->node.y + t->frame_h / 2.0;
 	struct wlr_output *wlr_out =
@@ -11503,6 +11518,7 @@ static void close_toplevel_animated(struct wm_toplevel *t) {
 
 static void layout_overview(struct wm_server *server);
 static void reset_cursor_mode(struct wm_server *server);
+
 
 static void switch_workspace(struct wm_server *server, struct wm_output *out, int new_ws) {
 	if (!out || new_ws < 0 || new_ws >= MAX_WORKSPACES || new_ws == out->active_ws) return;
@@ -21490,6 +21506,7 @@ static void keyboard_handle_key(struct wl_listener *listener, void *data) {
 			}
 		}
 		if (vt > 0) {
+			server->vt_saved_focus = focused_wm_toplevel(server);
 			if (server->cursor) {
 				server->vt_saved_cursor_x = server->cursor->x;
 				server->vt_saved_cursor_y = server->cursor->y;
@@ -21999,17 +22016,15 @@ static void handle_session_active(struct wl_listener *listener, void *data) {
 			server->vt_saved_cursor_y = server->cursor->y;
 			server->vt_has_saved_cursor = true;
 		}
-		struct wm_toplevel *st;
-		wl_list_for_each(st, &server->toplevels, link) {
-			if (!st->scene_tree) continue;
-			st->vt_saved_output = output_for_toplevel(st);
-			st->vt_saved_x = st->scene_tree->node.x;
-			st->vt_saved_y = st->scene_tree->node.y;
-			st->vt_has_saved_pos = true;
-		}
 		server->cursor_mode = CURSOR_PASSTHROUGH;
 		server->grabbed_toplevel = NULL;
-		server->vt_saved_focus = focused_wm_toplevel(server);
+		if (!server->vt_saved_focus) {
+			server->vt_saved_focus = focused_wm_toplevel(server);
+		}
+		{
+			const char *fapp = (server->vt_saved_focus && server->vt_saved_focus->xdg_toplevel && server->vt_saved_focus->xdg_toplevel->app_id) ? server->vt_saved_focus->xdg_toplevel->app_id : "NULL";
+			wlr_log(WLR_INFO, "vt save focus=%s", fapp);
+		}
 		wlr_seat_keyboard_notify_clear_focus(server->seat);
 		wlr_seat_pointer_clear_focus(server->seat);
 		return;
@@ -22017,33 +22032,9 @@ static void handle_session_active(struct wl_listener *listener, void *data) {
 	struct wm_output *out;
 	wl_list_for_each(out, &server->outputs, link) {
 		if (out->wlr_output) {
-			struct wlr_box ob = {0};
-			wlr_output_layout_get_box(server->output_layout, out->wlr_output, &ob);
-			struct wlr_scene_output *so = wlr_scene_get_scene_output(server->scene, out->wlr_output);
-			if (so) {
-				wlr_scene_output_set_position(so, ob.x, ob.y);
-			}
-			wlr_log(WLR_INFO, "vt restore output %s box=%d,%d %dx%d",
-				out->wlr_output->name ? out->wlr_output->name : "?",
-				ob.x, ob.y, ob.width, ob.height);
 			wlr_output_schedule_frame(out->wlr_output);
 		}
 		update_output_bar(server, out);
-	}
-	struct wm_toplevel *rt;
-	wl_list_for_each(rt, &server->toplevels, link) {
-		if (!rt->vt_has_saved_pos || !rt->scene_tree) continue;
-		if (rt->vt_saved_output) {
-			struct wm_output *oc;
-			wl_list_for_each(oc, &server->outputs, link) {
-				if (oc == rt->vt_saved_output) {
-					rt->output = oc;
-					break;
-				}
-			}
-		}
-		wlr_scene_node_set_position(&rt->scene_tree->node, rt->vt_saved_x, rt->vt_saved_y);
-		rt->vt_has_saved_pos = false;
 	}
 	if (server->cursor) {
 		if (server->vt_has_saved_cursor) {
@@ -22059,6 +22050,17 @@ static void handle_session_active(struct wl_listener *listener, void *data) {
 	if (kb) {
 		wlr_seat_keyboard_notify_modifiers(server->seat, &kb->modifiers);
 	}
+	struct wm_toplevel *vt_tl;
+	bool cleared_orphans = false;
+	wl_list_for_each(vt_tl, &server->toplevels, link) {
+		if (!vt_tl->output && vt_tl->vt_saved_output_name[0]) {
+			vt_tl->vt_saved_output_name[0] = '\0';
+			cleared_orphans = true;
+		}
+	}
+	if (cleared_orphans) {
+		layout_tiling(server, focused_wm_toplevel(server));
+	}
 	struct wm_toplevel *restore = server->vt_saved_focus;
 	server->vt_saved_focus = NULL;
 	if (restore && !server->show_desktop_active) {
@@ -22073,7 +22075,9 @@ static void handle_session_active(struct wl_listener *listener, void *data) {
 		if (found) {
 			struct wm_output *ro = output_for_toplevel(restore);
 			if (ro && restore->workspace == ro->active_ws) {
-				focus_toplevel(restore);
+				const char *fapp = (restore->xdg_toplevel && restore->xdg_toplevel->app_id) ? restore->xdg_toplevel->app_id : "?";
+				wlr_log(WLR_INFO, "vt restore focus=%s", fapp);
+				focus_toplevel_ex(restore, false);
 			}
 		}
 	}
@@ -22528,17 +22532,65 @@ static void output_destroy(struct wl_listener *listener, void *data) {
 	}
 	if (output->ws_canvas_tree) wlr_scene_node_destroy(&output->ws_canvas_tree->node);
 	if (output->wp_buf) wlr_buffer_unlock(output->wp_buf);
-	wl_list_remove(&output->link);
-	if (server->ov_output == output) server->ov_output = NULL;
-	struct wm_output *fallback = !wl_list_empty(&server->outputs) ? wl_container_of(server->outputs.next, fallback, link) : NULL;
+	const char *out_name = (output->wlr_output && output->wlr_output->name) ? output->wlr_output->name : NULL;
+	if (out_name && out_name[0]) {
+		int slot = -1;
+		for (int i = 0; i < 8; i++) {
+			if (server->saved_outputs[i].valid && strcmp(server->saved_outputs[i].name, out_name) == 0) {
+				slot = i;
+				break;
+			}
+		}
+		if (slot < 0) {
+			for (int i = 0; i < 8; i++) {
+				if (!server->saved_outputs[i].valid) {
+					slot = i;
+					break;
+				}
+			}
+		}
+		if (slot >= 0) {
+			memset(&server->saved_outputs[slot], 0, sizeof(server->saved_outputs[slot]));
+			snprintf(server->saved_outputs[slot].name, sizeof(server->saved_outputs[slot].name), "%s", out_name);
+			server->saved_outputs[slot].active_ws = output->active_ws;
+			server->saved_outputs[slot].tiling_mode = output->tiling_mode;
+			server->saved_outputs[slot].scroll_x = output->scroll_x;
+			server->saved_outputs[slot].target_scroll_x = output->target_scroll_x;
+			for (int w = 0; w < MAX_WORKSPACES; w++) {
+				server->saved_outputs[slot].ws_scroll_x[w] = output->ws_scroll_x[w];
+			}
+			server->saved_outputs[slot].valid = true;
+			wlr_log(WLR_INFO, "saved output %s ws=%d tile=%d scroll=%.1f tgt=%.1f",
+				out_name, output->active_ws, output->tiling_mode ? 1 : 0,
+				output->scroll_x, output->target_scroll_x);
+		}
+	}
+	bool session_paused = (server->session && !server->session->active);
 	struct wm_toplevel *tl;
 	wl_list_for_each(tl, &server->toplevels, link) {
-		if (tl->output == output) tl->output = fallback;
+		if (out_name && out_name[0] && tl->vt_saved_output_name[0] == '\0') {
+			if (tl->output == output || (!tl->output && output_for_toplevel(tl) == output)) {
+				snprintf(tl->vt_saved_output_name, sizeof(tl->vt_saved_output_name), "%s", out_name);
+			}
+		}
+		if (tl->output == output) {
+			tl->output = NULL;
+		}
+	}
+	wl_list_remove(&output->link);
+	if (server->ov_output == output) server->ov_output = NULL;
+	if (!session_paused) {
+		struct wm_output *fallback = !wl_list_empty(&server->outputs) ? wl_container_of(server->outputs.next, fallback, link) : NULL;
+		wl_list_for_each(tl, &server->toplevels, link) {
+			if (!tl->output && !tl->vt_saved_output_name[0]) tl->output = fallback;
+		}
 	}
 	free(output);
 	update_output_manager_config(server);
-	layout_tiling(server, focused_wm_toplevel(server));
-	dump_windows_state(server);
+	if (!session_paused) {
+		layout_tiling(server, focused_wm_toplevel(server));
+		dump_windows_state(server);
+	}
 }
 
 static void apply_output_config_mode_ex(struct wm_server *server, struct wlr_output *wlr_output, bool force_commit) {
@@ -22628,6 +22680,38 @@ static void server_new_output(struct wl_listener *listener, void *data) {
 			output->bar_enabled = true;
 			break;
 		}
+	}
+	bool restored_output = false;
+	for (int i = 0; i < 8; i++) {
+		if (server->saved_outputs[i].valid && wlr_output->name && strcmp(server->saved_outputs[i].name, wlr_output->name) == 0) {
+			output->active_ws = server->saved_outputs[i].active_ws;
+			if (output->active_ws < 0 || output->active_ws >= MAX_WORKSPACES) output->active_ws = 0;
+			output->tiling_mode = server->saved_outputs[i].tiling_mode;
+			output->scroll_x = server->saved_outputs[i].scroll_x;
+			output->target_scroll_x = server->saved_outputs[i].target_scroll_x;
+			for (int w = 0; w < MAX_WORKSPACES; w++) {
+				output->ws_scroll_x[w] = server->saved_outputs[i].ws_scroll_x[w];
+			}
+			server->saved_outputs[i].valid = false;
+			restored_output = true;
+			break;
+		}
+	}
+	int restored_wins = 0;
+	if (wlr_output->name && wlr_output->name[0]) {
+		struct wm_toplevel *tl;
+		wl_list_for_each(tl, &server->toplevels, link) {
+			if (tl->vt_saved_output_name[0] && strcmp(tl->vt_saved_output_name, wlr_output->name) == 0) {
+				tl->output = output;
+				tl->vt_saved_output_name[0] = '\0';
+				restored_wins++;
+			}
+		}
+	}
+	if (restored_output || restored_wins > 0) {
+		wlr_log(WLR_INFO, "restored output %s ws=%d tile=%d scroll=%.1f tgt=%.1f wins=%d",
+			wlr_output->name, output->active_ws, output->tiling_mode ? 1 : 0,
+			output->scroll_x, output->target_scroll_x, restored_wins);
 	}
 
 	output->frame.notify = output_frame;
