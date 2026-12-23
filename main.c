@@ -7934,7 +7934,6 @@ static void toggle_show_desktop(struct wm_server *server) {
 }
 
 static struct wm_output *output_for_wlr_output(struct wm_server *server, struct wlr_output *wlr_out);
-static void desktop_snap_to_grid(struct wm_server *server, struct wm_output *out, int cw, int ch, int *x, int *y);
 static bool desktop_snap_to_free_grid(struct wm_server *server, struct wm_output *out, int ws, int ignore_idx,
                                       int cw, int ch, int *x, int *y,
                                       const int *extra_xs, const int *extra_ys, int extra_cnt);
@@ -9268,10 +9267,6 @@ static bool desktop_snap_to_free_grid(struct wm_server *server, struct wm_output
 	*x = start_x + col * step_x;
 	*y = start_y + row * step_y;
 	return false;
-}
-
-static void desktop_snap_to_grid(struct wm_server *server, struct wm_output *out, int cw, int ch, int *x, int *y) {
-	desktop_snap_to_free_grid(server, out, -1, -1, cw, ch, x, y, NULL, NULL, 0);
 }
 
 static void desktop_commit_rename(struct wm_server *server) {
