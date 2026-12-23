@@ -5112,6 +5112,7 @@ static int autostart_timer_cb(void *data) {
 
 static int anim_timer_cb(void *data) {
 	struct wm_server *server = data;
+	if (server->session && !server->session->active) return 0;
 	struct timespec now;
 	clock_gettime(CLOCK_MONOTONIC, &now);
 	double dt = (now.tv_sec - server->last_anim_time.tv_sec) +
@@ -11588,8 +11589,9 @@ static void switch_workspace(struct wm_server *server, struct wm_output *out, in
 
 	wl_list_for_each(t, &server->toplevels, link) {
 		if (output_for_toplevel(t) != out || t->minimized || t->closing || t == dragged) continue;
+		bool is_tiled = toplevel_is_tiled(t);
 		if (t->workspace == old_ws) {
-			if (!out->tiling_mode) {
+			if (!is_tiled) {
 				if (!t->hiding_after_anim && !t->ws_y_anim && !t->is_fullscreen && !t->maximized) {
 					struct wlr_box g = t->xdg_toplevel->base->geometry;
 					t->pre_tile_geo.x = t->animating_pos ? (int)llround(t->target_x) : t->scene_tree->node.x;
@@ -11630,9 +11632,9 @@ static void switch_workspace(struct wm_server *server, struct wm_output *out, in
 				wlr_scene_node_set_enabled(&t->scene_tree->node, false);
 				continue;
 			}
-			int rest_x = (t->is_fullscreen || t->maximized) ? full_box.x : ((!out->tiling_mode && t->has_pre_tile_geo) ? t->pre_tile_geo.x : t->scene_tree->node.x);
-			int rest_y = (t->is_fullscreen || t->maximized) ? full_box.y : (out->tiling_mode ? (out_box.y + TILING_GAP) : (t->has_pre_tile_geo ? t->pre_tile_geo.y : (out_box.y + 40)));
-			if (!out->tiling_mode) {
+			int rest_x = (t->is_fullscreen || t->maximized) ? full_box.x : ((!is_tiled && t->has_pre_tile_geo) ? t->pre_tile_geo.x : t->scene_tree->node.x);
+			int rest_y = (t->is_fullscreen || t->maximized) ? full_box.y : (is_tiled ? (out_box.y + TILING_GAP) : (t->has_pre_tile_geo ? t->pre_tile_geo.y : t->scene_tree->node.y));
+			if (!is_tiled) {
 				t->anim_x = rest_x;
 				t->anim_y = rest_y;
 				t->vel_x = 0.0;
@@ -11672,7 +11674,7 @@ static void switch_workspace(struct wm_server *server, struct wm_output *out, in
 		out->scroll_animating = false;
 		layout_tiling(server, new_focus);
 		wl_list_for_each(t, &server->toplevels, link) {
-			if (output_for_toplevel(t) == out && !t->minimized && t != dragged && t->workspace == new_ws && !server->show_desktop_active && !t->hidden_by_show_desktop) {
+			if (output_for_toplevel(t) == out && !t->minimized && t != dragged && t->workspace == new_ws && !server->show_desktop_active && !t->hidden_by_show_desktop && toplevel_is_tiled(t)) {
 				t->anim_x = t->target_x;
 				t->anim_y = t->target_y + ws_delta * ws_stride;
 				t->vel_x = 0.0;
@@ -11696,6 +11698,14 @@ static void move_focused_to_workspace(struct wm_server *server, int delta) {
 	if (!out) return;
 	int new_ws = out->active_ws + delta;
 	if (new_ws < 0 || new_ws >= MAX_WORKSPACES) return;
+	if (!toplevel_is_tiled(t) && !t->is_fullscreen && !t->maximized && !t->hiding_after_anim && !t->ws_y_anim) {
+		struct wlr_box g = t->xdg_toplevel->base->geometry;
+		t->pre_tile_geo.x = t->animating_pos ? (int)llround(t->target_x) : t->scene_tree->node.x;
+		t->pre_tile_geo.y = t->animating_pos ? (int)llround(t->target_y) : t->scene_tree->node.y;
+		t->pre_tile_geo.width = g.width > 0 ? g.width : 640;
+		t->pre_tile_geo.height = g.height > 0 ? g.height : 400;
+		t->has_pre_tile_geo = true;
+	}
 	t->workspace = new_ws;
 	switch_workspace(server, out, new_ws);
 }
