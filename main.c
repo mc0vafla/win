@@ -31,6 +31,7 @@
 #include <unistd.h>
 #include <wayland-server-core.h>
 #include <wlr/backend.h>
+#include <wlr/backend/session.h>
 #include <wlr/interfaces/wlr_buffer.h>
 #include <wlr/render/allocator.h>
 #include <wlr/render/wlr_renderer.h>
@@ -343,6 +344,7 @@ struct wm_pixel_buffer {
 struct wm_server {
 	struct wl_display *wl_display;
 	struct wlr_backend *backend;
+	struct wlr_session *session;
 	struct wlr_renderer *renderer;
 	struct wlr_allocator *allocator;
 	struct wlr_scene *scene;
@@ -21399,6 +21401,36 @@ static void keyboard_handle_key(struct wl_listener *listener, void *data) {
 		keyboard->has_pending_swallow = true;
 	}
 
+	if (event->state == WL_KEYBOARD_KEY_STATE_PRESSED && server->session) {
+		unsigned vt = 0;
+		bool ctrl_alt = (modifiers & (WLR_MODIFIER_CTRL | WLR_MODIFIER_ALT)) == (WLR_MODIFIER_CTRL | WLR_MODIFIER_ALT);
+		for (int i = 0; i < nsyms; i++) {
+			if (syms[i] >= XKB_KEY_XF86Switch_VT_1 && syms[i] <= XKB_KEY_XF86Switch_VT_12) {
+				vt = (unsigned)(syms[i] - XKB_KEY_XF86Switch_VT_1 + 1);
+				break;
+			}
+			if (ctrl_alt && syms[i] >= XKB_KEY_F1 && syms[i] <= XKB_KEY_F12) {
+				vt = (unsigned)(syms[i] - XKB_KEY_F1 + 1);
+				break;
+			}
+		}
+		if (!vt && ctrl_alt && keyboard->wlr_keyboard->keymap) {
+			const xkb_keysym_t *base_syms;
+			int nbase = xkb_keymap_key_get_syms_by_level(
+				keyboard->wlr_keyboard->keymap, keycode, 0, 0, &base_syms);
+			for (int i = 0; i < nbase; i++) {
+				if (base_syms[i] >= XKB_KEY_F1 && base_syms[i] <= XKB_KEY_F12) {
+					vt = (unsigned)(base_syms[i] - XKB_KEY_F1 + 1);
+					break;
+				}
+			}
+		}
+		if (vt > 0) {
+			wlr_session_change_vt(server->session, vt);
+			goto swallow_key;
+		}
+	}
+
 	if (server->lock_active || server->lock_closing) {
 		if (event->state == WL_KEYBOARD_KEY_STATE_PRESSED && !server->lock_closing && !server->lock_verifying) {
 			xkb_keysym_t sym = xkb_state_key_get_one_sym(keyboard->wlr_keyboard->xkb_state, keycode);
@@ -23716,7 +23748,7 @@ int main(int argc, char *argv[]) {
 
 	server->backend = wlr_backend_autocreate(
 		wl_display_get_event_loop(server->wl_display),
-		NULL
+		&server->session
 	);
 	if (!server->backend) {
 		wlr_log(WLR_ERROR, "Failed to create wlr_backend");
