@@ -345,6 +345,8 @@ struct wm_server {
 	struct wl_display *wl_display;
 	struct wlr_backend *backend;
 	struct wlr_session *session;
+	struct wl_listener session_active;
+	struct wm_toplevel *vt_saved_focus;
 	struct wlr_renderer *renderer;
 	struct wlr_allocator *allocator;
 	struct wlr_scene *scene;
@@ -11587,50 +11589,77 @@ static void switch_workspace(struct wm_server *server, struct wm_output *out, in
 	wl_list_for_each(t, &server->toplevels, link) {
 		if (output_for_toplevel(t) != out || t->minimized || t->closing || t == dragged) continue;
 		if (t->workspace == old_ws) {
-			if (!out->tiling_mode && !t->hiding_after_anim && !t->animating_pos) {
-				struct wlr_box g = t->xdg_toplevel->base->geometry;
-				t->pre_tile_geo.x = t->scene_tree->node.x;
-				t->pre_tile_geo.y = t->scene_tree->node.y;
-				t->pre_tile_geo.width = g.width > 0 ? g.width : 640;
-				t->pre_tile_geo.height = g.height > 0 ? g.height : 400;
-				t->has_pre_tile_geo = true;
+			if (!out->tiling_mode) {
+				if (!t->hiding_after_anim && !t->ws_y_anim && !t->is_fullscreen && !t->maximized) {
+					struct wlr_box g = t->xdg_toplevel->base->geometry;
+					t->pre_tile_geo.x = t->animating_pos ? (int)llround(t->target_x) : t->scene_tree->node.x;
+					t->pre_tile_geo.y = t->animating_pos ? (int)llround(t->target_y) : t->scene_tree->node.y;
+					t->pre_tile_geo.width = g.width > 0 ? g.width : 640;
+					t->pre_tile_geo.height = g.height > 0 ? g.height : 400;
+					t->has_pre_tile_geo = true;
+				}
+				t->hiding_after_anim = false;
+				t->animating_pos = false;
+				t->ws_y_anim = false;
+				t->vel_x = 0.0;
+				t->vel_y = 0.0;
+				if (t->has_pre_tile_geo && !t->is_fullscreen && !t->maximized) {
+					wlr_scene_node_set_position(&t->scene_tree->node, t->pre_tile_geo.x, t->pre_tile_geo.y);
+				}
+				wlr_scene_node_set_enabled(&t->scene_tree->node, false);
+			} else {
+				int base_x = t->animating_pos ? (int)llround(t->target_x) : t->scene_tree->node.x;
+				int base_y = t->animating_pos ? (int)llround(t->target_y) : t->scene_tree->node.y;
+				t->hiding_after_anim = true;
+				t->anim_x = t->scene_tree->node.x;
+				t->anim_y = t->scene_tree->node.y;
+				t->vel_x = 0.0;
+				t->vel_y = 0.0;
+				t->target_x = base_x;
+				t->target_y = base_y - ws_delta * ws_stride;
+				t->pos_anim_spec = server->cfg.anims.workspace_switch;
+				t->ws_y_anim = true;
+				t->animating_pos = true;
 			}
-			int base_x = t->animating_pos ? (int)llround(t->target_x) : t->scene_tree->node.x;
-			int base_y = t->animating_pos ? (int)llround(t->target_y) : t->scene_tree->node.y;
-			t->hiding_after_anim = true;
-			t->anim_x = t->scene_tree->node.x;
-			t->anim_y = t->scene_tree->node.y;
-			t->vel_x = 0.0;
-			t->vel_y = 0.0;
-			t->target_x = base_x;
-			t->target_y = base_y - ws_delta * ws_stride;
-			t->pos_anim_spec = server->cfg.anims.workspace_switch;
-			t->ws_y_anim = true;
-			t->animating_pos = true;
 		} else if (t->workspace == new_ws) {
 			t->hiding_after_anim = false;
 			if (server->show_desktop_active || t->hidden_by_show_desktop) {
 				t->hidden_by_show_desktop = true;
 				t->animating_pos = false;
+				t->ws_y_anim = false;
 				wlr_scene_node_set_enabled(&t->scene_tree->node, false);
 				continue;
 			}
-			wlr_scene_node_set_enabled(&t->scene_tree->node, true);
 			int rest_x = (t->is_fullscreen || t->maximized) ? full_box.x : ((!out->tiling_mode && t->has_pre_tile_geo) ? t->pre_tile_geo.x : t->scene_tree->node.x);
 			int rest_y = (t->is_fullscreen || t->maximized) ? full_box.y : (out->tiling_mode ? (out_box.y + TILING_GAP) : (t->has_pre_tile_geo ? t->pre_tile_geo.y : (out_box.y + 40)));
-			t->anim_x = rest_x;
-			t->anim_y = rest_y + ws_delta * ws_stride;
-			t->vel_x = 0.0;
-			t->vel_y = 0.0;
-			t->target_x = rest_x;
-			t->target_y = rest_y;
-			t->pos_anim_spec = server->cfg.anims.workspace_switch;
-			t->ws_y_anim = true;
-			t->animating_pos = true;
-			wlr_scene_node_set_position(&t->scene_tree->node, (int)llround(t->anim_x), (int)llround(t->anim_y));
+			if (!out->tiling_mode) {
+				t->anim_x = rest_x;
+				t->anim_y = rest_y;
+				t->vel_x = 0.0;
+				t->vel_y = 0.0;
+				t->target_x = rest_x;
+				t->target_y = rest_y;
+				t->ws_y_anim = false;
+				t->animating_pos = false;
+				wlr_scene_node_set_position(&t->scene_tree->node, rest_x, rest_y);
+				wlr_scene_node_set_enabled(&t->scene_tree->node, true);
+			} else {
+				wlr_scene_node_set_enabled(&t->scene_tree->node, true);
+				t->anim_x = rest_x;
+				t->anim_y = rest_y + ws_delta * ws_stride;
+				t->vel_x = 0.0;
+				t->vel_y = 0.0;
+				t->target_x = rest_x;
+				t->target_y = rest_y;
+				t->pos_anim_spec = server->cfg.anims.workspace_switch;
+				t->ws_y_anim = true;
+				t->animating_pos = true;
+				wlr_scene_node_set_position(&t->scene_tree->node, (int)llround(t->anim_x), (int)llround(t->anim_y));
+			}
 		} else if (t->scene_tree) {
 			t->hiding_after_anim = false;
 			t->animating_pos = false;
+			t->ws_y_anim = false;
 			wlr_scene_node_set_enabled(&t->scene_tree->node, false);
 		}
 	}
@@ -21916,10 +21945,62 @@ static void send_offws_frame_done_iter(struct wlr_surface *surface, int sx, int 
 	wlr_surface_send_frame_done(surface, now);
 }
 
+static void handle_session_active(struct wl_listener *listener, void *data) {
+	(void)data;
+	struct wm_server *server = wl_container_of(listener, server, session_active);
+	if (!server->session) return;
+	if (!server->session->active) {
+		server->ln_repeat_kb = NULL;
+		if (server->ln_repeat_timer) wl_event_source_timer_update(server->ln_repeat_timer, 0);
+		if (server->anim_timer) wl_event_source_timer_update(server->anim_timer, 0);
+		server->vt_saved_focus = focused_wm_toplevel(server);
+		wlr_seat_keyboard_notify_clear_focus(server->seat);
+		wlr_seat_pointer_clear_focus(server->seat);
+		return;
+	}
+	struct wm_output *out;
+	wl_list_for_each(out, &server->outputs, link) {
+		if (out->wlr_output) {
+			wlr_output_schedule_frame(out->wlr_output);
+		}
+		update_output_bar(server, out);
+	}
+	if (server->cursor && server->cursor_mgr) {
+		wlr_cursor_set_xcursor(server->cursor, server->cursor_mgr, "default");
+	}
+	struct wlr_keyboard *kb = wlr_seat_get_keyboard(server->seat);
+	if (kb) {
+		wlr_seat_keyboard_notify_modifiers(server->seat, &kb->modifiers);
+	}
+	struct wm_toplevel *restore = server->vt_saved_focus;
+	server->vt_saved_focus = NULL;
+	if (restore && !server->show_desktop_active) {
+		struct wm_toplevel *t;
+		bool found = false;
+		wl_list_for_each(t, &server->toplevels, link) {
+			if (t == restore && !t->minimized && !t->closing) {
+				found = true;
+				break;
+			}
+		}
+		if (found) {
+			struct wm_output *ro = output_for_toplevel(restore);
+			if (ro && restore->workspace == ro->active_ws) {
+				focus_toplevel(restore);
+			}
+		}
+	}
+	if (server->anim_running && server->anim_timer) {
+		clock_gettime(CLOCK_MONOTONIC, &server->last_anim_time);
+		wl_event_source_timer_update(server->anim_timer, ANIM_TICK_MS);
+	}
+}
+
 static void output_frame(struct wl_listener *listener, void *data) {
 	(void)data;
 	struct wm_output *output = wl_container_of(listener, output, frame);
 	struct wm_server *server = output->server;
+	if (server->session && !server->session->active) return;
 	struct wlr_scene_output *scene_output =
 		wlr_scene_get_scene_output(server->scene, output->wlr_output);
 
@@ -23802,6 +23883,10 @@ int main(int argc, char *argv[]) {
 	wl_signal_add(&server->output_mgr->events.test, &server->output_mgr_test);
 	wl_list_init(&server->outputs);
 	server->new_output.notify = server_new_output;
+	if (server->session) {
+		server->session_active.notify = handle_session_active;
+		wl_signal_add(&server->session->events.active, &server->session_active);
+	}
 	wl_signal_add(&server->backend->events.new_output, &server->new_output);
 
 	server->scene = wlr_scene_create();
@@ -24156,6 +24241,7 @@ int main(int argc, char *argv[]) {
 	wlr_cursor_destroy(server->cursor);
 	wlr_allocator_destroy(server->allocator);
 	wlr_renderer_destroy(server->renderer);
+	if (server->session) wl_list_remove(&server->session_active.link);
 	wlr_backend_destroy(server->backend);
 	destroy_worker_pool(server);
 	wl_display_destroy(server->wl_display);
