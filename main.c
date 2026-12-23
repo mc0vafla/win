@@ -7935,6 +7935,9 @@ static void toggle_show_desktop(struct wm_server *server) {
 
 static struct wm_output *output_for_wlr_output(struct wm_server *server, struct wlr_output *wlr_out);
 static void desktop_snap_to_grid(struct wm_server *server, struct wm_output *out, int cw, int ch, int *x, int *y);
+static bool desktop_snap_to_free_grid(struct wm_server *server, struct wm_output *out, int ws, int ignore_idx,
+                                      int cw, int ch, int *x, int *y,
+                                      const int *extra_xs, const int *extra_ys, int extra_cnt);
 
 static void desktop_rescan_ws(struct wm_server *server, int ws) {
 	if (!server->desktop_tree || ws < 0 || ws >= MAX_WORKSPACES) return;
@@ -8000,6 +8003,10 @@ static void desktop_rescan_ws(struct wm_server *server, int ws) {
 	desktop_load_saved_pos_table(ws, &pos_tbl);
 	int gx = ob.x + 24;
 	int gy = ob.y + BAR_H + 24;
+	struct wm_output *placed_out[256];
+	int placed_x[256];
+	int placed_y[256];
+	int placed_cnt = 0;
 	int count = 0;
 	DIR *d = opendir(dir_path);
 	if (d) {
@@ -8028,9 +8035,6 @@ static void desktop_rescan_ws(struct wm_server *server, int ws) {
 				}
 				if (!so) so = desktop_output_for_point(server, sx + cell_w / 2.0, sy + cell_h / 2.0);
 				if (so) item_out = so;
-				if (server->cfg.desktop_grid) {
-					desktop_snap_to_grid(server, item_out, cell_w, cell_h, &sx, &sy);
-				}
 			} else {
 				sx = gx;
 				sy = gy;
@@ -8039,6 +8043,23 @@ static void desktop_rescan_ws(struct wm_server *server, int ws) {
 					gy = ob.y + BAR_H + 24;
 					gx += cell_w + 16;
 				}
+			}
+			if (server->cfg.desktop_grid) {
+				int ex_xs[256], ex_ys[256], ex_cnt = 0;
+				for (int p = 0; p < placed_cnt; p++) {
+					if (placed_out[p] == item_out) {
+						ex_xs[ex_cnt] = placed_x[p];
+						ex_ys[ex_cnt] = placed_y[p];
+						ex_cnt++;
+					}
+				}
+				desktop_snap_to_free_grid(server, item_out, -1, -1, cell_w, cell_h, &sx, &sy, ex_xs, ex_ys, ex_cnt);
+			}
+			if (placed_cnt < 256) {
+				placed_out[placed_cnt] = item_out;
+				placed_x[placed_cnt] = sx;
+				placed_y[placed_cnt] = sy;
+				placed_cnt++;
 			}
 
 			struct wlr_scene_tree *target_tree = (item_out && item_out->desktop_ws_trees[ws]) ? item_out->desktop_ws_trees[ws] : first_o->desktop_ws_trees[ws];
@@ -8127,12 +8148,20 @@ static void desktop_rescan_ws(struct wm_server *server, int ws) {
 			}
 			if (!so) so = desktop_output_for_point(server, sx + cell_w / 2.0, sy + cell_h / 2.0);
 			if (so) item_out = so;
-			if (server->cfg.desktop_grid) {
-				desktop_snap_to_grid(server, item_out, cell_w, cell_h, &sx, &sy);
-			}
 		} else {
 			sx = gx;
 			sy = gy;
+		}
+		if (server->cfg.desktop_grid) {
+			int ex_xs[256], ex_ys[256], ex_cnt = 0;
+			for (int p = 0; p < placed_cnt; p++) {
+				if (placed_out[p] == item_out) {
+					ex_xs[ex_cnt] = placed_x[p];
+					ex_ys[ex_cnt] = placed_y[p];
+					ex_cnt++;
+				}
+			}
+			desktop_snap_to_free_grid(server, item_out, -1, -1, cell_w, cell_h, &sx, &sy, ex_xs, ex_ys, ex_cnt);
 		}
 		struct wlr_scene_tree *target_tree = (item_out && item_out->desktop_ws_trees[ws]) ? item_out->desktop_ws_trees[ws] : first_o->desktop_ws_trees[ws];
 		struct wlr_scene_tree *itree = wlr_scene_tree_create(target_tree);
@@ -8348,7 +8377,7 @@ static int desktop_drop_pipe_cb(int fd, uint32_t mask, void *data) {
 						int nx = ctx->drop_x - cw / 2;
 						int ny = ctx->drop_y - ch / 2 + placed * (ch + 12);
 						if (srv->cfg.desktop_grid) {
-							desktop_snap_to_grid(srv, drop_out, cw, ch, &nx, &ny);
+							desktop_snap_to_free_grid(srv, drop_out, srv->desktop_items[i].ws, i, cw, ch, &nx, &ny, NULL, NULL, 0);
 						}
 						if (nx < ob.x + 8) nx = ob.x + 8;
 						if (nx > ob.x + ob.width - cw - 8) nx = ob.x + ob.width - cw - 8;
@@ -8714,7 +8743,7 @@ static void desktop_paste(struct wm_server *server) {
 				int nx = cx - cell_w / 2;
 				int ny = cy - cell_h / 2 + paste_cnt * (cell_h + 12);
 				if (server->cfg.desktop_grid) {
-					desktop_snap_to_grid(server, cur_out, cell_w, cell_h, &nx, &ny);
+					desktop_snap_to_free_grid(server, cur_out, target_ws, -1, cell_w, cell_h, &nx, &ny, paste_xs, paste_ys, paste_cnt);
 				}
 				if (nx < ob.x + 8) nx = ob.x + 8;
 				if (nx > ob.x + ob.width - cell_w - 8) nx = ob.x + ob.width - cell_w - 8;
@@ -9161,7 +9190,21 @@ static void desktop_start_rename(struct wm_server *server, int idx) {
 	render_desktop_rename_ui(server);
 }
 
-static void desktop_snap_to_grid(struct wm_server *server, struct wm_output *out, int cw, int ch, int *x, int *y) {
+static bool desktop_grid_cell_occupied(struct wm_server *server, struct wm_output *out, int ws, int ignore_idx, int x, int y) {
+	for (int k = 0; k < server->desktop_item_count; k++) {
+		if (k == ignore_idx) continue;
+		if (server->desktop_items[k].ws != ws) continue;
+		if (server->desktop_items[k].output != out) continue;
+		if (server->desktop_items[k].x == x && server->desktop_items[k].y == y) {
+			return true;
+		}
+	}
+	return false;
+}
+
+static bool desktop_snap_to_free_grid(struct wm_server *server, struct wm_output *out, int ws, int ignore_idx,
+                                      int cw, int ch, int *x, int *y,
+                                      const int *extra_xs, const int *extra_ys, int extra_cnt) {
 	struct wlr_box ob = {0, 0, 1280, 720};
 	if (out && out->wlr_output) {
 		wlr_output_layout_get_box(server->output_layout, out->wlr_output, &ob);
@@ -9173,18 +9216,62 @@ static void desktop_snap_to_grid(struct wm_server *server, struct wm_output *out
 	int start_y = ob.y + BAR_H + 24;
 	int step_x = cw + 16;
 	int step_y = ch + 12;
-	int col = (int)llround((double)(*x - start_x) / (double)step_x);
-	int row = (int)llround((double)(*y - start_y) / (double)step_y);
 	int max_col = (ob.width - 24 - cw + 12) / step_x;
 	int max_row = (ob.height - BAR_H - 24 - ch + 8) / step_y;
 	if (max_col < 0) max_col = 0;
 	if (max_row < 0) max_row = 0;
+	int col = (int)llround((double)(*x - start_x) / (double)step_x);
+	int row = (int)llround((double)(*y - start_y) / (double)step_y);
 	if (col < 0) col = 0;
 	if (col > max_col) col = max_col;
 	if (row < 0) row = 0;
 	if (row > max_row) row = max_row;
+	int best_x = start_x + col * step_x;
+	int best_y = start_y + row * step_y;
+	int best_dist = -1;
+	bool found = false;
+	for (int c = 0; c <= max_col; c++) {
+		for (int r = 0; r <= max_row; r++) {
+			int cx = start_x + c * step_x;
+			int cy = start_y + r * step_y;
+			bool busy = false;
+			if (ws >= 0 && desktop_grid_cell_occupied(server, out, ws, ignore_idx, cx, cy)) {
+				busy = true;
+			}
+			if (!busy && extra_xs && extra_ys) {
+				for (int e = 0; e < extra_cnt; e++) {
+					if (extra_xs[e] == cx && extra_ys[e] == cy) {
+						busy = true;
+						break;
+					}
+				}
+			}
+			if (busy) continue;
+			int dc = c - col;
+			int dr = r - row;
+			int dist = dc * dc + dr * dr;
+			if (!found || dist < best_dist) {
+				found = true;
+				best_dist = dist;
+				best_x = cx;
+				best_y = cy;
+				if (dist == 0) break;
+			}
+		}
+		if (found && best_dist == 0) break;
+	}
+	if (found) {
+		*x = best_x;
+		*y = best_y;
+		return true;
+	}
 	*x = start_x + col * step_x;
 	*y = start_y + row * step_y;
+	return false;
+}
+
+static void desktop_snap_to_grid(struct wm_server *server, struct wm_output *out, int cw, int ch, int *x, int *y) {
+	desktop_snap_to_free_grid(server, out, -1, -1, cw, ch, x, y, NULL, NULL, 0);
 }
 
 static void desktop_commit_rename(struct wm_server *server) {
@@ -9207,7 +9294,7 @@ static void desktop_commit_rename(struct wm_server *server) {
 			if (server->cfg.desktop_grid) {
 				struct wm_output *io = server->desktop_items[idx].output;
 				if (!io) io = desktop_output_for_point(server, old_x + server->desktop_items[idx].cell_w / 2.0, old_y + server->desktop_items[idx].cell_h / 2.0);
-				desktop_snap_to_grid(server, io, server->desktop_items[idx].cell_w, server->desktop_items[idx].cell_h, &old_x, &old_y);
+				desktop_snap_to_free_grid(server, io, item_ws, idx, server->desktop_items[idx].cell_w, server->desktop_items[idx].cell_h, &old_x, &old_y, NULL, NULL, 0);
 			}
 			if (rename(server->desktop_items[idx].full_path, new_path) == 0) {
 				snprintf(server->desktop_items[idx].name, sizeof(server->desktop_items[idx].name), "%s", new_name);
@@ -9258,7 +9345,7 @@ static void desktop_create_new_at(struct wm_server *server, bool is_dir, int cx,
 		}
 		struct wm_output *new_out = desktop_output_for_point(server, cx, cy);
 		if (server->cfg.desktop_grid) {
-			desktop_snap_to_grid(server, new_out, cw, ch, &nx, &ny);
+			desktop_snap_to_free_grid(server, new_out, server->desktop_items[target_idx].ws, target_idx, cw, ch, &nx, &ny, NULL, NULL, 0);
 		} else {
 			if (nx < ob.x) nx = ob.x;
 			if (ny < ob.y + BAR_H) ny = ob.y + BAR_H;
@@ -20085,7 +20172,11 @@ static void server_cursor_button(struct wl_listener *listener, void *data) {
 				}
 				if (server->cfg.desktop_grid) {
 					struct wm_output *grid_out = output_for_wlr_output(server, item_wlr);
-					desktop_snap_to_grid(server, grid_out, cw, ch, &nx, &ny);
+					int grid_ws = (grid_out && !server->desktop_items[i].is_trash) ? grid_out->active_ws : server->desktop_items[i].ws;
+					if (!desktop_snap_to_free_grid(server, grid_out, grid_ws, i, cw, ch, &nx, &ny, NULL, NULL, 0)) {
+						nx = server->desktop_drag_orig_x[i];
+						ny = server->desktop_drag_orig_y[i];
+					}
 				} else {
 					if (nx < ob.x + 8) nx = ob.x + 8;
 					if (nx > ob.x + ob.width - cw - 8) nx = ob.x + ob.width - cw - 8;
