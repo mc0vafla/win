@@ -4386,6 +4386,39 @@ static struct wm_output *output_for_toplevel(struct wm_toplevel *t) {
 	double cy = t->scene_tree->node.y + t->frame_h / 2.0;
 	struct wlr_output *wlr_out =
 		wlr_output_layout_output_at(server->output_layout, cx, cy);
+	if (!wlr_out && t->has_pre_tile_geo) {
+		double px = t->pre_tile_geo.x + (t->pre_tile_geo.width > 0 ? t->pre_tile_geo.width : t->frame_w) / 2.0;
+		double py = t->pre_tile_geo.y + (t->pre_tile_geo.height > 0 ? t->pre_tile_geo.height : t->frame_h) / 2.0;
+		wlr_out = wlr_output_layout_output_at(server->output_layout, px, py);
+	}
+	if (!wlr_out && t->animating_pos) {
+		double tx = t->target_x + t->frame_w / 2.0;
+		double ty = t->target_y + t->frame_h / 2.0;
+		wlr_out = wlr_output_layout_output_at(server->output_layout, tx, ty);
+	}
+	if (!wlr_out) {
+		struct wm_output *best = NULL;
+		double best_dist = 1e30;
+		struct wm_output *cand;
+		wl_list_for_each(cand, &server->outputs, link) {
+			if (!cand->wlr_output) continue;
+			struct wlr_box ob = {0};
+			wlr_output_layout_get_box(server->output_layout, cand->wlr_output, &ob);
+			if (ob.width <= 0 || ob.height <= 0) continue;
+			double ox = ob.x + ob.width / 2.0;
+			double dx = cx - ox;
+			double d = dx * dx;
+			if (cx >= ob.x && cx < ob.x + ob.width) {
+				best = cand;
+				break;
+			}
+			if (d < best_dist) {
+				best_dist = d;
+				best = cand;
+			}
+		}
+		if (best) return best;
+	}
 	if (!wlr_out && !wl_list_empty(&server->outputs)) {
 		struct wm_output *first = wl_container_of(server->outputs.next, first, link);
 		wlr_out = first->wlr_output;
@@ -11599,6 +11632,7 @@ static void switch_workspace(struct wm_server *server, struct wm_output *out, in
 
 	wl_list_for_each(t, &server->toplevels, link) {
 		if (output_for_toplevel(t) != out || t->minimized || t->closing || t == dragged) continue;
+		if (!t->output) t->output = out;
 		bool is_tiled = toplevel_is_tiled(t);
 		if (t->workspace == old_ws) {
 			if (!is_tiled && !t->hiding_after_anim && !t->ws_y_anim && !t->is_fullscreen && !t->maximized) {
@@ -21456,6 +21490,11 @@ static void keyboard_handle_key(struct wl_listener *listener, void *data) {
 			}
 		}
 		if (vt > 0) {
+			if (server->cursor) {
+				server->vt_saved_cursor_x = server->cursor->x;
+				server->vt_saved_cursor_y = server->cursor->y;
+				server->vt_has_saved_cursor = true;
+			}
 			wlr_session_change_vt(server->session, vt);
 			goto swallow_key;
 		}
@@ -21955,7 +21994,7 @@ static void handle_session_active(struct wl_listener *listener, void *data) {
 		server->ln_repeat_kb = NULL;
 		if (server->ln_repeat_timer) wl_event_source_timer_update(server->ln_repeat_timer, 0);
 		if (server->anim_timer) wl_event_source_timer_update(server->anim_timer, 0);
-		if (server->cursor) {
+		if (server->cursor && !server->vt_has_saved_cursor) {
 			server->vt_saved_cursor_x = server->cursor->x;
 			server->vt_saved_cursor_y = server->cursor->y;
 			server->vt_has_saved_cursor = true;
@@ -21963,7 +22002,7 @@ static void handle_session_active(struct wl_listener *listener, void *data) {
 		struct wm_toplevel *st;
 		wl_list_for_each(st, &server->toplevels, link) {
 			if (!st->scene_tree) continue;
-			st->vt_saved_output = st->output;
+			st->vt_saved_output = output_for_toplevel(st);
 			st->vt_saved_x = st->scene_tree->node.x;
 			st->vt_saved_y = st->scene_tree->node.y;
 			st->vt_has_saved_pos = true;
@@ -22008,12 +22047,13 @@ static void handle_session_active(struct wl_listener *listener, void *data) {
 	}
 	if (server->cursor) {
 		if (server->vt_has_saved_cursor) {
-			wlr_cursor_warp(server->cursor, NULL, server->vt_saved_cursor_x, server->vt_saved_cursor_y);
+			wlr_cursor_warp_closest(server->cursor, NULL, server->vt_saved_cursor_x, server->vt_saved_cursor_y);
 			server->vt_has_saved_cursor = false;
 		}
 		if (server->cursor_mgr) {
 			wlr_cursor_set_xcursor(server->cursor, server->cursor_mgr, "default");
 		}
+		process_cursor_motion(server, (uint32_t)monotonic_ms());
 	}
 	struct wlr_keyboard *kb = wlr_seat_get_keyboard(server->seat);
 	if (kb) {
