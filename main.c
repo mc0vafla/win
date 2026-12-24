@@ -11261,6 +11261,11 @@ static void focus_toplevel_ex(struct wm_toplevel *toplevel, bool scroll_tiling) 
 	if (scroll_tiling && toplevel_is_tiled(toplevel)) layout_tiling(server, toplevel);
 
 	struct wm_output *fout = output_for_toplevel(toplevel);
+	if (fout && (toplevel->is_fullscreen || output_has_fullscreen(server, fout))) {
+		sync_fullscreen_bar_nodes(server);
+		wlr_scene_node_raise_to_top(&toplevel->scene_tree->node);
+		raise_overlays(server);
+	}
 	if (fout && fout->wlr_output) wlr_output_schedule_frame(fout->wlr_output);
 
 	struct wlr_keyboard *keyboard = wlr_seat_get_keyboard(seat);
@@ -15931,10 +15936,26 @@ static void sync_fullscreen_bar_nodes(struct wm_server *server) {
 				update_output_bar(server, out);
 			}
 		}
+		struct wm_toplevel *active_fs = NULL;
+		if (has_fs) {
+			struct wm_toplevel *cand;
+			wl_list_for_each(cand, &server->toplevels, link) {
+				if (output_for_toplevel(cand) != out) continue;
+				if (cand->is_fullscreen && !cand->minimized && !cand->closing && cand->workspace == out->active_ws) {
+					active_fs = cand;
+					break;
+				}
+			}
+		}
 		struct wm_toplevel *t;
 		wl_list_for_each(t, &server->toplevels, link) {
 			if (output_for_toplevel(t) != out) continue;
-			bool is_active_fs = has_fs && t->is_fullscreen && !t->minimized && !t->closing && t->workspace == out->active_ws;
+			bool is_active_fs = (active_fs && t == active_fs);
+			bool is_fs_child = (active_fs && t->xdg_toplevel && t->xdg_toplevel->parent == active_fs->xdg_toplevel &&
+			                    !t->minimized && !t->closing && t->workspace == out->active_ws);
+			bool is_fs_pending = (has_fs && !t->minimized && !t->closing && t->workspace == out->active_ws &&
+			                      (t->pending_fullscreen || (t->xdg_toplevel && t->xdg_toplevel->requested.fullscreen)));
+			bool is_focused_on_out = (has_fs && t->active && !t->minimized && !t->closing && t->workspace == out->active_ws);
 			if (is_active_fs) {
 				fs_boost_priority(t);
 				if (t->scene_tree) wlr_scene_node_set_enabled(&t->scene_tree->node, true);
@@ -15942,8 +15963,12 @@ static void sync_fullscreen_bar_nodes(struct wm_server *server) {
 			} else {
 				fs_restore_priority(t);
 				if (has_fs && !server->overview_mode && t->scene_tree &&
+				    !is_fs_child && !is_fs_pending && !is_focused_on_out &&
 				    !(t == server->grabbed_toplevel && server->cursor_mode == CURSOR_MOVE)) {
 					wlr_scene_node_set_enabled(&t->scene_tree->node, false);
+				} else if ((is_fs_child || is_fs_pending || is_focused_on_out) && !server->overview_mode && t->scene_tree) {
+					wlr_scene_node_set_enabled(&t->scene_tree->node, true);
+					if (t->content_tree) wlr_scene_node_set_enabled(&t->content_tree->node, true);
 				} else if (!has_fs && !server->overview_mode && t->scene_tree &&
 				           !t->minimized && !t->closing && !t->hidden_by_show_desktop &&
 				           !server->show_desktop_active && t->workspace == out->active_ws) {
@@ -22487,10 +22512,11 @@ static void output_frame(struct wl_listener *listener, void *data) {
 	if (send_occluded) {
 		struct wm_toplevel *ot;
 		wl_list_for_each(ot, &server->toplevels, link) {
+			bool ot_hidden = (!ot->scene_tree || !ot->scene_tree->node.enabled);
 			if (!ot->minimized && !ot->closing && ot->xdg_toplevel && ot->xdg_toplevel->base &&
 			    ot->xdg_toplevel->base->surface && ot->xdg_toplevel->base->surface->mapped &&
 			    output_for_toplevel(ot) == output &&
-			    (ot->workspace != output->active_ws || (fs_out && !ot->is_fullscreen))) {
+			    (ot->workspace != output->active_ws || (fs_out && !ot->is_fullscreen && ot_hidden))) {
 				wlr_xdg_surface_for_each_surface(ot->xdg_toplevel->base, send_offws_frame_done_iter, &now);
 			}
 		}
@@ -23395,6 +23421,8 @@ static void xdg_toplevel_map(struct wl_listener *listener, void *data) {
 			if (fs_box.width > 0 && fs_box.height > 0) {
 				toplevel->is_fullscreen = true;
 				toplevel->maximized = true;
+				toplevel->last_cfg_w = 0;
+				toplevel->last_cfg_h = 0;
 				wlr_xdg_toplevel_set_tiled(toplevel->xdg_toplevel, 0);
 				wlr_xdg_toplevel_set_fullscreen(toplevel->xdg_toplevel, true);
 				wlr_scene_subsurface_tree_set_clip(&toplevel->content_tree->node, NULL);
@@ -23416,7 +23444,9 @@ static void xdg_toplevel_map(struct wl_listener *listener, void *data) {
 				update_toplevel_decorations(toplevel);
 				apply_toplevel_opacity(toplevel);
 				layout_tiling(server, NULL);
+				focus_toplevel_ex(toplevel, false);
 				sync_fullscreen_bar_nodes(server);
+				wlr_output_schedule_frame(fs_out->wlr_output);
 				wl_display_flush_clients(server->wl_display);
 			}
 		}
@@ -23809,6 +23839,8 @@ static void xdg_toplevel_request_fullscreen(
 		}
 		toplevel->is_fullscreen = true;
 		toplevel->maximized = true;
+		toplevel->last_cfg_w = 0;
+		toplevel->last_cfg_h = 0;
 		wlr_xdg_toplevel_set_tiled(toplevel->xdg_toplevel, 0);
 		wlr_xdg_toplevel_set_fullscreen(toplevel->xdg_toplevel, true);
 		wlr_scene_subsurface_tree_set_clip(&toplevel->content_tree->node, NULL);
@@ -23830,7 +23862,9 @@ static void xdg_toplevel_request_fullscreen(
 		update_toplevel_decorations(toplevel);
 		apply_toplevel_opacity(toplevel);
 		layout_tiling(server, NULL);
+		focus_toplevel_ex(toplevel, false);
 		sync_fullscreen_bar_nodes(server);
+		wlr_output_schedule_frame(out->wlr_output);
 		wl_display_flush_clients(server->wl_display);
 	} else {
 		toplevel->is_fullscreen = false;
