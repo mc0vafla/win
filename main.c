@@ -5347,7 +5347,7 @@ static int anim_timer_cb(void *data) {
 				wl_list_for_each(st, &server->tile_order, tile_link) {
 					if (st->minimized || st->closing || st->force_floating || st->is_fullscreen || st->maximized || output_for_toplevel(st) != out || st->workspace != out->active_ws) continue;
 					if (st == server->grabbed_toplevel && server->cursor_mode == CURSOR_MOVE) continue;
-					if (st->animating_pos && !st->ws_y_anim) {
+					if (st->animating_pos && !st->ws_y_anim && !st->cross_output_anim) {
 						st->anim_x += scroll_delta;
 					}
 				}
