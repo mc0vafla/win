@@ -11754,15 +11754,32 @@ static struct wm_toplevel *find_prev_in_strip(struct wm_toplevel *t) {
 }
 
 static void close_toplevel_animated(struct wm_toplevel *t) {
-	if (!t) return;
+	if (!t || t->closing) return;
 	struct wm_server *server = t->server;
-	struct wm_toplevel *prev_t = t->closing ? NULL : find_prev_in_strip(t);
+	struct wm_toplevel *prev_t = find_prev_in_strip(t);
 	t->closing = true;
 	t->hiding_after_anim = true;
-	t->animating_alpha = false;
-	t->animating_pos = false;
-	t->anim_alpha = 0.0;
-	if (t->scene_tree) wlr_scene_node_set_enabled(&t->scene_tree->node, false);
+	if (t->anim_alpha <= 0.01) t->anim_alpha = 1.0;
+	t->target_alpha = 0.0;
+	t->vel_alpha = 0.0;
+	t->animating_alpha = true;
+	if (!t->is_fullscreen && !t->maximized && !server->overview_mode && t->scene_tree) {
+		if (!t->animating_pos) {
+			t->anim_x = t->scene_tree->node.x;
+			t->anim_y = t->scene_tree->node.y;
+			t->vel_x = 0.0;
+			t->vel_y = 0.0;
+		}
+		t->target_x = t->anim_x;
+		t->target_y = t->anim_y + 12.0;
+		t->pos_anim_spec = (struct wm_anim_spec){
+			.kind = ANIM_SPRING, .damping_ratio = 1.0, .stiffness = 2800.0, .epsilon = 0.01
+		};
+		t->ws_y_anim = false;
+		t->animating_pos = true;
+	} else {
+		t->animating_pos = false;
+	}
 	if (prev_t) {
 		focus_toplevel(prev_t);
 	} else {
@@ -11772,7 +11789,14 @@ static void close_toplevel_animated(struct wm_toplevel *t) {
 	layout_tiling(server, prev_t);
 	if (server->overview_mode) layout_overview(server);
 	sync_pointer_to_focused(server, prev_t ? prev_t : focused_wm_toplevel(server));
-	if (t->xdg_toplevel) wlr_xdg_toplevel_send_close(t->xdg_toplevel);
+	if (!t->scene_tree || !t->scene_tree->node.enabled) {
+		t->animating_alpha = false;
+		t->animating_pos = false;
+		t->anim_alpha = 0.0;
+		if (t->xdg_toplevel) wlr_xdg_toplevel_send_close(t->xdg_toplevel);
+	} else {
+		start_anim_loop(server);
+	}
 	wl_display_flush_clients(server->wl_display);
 }
 
@@ -23676,10 +23700,11 @@ static void xdg_toplevel_map(struct wl_listener *listener, void *data) {
 	toplevel->target_y = start_y;
 	toplevel->pos_anim_spec = server->cfg.anims.window_open;
 	toplevel->animating_pos = true;
-	toplevel->anim_alpha = 1.0;
+	toplevel->anim_alpha = 0.0;
 	toplevel->target_alpha = 1.0;
 	toplevel->vel_alpha = 0.0;
-	toplevel->animating_alpha = false;
+	toplevel->animating_alpha = true;
+	apply_toplevel_opacity(toplevel);
 
 	if (server->overview_mode) {
 		if (toplevel_is_tiled(toplevel) && !toplevel->force_floating && !toplevel->is_fullscreen && !toplevel->maximized) {
