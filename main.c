@@ -9185,17 +9185,36 @@ static void render_desktop_rename_ui(struct wm_server *server) {
 		snprintf(txt, sizeof(txt), "%s_", server->desktop_rename_buf);
 	}
 #ifdef HAVE_PANGO
+	int text_max_w = w - 16;
+	if (text_max_w < 24) text_max_w = 24;
+	int tw = 0, th = 0;
+	cairo_surface_t *msurf = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, 1, 1);
+	cairo_t *mcr = cairo_create(msurf);
+	PangoLayout *mlayout = pango_cairo_create_layout(mcr);
+	PangoFontDescription *desc = wm_pango_font_px(16.5, false);
+	pango_layout_set_font_description(mlayout, desc);
+	pango_layout_set_width(mlayout, text_max_w * PANGO_SCALE);
+	pango_layout_set_wrap(mlayout, PANGO_WRAP_WORD_CHAR);
+	pango_layout_set_text(mlayout, txt, -1);
+	pango_layout_get_pixel_size(mlayout, &tw, &th);
+	g_object_unref(mlayout);
+	cairo_destroy(mcr);
+	cairo_surface_destroy(msurf);
+	int box_h = th + 12;
+	if (box_h < h) box_h = h;
+	if (box_h > 320) box_h = 320;
 	int stride_dr = cairo_format_stride_for_width(CAIRO_FORMAT_ARGB32, w);
-	uint8_t *raw_dr = (stride_dr > 0 && h > 0) ? calloc((size_t)h, (size_t)stride_dr) : NULL;
+	uint8_t *raw_dr = (stride_dr > 0 && box_h > 0) ? calloc((size_t)box_h, (size_t)stride_dr) : NULL;
 	if (raw_dr) {
-	cairo_surface_t *surf = cairo_image_surface_create_for_data(raw_dr, CAIRO_FORMAT_ARGB32, w, h, stride_dr);
+	cairo_surface_t *surf = cairo_image_surface_create_for_data(raw_dr, CAIRO_FORMAT_ARGB32, w, box_h, stride_dr);
 	cairo_t *cr = cairo_create(surf);
 	double r_dr = server->cfg.corner_radius > 0 ? (double)server->cfg.corner_radius : 8.0;
 	if (r_dr > 10.0) r_dr = 10.0;
+	if (r_dr > box_h * 0.5) r_dr = box_h * 0.5;
 	cairo_new_sub_path(cr);
 	cairo_arc(cr, w - r_dr - 0.5, r_dr + 0.5, r_dr, -M_PI / 2.0, 0.0);
-	cairo_arc(cr, w - r_dr - 0.5, h - r_dr - 0.5, r_dr, 0.0, M_PI / 2.0);
-	cairo_arc(cr, r_dr + 0.5, h - r_dr - 0.5, r_dr, M_PI / 2.0, M_PI);
+	cairo_arc(cr, w - r_dr - 0.5, box_h - r_dr - 0.5, r_dr, 0.0, M_PI / 2.0);
+	cairo_arc(cr, r_dr + 0.5, box_h - r_dr - 0.5, r_dr, M_PI / 2.0, M_PI);
 	cairo_arc(cr, r_dr + 0.5, r_dr + 0.5, r_dr, M_PI, 3.0 * M_PI / 2.0);
 	cairo_close_path(cr);
 	cairo_set_source_rgba(cr, server->cfg.canvas_color[0], server->cfg.canvas_color[1], server->cfg.canvas_color[2], 0.96);
@@ -9204,28 +9223,30 @@ static void render_desktop_rename_ui(struct wm_server *server) {
 	cairo_set_line_width(cr, 1.0);
 	cairo_stroke(cr);
 	PangoLayout *layout = pango_cairo_create_layout(cr);
-	PangoFontDescription *desc = wm_pango_font_px(16.5, false);
 	pango_layout_set_font_description(layout, desc);
+	pango_layout_set_width(layout, text_max_w * PANGO_SCALE);
+	pango_layout_set_wrap(layout, PANGO_WRAP_WORD_CHAR);
 	pango_layout_set_text(layout, txt, -1);
 	if (server->desktop_rename_sel_all && txt[0]) {
-		int tw = 0, th = 0;
-		pango_layout_get_pixel_size(layout, &tw, &th);
-		if (tw > w - 16) tw = w - 16;
+		int sw = tw;
+		if (sw > text_max_w) sw = text_max_w;
+		int sh = th;
+		if (sh > box_h - 10) sh = box_h - 10;
 		cairo_set_source_rgba(cr, server->cfg.accent_color[0], server->cfg.accent_color[1], server->cfg.accent_color[2], 0.28);
-		cairo_rectangle(cr, 7, 5, tw + 2, h - 10);
+		cairo_rectangle(cr, 7, 5, sw + 2, sh + 2);
 		cairo_fill(cr);
 	}
 	cairo_set_source_rgba(cr, 0.96, 0.96, 0.98, 1.0);
 	cairo_move_to(cr, 8, 6);
 	pango_cairo_show_layout(cr, layout);
-	pango_font_description_free(desc);
 	g_object_unref(layout);
 	cairo_surface_flush(surf);
 	cairo_destroy(cr);
 	cairo_surface_destroy(surf);
-	struct wm_raw_pixels rp_dr = { raw_dr, w, h, (size_t)stride_dr };
+	struct wm_raw_pixels rp_dr = { raw_dr, w, box_h, (size_t)stride_dr };
 	buf = wrap_raw_pixels(&rp_dr);
 	}
+	pango_font_description_free(desc);
 #else
 	size_t stride = (size_t)w * 4;
 	uint8_t *raw = calloc((size_t)h, stride);
@@ -21857,11 +21878,13 @@ static bool process_desktop_rename_key(struct wm_server *server, struct wm_keybo
 		render_desktop_rename_ui(server);
 		return false;
 	}
-	if (sym == XKB_KEY_BackSpace || keycode == KEY_BACKSPACE + 8) {
+	bool is_ctrl_w = ((modifiers & WLR_MODIFIER_CTRL) &&
+	                  (sym == XKB_KEY_w || sym == XKB_KEY_W || keycode == KEY_W + 8));
+	if (is_ctrl_w || sym == XKB_KEY_BackSpace || keycode == KEY_BACKSPACE + 8) {
 		if (server->desktop_rename_sel_all) {
 			server->desktop_rename_buf[0] = '\0';
 			server->desktop_rename_sel_all = false;
-		} else if (modifiers & WLR_MODIFIER_CTRL) {
+		} else if (is_ctrl_w || (modifiers & WLR_MODIFIER_CTRL)) {
 			size_t rlen = strlen(server->desktop_rename_buf);
 			while (rlen > 0 && (isspace((unsigned char)server->desktop_rename_buf[rlen - 1]) ||
 			                    server->desktop_rename_buf[rlen - 1] == '.' ||
