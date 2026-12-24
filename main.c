@@ -511,13 +511,30 @@ struct wm_server {
 	bool desktop_menu_enabled[8];
 	int desktop_menu_actions[8];
 	struct wlr_scene_tree *desktop_menu_tree;
+	bool desktop_menu_closing;
+	double desktop_menu_anim_y, desktop_menu_target_y, desktop_menu_vel_y;
+	bool desktop_menu_animating;
+	double desktop_menu_alpha, desktop_menu_vel_alpha;
+	bool desktop_menu_animating_alpha;
 	bool desktop_rename_active;
 	bool desktop_rename_sel_all;
 	int desktop_rename_idx;
 	char desktop_rename_buf[256];
 	int desktop_rename_pos;
 	int desktop_rename_x, desktop_rename_y, desktop_rename_w, desktop_rename_h;
+	struct {
+		struct wlr_scene_tree *tree;
+		double x, y, target_y, vy;
+		double alpha, va;
+		bool anim_y, anim_a;
+	} close_ghosts[8];
+	int close_ghost_count;
 	struct wlr_scene_tree *desktop_rename_tree;
+	bool desktop_rename_closing;
+	double desktop_rename_anim_y, desktop_rename_target_y, desktop_rename_vel_y;
+	bool desktop_rename_animating;
+	double desktop_rename_alpha, desktop_rename_vel_alpha;
+	bool desktop_rename_animating_alpha;
 	struct wlr_scene_rect *ss_dim[4];
 	struct wlr_scene_rect *ss_bdr[4];
 	bool ov_animating_scale;
@@ -6182,6 +6199,84 @@ static int anim_timer_cb(void *data) {
 		}
 	}
 
+	if ((server->desktop_menu_active || server->desktop_menu_closing) && server->desktop_menu_tree && (server->desktop_menu_animating || server->desktop_menu_animating_alpha)) {
+		if (server->desktop_menu_animating) {
+			server->desktop_menu_animating = step_spring(&server->desktop_menu_anim_y, server->desktop_menu_target_y, &server->desktop_menu_vel_y, &ui_spec, dt);
+			wlr_scene_node_set_position(&server->desktop_menu_tree->node, server->desktop_menu_x, (int)llround(server->desktop_menu_anim_y));
+			if (server->desktop_menu_animating) any_active = true;
+		}
+		if (server->desktop_menu_animating_alpha) {
+			double dm_ta = server->desktop_menu_closing ? 0.0 : 1.0;
+			server->desktop_menu_animating_alpha = step_spring(&server->desktop_menu_alpha, dm_ta, &server->desktop_menu_vel_alpha, &ui_spec, dt);
+			float a = (float)server->desktop_menu_alpha;
+			if (a < 0.0f) a = 0.0f;
+			if (a > 1.0f) a = 1.0f;
+			wlr_scene_node_for_each_buffer(&server->desktop_menu_tree->node, opacity_iter, &a);
+			if (server->desktop_menu_animating_alpha) {
+				any_active = true;
+			} else if (server->desktop_menu_closing) {
+				server->desktop_menu_closing = false;
+				server->desktop_menu_active = false;
+				if (server->desktop_menu_tree) {
+					wlr_scene_node_destroy(&server->desktop_menu_tree->node);
+					server->desktop_menu_tree = NULL;
+				}
+			}
+		}
+	}
+
+	if ((server->desktop_rename_active || server->desktop_rename_closing) && server->desktop_rename_tree && (server->desktop_rename_animating || server->desktop_rename_animating_alpha)) {
+		if (server->desktop_rename_animating) {
+			server->desktop_rename_animating = step_spring(&server->desktop_rename_anim_y, server->desktop_rename_target_y, &server->desktop_rename_vel_y, &ui_spec, dt);
+			wlr_scene_node_set_position(&server->desktop_rename_tree->node, server->desktop_rename_x, (int)llround(server->desktop_rename_anim_y));
+			if (server->desktop_rename_animating) any_active = true;
+		}
+		if (server->desktop_rename_animating_alpha) {
+			double dr_ta = server->desktop_rename_closing ? 0.0 : 1.0;
+			server->desktop_rename_animating_alpha = step_spring(&server->desktop_rename_alpha, dr_ta, &server->desktop_rename_vel_alpha, &ui_spec, dt);
+			float a = (float)server->desktop_rename_alpha;
+			if (a < 0.0f) a = 0.0f;
+			if (a > 1.0f) a = 1.0f;
+			wlr_scene_node_for_each_buffer(&server->desktop_rename_tree->node, opacity_iter, &a);
+			if (server->desktop_rename_animating_alpha) {
+				any_active = true;
+			} else if (server->desktop_rename_closing) {
+				server->desktop_rename_closing = false;
+				server->desktop_rename_active = false;
+				if (server->desktop_rename_tree) {
+					wlr_scene_node_destroy(&server->desktop_rename_tree->node);
+					server->desktop_rename_tree = NULL;
+				}
+			}
+		}
+	}
+
+	if (server->close_ghost_count > 0) {
+		for (int gi = 0; gi < server->close_ghost_count; ) {
+			if (server->close_ghosts[gi].anim_y) {
+				server->close_ghosts[gi].anim_y = step_spring(&server->close_ghosts[gi].y, server->close_ghosts[gi].target_y, &server->close_ghosts[gi].vy, &ui_spec, dt);
+			}
+			if (server->close_ghosts[gi].anim_a) {
+				server->close_ghosts[gi].anim_a = step_spring(&server->close_ghosts[gi].alpha, 0.0, &server->close_ghosts[gi].va, &ui_spec, dt);
+			}
+			if (server->close_ghosts[gi].tree) {
+				wlr_scene_node_set_position(&server->close_ghosts[gi].tree->node, (int)llround(server->close_ghosts[gi].x), (int)llround(server->close_ghosts[gi].y));
+				float a = (float)server->close_ghosts[gi].alpha;
+				if (a < 0.0f) a = 0.0f;
+				if (a > 1.0f) a = 1.0f;
+				wlr_scene_node_for_each_buffer(&server->close_ghosts[gi].tree->node, opacity_iter, &a);
+			}
+			if (server->close_ghosts[gi].anim_y || server->close_ghosts[gi].anim_a) {
+				any_active = true;
+				gi++;
+			} else {
+				if (server->close_ghosts[gi].tree) wlr_scene_node_destroy(&server->close_ghosts[gi].tree->node);
+				for (int gj = gi + 1; gj < server->close_ghost_count; gj++) server->close_ghosts[gj - 1] = server->close_ghosts[gj];
+				server->close_ghost_count--;
+			}
+		}
+	}
+
 	if (any_active) {
 		wl_list_for_each(out, &server->outputs, link) {
 			wlr_output_schedule_frame(out->wlr_output);
@@ -9509,11 +9604,17 @@ static void desktop_delete_selected(struct wm_server *server) {
 }
 
 static void hide_desktop_menu(struct wm_server *server) {
+	if (!server->desktop_menu_active && !server->desktop_menu_closing) return;
 	server->desktop_menu_active = false;
 	server->desktop_menu_sel = -1;
-	if (server->desktop_menu_tree) {
-		wlr_scene_node_destroy(&server->desktop_menu_tree->node);
-		server->desktop_menu_tree = NULL;
+	if (server->desktop_menu_tree && !server->desktop_menu_closing) {
+		server->desktop_menu_closing = true;
+		server->desktop_menu_target_y = server->desktop_menu_anim_y - 10.0;
+		server->desktop_menu_vel_y = 0.0;
+		server->desktop_menu_animating = true;
+		server->desktop_menu_vel_alpha = 0.0;
+		server->desktop_menu_animating_alpha = true;
+		start_anim_loop(server);
 	}
 }
 
@@ -9530,7 +9631,7 @@ static void render_desktop_menu_ui(struct wm_server *server) {
 	server->desktop_menu_w = w;
 	server->desktop_menu_h = h;
 	server->desktop_menu_tree = wlr_scene_tree_create(&server->scene->tree);
-	wlr_scene_node_set_position(&server->desktop_menu_tree->node, server->desktop_menu_x, server->desktop_menu_y);
+	wlr_scene_node_set_position(&server->desktop_menu_tree->node, server->desktop_menu_x, (int)llround(server->desktop_menu_anim_y));
 	wlr_scene_node_raise_to_top(&server->desktop_menu_tree->node);
 
 	struct wlr_buffer *buf = NULL;
@@ -9601,6 +9702,10 @@ static void render_desktop_menu_ui(struct wm_server *server) {
 	if (buf) {
 		wlr_scene_buffer_create(server->desktop_menu_tree, buf);
 		wlr_buffer_drop(buf);
+		float a = (float)server->desktop_menu_alpha;
+		if (a < 0.0f) a = 0.0f;
+		if (a > 1.0f) a = 1.0f;
+		if (server->desktop_menu_animating_alpha) wlr_scene_node_for_each_buffer(&server->desktop_menu_tree->node, opacity_iter, &a);
 	}
 }
 
@@ -9674,19 +9779,34 @@ static void show_desktop_menu(struct wm_server *server, int mx, int my, bool on_
 	}
 	server->desktop_menu_x = mx;
 	server->desktop_menu_y = my;
+	server->desktop_menu_closing = false;
+	server->desktop_menu_anim_y = (double)my - 10.0;
+	server->desktop_menu_target_y = (double)my;
+	server->desktop_menu_vel_y = 0.0;
+	server->desktop_menu_animating = true;
+	server->desktop_menu_alpha = 0.0;
+	server->desktop_menu_vel_alpha = 0.0;
+	server->desktop_menu_animating_alpha = true;
 	render_desktop_menu_ui(server);
+	start_anim_loop(server);
 }
 
 static void hide_desktop_rename(struct wm_server *server) {
+	if (!server->desktop_rename_active && !server->desktop_rename_closing) return;
 	server->desktop_rename_active = false;
 	server->desktop_rename_sel_all = false;
 	server->desktop_rename_idx = -1;
 	server->desktop_rename_pos = 0;
 	server->ln_repeat_kb = NULL;
 	if (server->ln_repeat_timer) wl_event_source_timer_update(server->ln_repeat_timer, 0);
-	if (server->desktop_rename_tree) {
-		wlr_scene_node_destroy(&server->desktop_rename_tree->node);
-		server->desktop_rename_tree = NULL;
+	if (server->desktop_rename_tree && !server->desktop_rename_closing) {
+		server->desktop_rename_closing = true;
+		server->desktop_rename_target_y = server->desktop_rename_anim_y - 10.0;
+		server->desktop_rename_vel_y = 0.0;
+		server->desktop_rename_animating = true;
+		server->desktop_rename_vel_alpha = 0.0;
+		server->desktop_rename_animating_alpha = true;
+		start_anim_loop(server);
 	}
 }
 
@@ -9699,7 +9819,7 @@ static void render_desktop_rename_ui(struct wm_server *server) {
 	int w = server->desktop_rename_w;
 	int h = server->desktop_rename_h;
 	server->desktop_rename_tree = wlr_scene_tree_create(&server->scene->tree);
-	wlr_scene_node_set_position(&server->desktop_rename_tree->node, server->desktop_rename_x, server->desktop_rename_y);
+	wlr_scene_node_set_position(&server->desktop_rename_tree->node, server->desktop_rename_x, (int)llround(server->desktop_rename_anim_y));
 	wlr_scene_node_raise_to_top(&server->desktop_rename_tree->node);
 
 	struct wlr_buffer *buf = NULL;
@@ -9809,6 +9929,10 @@ static void render_desktop_rename_ui(struct wm_server *server) {
 	if (buf) {
 		wlr_scene_buffer_create(server->desktop_rename_tree, buf);
 		wlr_buffer_drop(buf);
+		float a = (float)server->desktop_rename_alpha;
+		if (a < 0.0f) a = 0.0f;
+		if (a > 1.0f) a = 1.0f;
+		if (server->desktop_rename_animating_alpha) wlr_scene_node_for_each_buffer(&server->desktop_rename_tree->node, opacity_iter, &a);
 	}
 }
 
@@ -9846,7 +9970,16 @@ static void desktop_start_rename(struct wm_server *server, int idx) {
 	server->desktop_rename_h = h;
 	server->desktop_rename_x = x;
 	server->desktop_rename_y = y;
+	server->desktop_rename_closing = false;
+	server->desktop_rename_anim_y = (double)y - 10.0;
+	server->desktop_rename_target_y = (double)y;
+	server->desktop_rename_vel_y = 0.0;
+	server->desktop_rename_animating = true;
+	server->desktop_rename_alpha = 0.0;
+	server->desktop_rename_vel_alpha = 0.0;
+	server->desktop_rename_animating_alpha = true;
 	render_desktop_rename_ui(server);
+	start_anim_loop(server);
 }
 
 static bool desktop_grid_cell_occupied(struct wm_server *server, struct wm_output *out, int ws, int ignore_idx, int x, int y) {
@@ -11797,16 +11930,27 @@ static void focus_toplevel_ex(struct wm_toplevel *toplevel, bool scroll_tiling) 
 	if (toplevel->minimized) {
 		toplevel->minimized = false;
 		toplevel->hiding_after_anim = false;
-		toplevel->anim_alpha = 1.0;
+		toplevel->anim_alpha = 0.0;
 		toplevel->target_alpha = 1.0;
 		toplevel->vel_alpha = 0.0;
-		toplevel->animating_alpha = false;
+		toplevel->animating_alpha = true;
 		apply_toplevel_opacity(toplevel);
 		if (toplevel_is_tiled(toplevel) && !server->overview_mode) {
 			layout_tiling(server, scroll_tiling ? toplevel : NULL);
-		} else {
+		} else if (toplevel->scene_tree) {
+			double dst_x = (double)toplevel->scene_tree->node.x;
+			double dst_y = (double)toplevel->scene_tree->node.y;
+			toplevel->anim_x = dst_x;
+			toplevel->target_x = dst_x;
+			toplevel->vel_x = 0.0;
+			toplevel->anim_y = dst_y - 24.0;
+			toplevel->target_y = dst_y;
+			toplevel->vel_y = 0.0;
+			toplevel->animating_pos = true;
+			wlr_scene_node_set_position(&toplevel->scene_tree->node, (int)llround(toplevel->anim_x), (int)llround(toplevel->anim_y));
 			wlr_scene_node_set_enabled(&toplevel->scene_tree->node, true);
 		}
+		start_anim_loop(server);
 		tray_redraw_bars(server);
 	}
 
@@ -12037,10 +12181,21 @@ static void minimize_toplevel(struct wm_toplevel *toplevel) {
 	struct wm_toplevel *next = find_last_focused_on_active_ws(server, out, toplevel);
 	toplevel->minimized = true;
 	toplevel->hiding_after_anim = true;
-	toplevel->animating_pos = false;
-	toplevel->animating_alpha = false;
-	toplevel->anim_alpha = 1.0;
-	if (toplevel->scene_tree) wlr_scene_node_set_enabled(&toplevel->scene_tree->node, false);
+	if (toplevel->scene_tree) {
+		double cx = (double)toplevel->scene_tree->node.x;
+		double cy = (double)toplevel->scene_tree->node.y;
+		toplevel->anim_x = cx;
+		toplevel->target_x = cx;
+		toplevel->vel_x = 0.0;
+		toplevel->anim_y = cy;
+		toplevel->target_y = cy - 26.0;
+		toplevel->vel_y = 0.0;
+		toplevel->animating_pos = true;
+		toplevel->target_alpha = 0.0;
+		toplevel->vel_alpha = 0.0;
+		toplevel->animating_alpha = true;
+		start_anim_loop(server);
+	}
 	set_toplevel_deco_active(toplevel, false);
 
 	if (was_focused) {
@@ -14567,16 +14722,21 @@ static void process_cursor_motion(struct wm_server *server, uint32_t time) {
 	if (server->min_active && server->min_tree) {
 		int mx = (int)llround(server->cursor->x);
 		int my = (int)llround(server->cursor->y);
+		int nh = -1;
 		if (mx >= server->min_x && mx < server->min_x + server->min_w &&
 		    my >= server->min_y && my < server->min_y + server->min_h) {
-			int row = (my - (server->min_y + 42)) / 34;
-			struct wm_toplevel *items[16];
-			int cnt = collect_minimized_toplevels(server, items, 16);
-			int show_cnt = cnt > 8 ? 8 : cnt;
-			if (row >= 0 && row < show_cnt && row != server->min_sel) {
-				server->min_sel = row;
-				render_minimized_menu_ui(server);
+			int ry = my - (server->min_y + 42);
+			if (ry >= 0) {
+				int row = ry / 34;
+				struct wm_toplevel *items[16];
+				int cnt = collect_minimized_toplevels(server, items, 16);
+				int show_cnt = cnt > 8 ? 8 : cnt;
+				if (row >= 0 && row < show_cnt) nh = row;
 			}
+		}
+		if (nh != server->min_sel) {
+			server->min_sel = nh;
+			render_minimized_menu_ui(server);
 		}
 		wlr_cursor_set_xcursor(server->cursor, server->cursor_mgr, "default");
 		return;
@@ -18515,8 +18675,8 @@ static void render_minimized_menu_ui(struct wm_server *server) {
 	struct wm_toplevel *items[16];
 	int cnt = collect_minimized_toplevels(server, items, 16);
 	int show_cnt = cnt > 8 ? 8 : cnt;
-	if (server->min_sel >= show_cnt) server->min_sel = show_cnt > 0 ? show_cnt - 1 : 0;
-	if (server->min_sel < 0) server->min_sel = 0;
+	if (server->min_sel >= show_cnt) server->min_sel = -1;
+	if (server->min_sel < -1) server->min_sel = -1;
 
 	int w = 380;
 	int row_h = 34;
@@ -18531,17 +18691,19 @@ static void render_minimized_menu_ui(struct wm_server *server) {
 	uint32_t *px = (uint32_t *)raw;
 
 	draw_rounded_panel_bg(px, w, h, server->cfg.canvas_color, server->cfg.accent_color, server->cfg.corner_radius);
-	uint32_t hl_col = ((uint32_t)0xF5u << 24) |
-		((uint32_t)llround((server->cfg.canvas_color[0]*0.45f + server->cfg.accent_color[0]*0.55f) * 245.0f) << 16) |
-		((uint32_t)llround((server->cfg.canvas_color[1]*0.45f + server->cfg.accent_color[1]*0.55f) * 245.0f) << 8) |
-		(uint32_t)llround((server->cfg.canvas_color[2]*0.45f + server->cfg.accent_color[2]*0.55f) * 245.0f);
+	ui_blend_hline(px, w, h, 14, 34, w - 28, 0x18FFFFFF);
 
 	for (int i = 0; i < show_cnt; i++) {
 		int ry = 42 + i * row_h;
+		uint32_t btn_bg = 0xFF282522;
+		uint32_t btn_bdr = 0x12FFFFFF;
 		if (i == server->min_sel) {
-			ui_fill_rounded_rect(px, w, h, 12, ry, w - 24, row_h - 4, 6, hl_col);
-			ui_stroke_rounded_rect(px, w, h, 12, ry, w - 24, row_h - 4, 6, 0x44FFFFFF);
+			int r0 = ((btn_bg >> 16) & 0xFF) + 20, g0 = ((btn_bg >> 8) & 0xFF) + 20, b0 = (btn_bg & 0xFF) + 20;
+			btn_bg = (0xF5u << 24) | ((uint32_t)(r0 > 255 ? 255 : r0) << 16) | ((uint32_t)(g0 > 255 ? 255 : g0) << 8) | (uint32_t)(b0 > 255 ? 255 : b0);
+			btn_bdr = 0x36FFFFFF;
 		}
+		ui_fill_rounded_rect(px, w, h, 12, ry, w - 24, row_h - 4, 7, btn_bg);
+		ui_stroke_rounded_rect(px, w, h, 12, ry, w - 24, row_h - 4, 7, btn_bdr);
 		struct wm_toplevel *t = items[i];
 		if (!t->icon_buf && !t->icon_searched && t->xdg_toplevel && t->xdg_toplevel->app_id) {
 			t->icon_buf = load_app_icon_buffer(t->xdg_toplevel->app_id);
@@ -18664,7 +18826,7 @@ static void toggle_minimized_menu(struct wm_server *server) {
 		hide_calendar_panel(server);
 		hide_control_center(server);
 		hide_power_menu(server);
-		server->min_sel = 0;
+		server->min_sel = -1;
 		render_minimized_menu_ui(server);
 	}
 }
@@ -23525,13 +23687,13 @@ static void keyboard_handle_key(struct wl_listener *listener, void *data) {
 		} else if (sym == XKB_KEY_Up || sym == XKB_KEY_k ||
 		           sym == XKB_KEY_ISO_Left_Tab || ((modifiers & WLR_MODIFIER_SHIFT) && sym == XKB_KEY_Tab)) {
 			if (show_cnt > 0) {
-				server->min_sel = (server->min_sel + show_cnt - 1) % show_cnt;
+				server->min_sel = (server->min_sel < 0) ? (show_cnt - 1) : ((server->min_sel + show_cnt - 1) % show_cnt);
 				render_minimized_menu_ui(server);
 			}
 			goto swallow_key;
 		} else if (sym == XKB_KEY_Down || sym == XKB_KEY_j || sym == XKB_KEY_Tab) {
 			if (show_cnt > 0) {
-				server->min_sel = (server->min_sel + 1) % show_cnt;
+				server->min_sel = (server->min_sel < 0) ? 0 : ((server->min_sel + 1) % show_cnt);
 				render_minimized_menu_ui(server);
 			}
 			goto swallow_key;
@@ -24891,6 +25053,66 @@ static void xdg_toplevel_map(struct wl_listener *listener, void *data) {
 	dump_windows_state(server);
 }
 
+struct wm_ghost_ctx {
+	struct wlr_scene_tree *ghost;
+	int base_x, base_y;
+	int count;
+};
+
+static void ghost_clone_buffer_iter(struct wlr_scene_buffer *sb, int sx, int sy, void *data) {
+	struct wm_ghost_ctx *ctx = data;
+	if (!sb || !sb->buffer) return;
+	struct wlr_scene_buffer *nb = wlr_scene_buffer_create(ctx->ghost, sb->buffer);
+	if (!nb) return;
+	wlr_scene_node_set_position(&nb->node, sx - ctx->base_x, sy - ctx->base_y);
+	if (sb->src_box.width > 0.0 && sb->src_box.height > 0.0) {
+		wlr_scene_buffer_set_source_box(nb, &sb->src_box);
+	}
+	if (sb->dst_width > 0 && sb->dst_height > 0) {
+		wlr_scene_buffer_set_dest_size(nb, sb->dst_width, sb->dst_height);
+	}
+	wlr_scene_buffer_set_transform(nb, sb->transform);
+	wlr_scene_buffer_set_opacity(nb, sb->opacity);
+	ctx->count++;
+}
+
+static void spawn_close_ghost(struct wm_server *server, struct wm_toplevel *toplevel) {
+	if (!server || !toplevel || !toplevel->scene_tree || !toplevel->scene_tree->node.enabled) return;
+	if (toplevel->minimized || toplevel->hidden_by_show_desktop) return;
+	if (toplevel->closing && !toplevel->animating_alpha && toplevel->anim_alpha <= 0.05) return;
+	int bx = 0, by = 0;
+	wlr_scene_node_coords(&toplevel->scene_tree->node, &bx, &by);
+	double start_a = toplevel->anim_alpha;
+	if (start_a <= 0.05) start_a = 1.0;
+	if (start_a > 1.0) start_a = 1.0;
+	struct wlr_scene_tree *ghost = wlr_scene_tree_create(&server->scene->tree);
+	if (!ghost) return;
+	wlr_scene_node_set_position(&ghost->node, bx, by);
+	struct wm_ghost_ctx ctx = { .ghost = ghost, .base_x = bx, .base_y = by, .count = 0 };
+	wlr_scene_node_for_each_buffer(&toplevel->scene_tree->node, ghost_clone_buffer_iter, &ctx);
+	if (ctx.count == 0) {
+		wlr_scene_node_destroy(&ghost->node);
+		return;
+	}
+	wlr_scene_node_place_above(&ghost->node, &toplevel->scene_tree->node);
+	if (server->close_ghost_count >= 8) {
+		if (server->close_ghosts[0].tree) wlr_scene_node_destroy(&server->close_ghosts[0].tree->node);
+		for (int gj = 1; gj < server->close_ghost_count; gj++) server->close_ghosts[gj - 1] = server->close_ghosts[gj];
+		server->close_ghost_count--;
+	}
+	int gi = server->close_ghost_count++;
+	server->close_ghosts[gi].tree = ghost;
+	server->close_ghosts[gi].x = (double)bx;
+	server->close_ghosts[gi].y = (double)by;
+	server->close_ghosts[gi].target_y = (double)by - 14.0;
+	server->close_ghosts[gi].vy = 0.0;
+	server->close_ghosts[gi].alpha = start_a;
+	server->close_ghosts[gi].va = 0.0;
+	server->close_ghosts[gi].anim_y = (!toplevel->is_fullscreen && !toplevel->maximized && !server->overview_mode);
+	server->close_ghosts[gi].anim_a = true;
+	start_anim_loop(server);
+}
+
 static void xdg_toplevel_unmap(struct wl_listener *listener, void *data) {
 	(void)data;
 	struct wm_toplevel *toplevel = wl_container_of(listener, toplevel, unmap);
@@ -24898,6 +25120,7 @@ static void xdg_toplevel_unmap(struct wl_listener *listener, void *data) {
 	toplevel->last_cfg_h = 0;
 	struct wm_server *server = toplevel->server;
 
+	spawn_close_ghost(server, toplevel);
 	toplevel->closing = true;
 	toplevel->hiding_after_anim = true;
 	toplevel->animating_alpha = false;
