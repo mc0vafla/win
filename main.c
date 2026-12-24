@@ -932,6 +932,7 @@ struct wm_toplevel {
 	int tile_slot_count;
 	double ov_win_scale;
 	bool ov_move_pending;
+	bool ov_move_fading;
 	struct wm_output *ov_move_target;
 	int workspace;
 	bool active;
@@ -5476,7 +5477,9 @@ static int anim_timer_cb(void *data) {
 	struct wm_toplevel *t;
 	wl_list_for_each(t, &server->toplevels, link) {
 		if (t->animating_alpha) {
-			struct wm_anim_spec fade_spec = { .stiffness = 1520.0, .damping_ratio = 0.92, .epsilon = 0.001 };
+			struct wm_anim_spec fade_spec = t->ov_move_fading
+				? (struct wm_anim_spec){ .stiffness = 6080.0, .damping_ratio = 0.92, .epsilon = 0.005 }
+				: (struct wm_anim_spec){ .stiffness = 1520.0, .damping_ratio = 0.92, .epsilon = 0.001 };
 			t->animating_alpha = step_spring(&t->anim_alpha, t->target_alpha, &t->vel_alpha, &fade_spec, dt);
 			apply_toplevel_opacity(t);
 			if (t->animating_alpha) {
@@ -5506,17 +5509,30 @@ static int anim_timer_cb(void *data) {
 						t->output = mv_target;
 						t->workspace = mv_target->active_ws;
 					}
+					struct wlr_box mv_geo = (t->xdg_toplevel && t->xdg_toplevel->base) ? t->xdg_toplevel->base->geometry : (struct wlr_box){0};
 					if (t->is_fullscreen) {
-						if (t->xdg_toplevel) wlr_xdg_toplevel_set_size(t->xdg_toplevel, mv_tb.width, mv_tb.height);
+						if (t->xdg_toplevel && (mv_geo.width != mv_tb.width || mv_geo.height != mv_tb.height)) {
+							t->last_cfg_w = mv_tb.width;
+							t->last_cfg_h = mv_tb.height;
+							wlr_xdg_toplevel_set_size(t->xdg_toplevel, mv_tb.width, mv_tb.height);
+						}
 					} else if (t->maximized) {
-						if (t->xdg_toplevel) wlr_xdg_toplevel_set_size(t->xdg_toplevel, mv_ob.width, mv_ob.height);
+						if (t->xdg_toplevel && (mv_geo.width != mv_ob.width || mv_geo.height != mv_ob.height)) {
+							t->last_cfg_w = mv_ob.width;
+							t->last_cfg_h = mv_ob.height;
+							wlr_xdg_toplevel_set_size(t->xdg_toplevel, mv_ob.width, mv_ob.height);
+						}
 					} else if (toplevel_is_tiled(t)) {
 						if (t->xdg_toplevel) {
 							wlr_xdg_toplevel_set_tiled(t->xdg_toplevel, WLR_EDGE_TOP | WLR_EDGE_BOTTOM | WLR_EDGE_LEFT | WLR_EDGE_RIGHT);
 							if (server->overview_mode) {
 								int tcw, tch;
 								get_tile_content_size(t, mv_target, &tcw, &tch);
-								wlr_xdg_toplevel_set_size(t->xdg_toplevel, tcw, tch);
+								if (mv_geo.width != tcw || mv_geo.height != tch) {
+									t->last_cfg_w = tcw;
+									t->last_cfg_h = tch;
+									wlr_xdg_toplevel_set_size(t->xdg_toplevel, tcw, tch);
+								}
 							}
 						}
 					} else {
@@ -5553,10 +5569,11 @@ static int anim_timer_cb(void *data) {
 					t->target_x = dst_x;
 					t->target_y = dst_y;
 					t->pos_anim_spec = (struct wm_anim_spec){
-						.kind = ANIM_SPRING, .damping_ratio = 0.92, .stiffness = 1520.0, .epsilon = 0.001
+						.kind = ANIM_SPRING, .damping_ratio = 0.92, .stiffness = 6080.0, .epsilon = 0.005
 					};
 					t->cross_output_anim = false;
 					t->ws_y_anim = false;
+					t->ov_move_fading = true;
 					t->animating_pos = true;
 					wlr_scene_node_set_position(&t->scene_tree->node, (int)llround(t->anim_x), (int)llround(t->anim_y));
 					t->anim_alpha = 0.0;
@@ -5568,7 +5585,11 @@ static int anim_timer_cb(void *data) {
 					wlr_seat_pointer_notify_frame(server->seat);
 					wl_display_flush_clients(server->wl_display);
 					any_active = true;
+				} else {
+					t->ov_move_fading = false;
 				}
+			} else if (t->ov_move_fading && t->target_alpha >= 0.999) {
+				t->ov_move_fading = false;
 			}
 		}
 		if (t->animating_pos) {
@@ -21389,8 +21410,9 @@ static void move_focused_to_monitor(struct wm_server *server, int dir) {
 	if (!target) return;
 	server->user_pointer_active = true;
 	if (server->overview_mode && t->scene_tree && t->scene_tree->node.enabled) {
-		struct wm_anim_spec ui_spec = { .kind = ANIM_SPRING, .damping_ratio = 0.92, .stiffness = 1520.0, .epsilon = 0.001 };
+		struct wm_anim_spec ui_spec = { .kind = ANIM_SPRING, .damping_ratio = 0.92, .stiffness = 6080.0, .epsilon = 0.005 };
 		t->ov_move_pending = true;
+		t->ov_move_fading = true;
 		t->ov_move_target = target;
 		if (!t->animating_pos) {
 			t->anim_x = t->scene_tree->node.x;
@@ -24251,7 +24273,7 @@ static void xdg_toplevel_commit(struct wl_listener *listener, void *data) {
 		wlr_scene_subsurface_tree_set_clip(&toplevel->content_tree->node, NULL);
 		apply_overview_scale(toplevel, sc);
 		apply_toplevel_opacity(toplevel);
-		if (size_changed && !(toplevel == server->grabbed_toplevel && server->cursor_mode == CURSOR_RESIZE)) layout_overview(server);
+		if (size_changed && !toplevel->ov_move_fading && !toplevel->ov_move_pending && !(toplevel == server->grabbed_toplevel && server->cursor_mode == CURSOR_RESIZE)) layout_overview(server);
 		return;
 	}
 
