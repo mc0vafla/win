@@ -8014,6 +8014,7 @@ static void toggle_show_desktop(struct wm_server *server) {
 	struct wm_anim_spec ui_spec = { .kind = ANIM_SPRING, .damping_ratio = 0.92, .stiffness = 1520.0, .epsilon = 0.001 };
 	if (!server->show_desktop_active) {
 		server->show_desktop_active = true;
+		clear_window_focus(server);
 		struct wm_toplevel *t;
 		wl_list_for_each(t, &server->toplevels, link) {
 			if (!t->minimized && !t->closing && t->scene_tree) {
@@ -8030,13 +8031,14 @@ static void toggle_show_desktop(struct wm_server *server) {
 						t->pre_tile_geo.y = t->scene_tree->node.y;
 						t->has_pre_tile_geo = true;
 					}
-					if (t->anim_alpha <= 0.01) t->anim_alpha = 1.0;
 					t->target_x = t->anim_x;
 					t->target_y = t->anim_y - 14.0;
 					t->pos_anim_spec = ui_spec;
 					t->ws_y_anim = false;
+					t->cross_output_anim = false;
 					t->hiding_after_anim = true;
 					t->animating_pos = true;
+					t->anim_alpha = 1.0;
 					t->target_alpha = 0.0;
 					t->vel_alpha = 0.0;
 					t->animating_alpha = true;
@@ -8050,7 +8052,10 @@ static void toggle_show_desktop(struct wm_server *server) {
 				}
 			}
 		}
-		clear_window_focus(server);
+		struct wm_output *o;
+		wl_list_for_each(o, &server->outputs, link) {
+			if (o->wlr_output) wlr_output_schedule_frame(o->wlr_output);
+		}
 		start_anim_loop(server);
 	} else {
 		server->show_desktop_active = false;
@@ -8065,11 +8070,8 @@ static void toggle_show_desktop(struct wm_server *server) {
 					bool vis = server->overview_mode || (tout && t->workspace == tout->active_ws);
 					wlr_scene_node_set_enabled(&t->scene_tree->node, vis);
 					if (vis) {
-						t->anim_alpha = 0.0;
-						t->target_alpha = 1.0;
-						t->vel_alpha = 0.0;
 						t->animating_alpha = true;
-						apply_toplevel_opacity(t);
+						t->target_alpha = 1.0;
 						if (!best_focus && (!cur_out || (tout == cur_out && t->workspace == cur_out->active_ws))) {
 							best_focus = t;
 						}
@@ -8096,6 +8098,9 @@ static void toggle_show_desktop(struct wm_server *server) {
 			if (!t->minimized && !t->closing && t->scene_tree && t->animating_alpha && t->target_alpha >= 0.999) {
 				double dst_x = t->animating_pos ? t->target_x : (double)t->scene_tree->node.x;
 				double dst_y = t->animating_pos ? t->target_y : (double)t->scene_tree->node.y;
+				t->anim_alpha = 0.0;
+				t->vel_alpha = 0.0;
+				apply_toplevel_opacity(t);
 				t->anim_x = dst_x;
 				t->anim_y = dst_y - 14.0;
 				t->vel_x = 0.0;
@@ -8104,9 +8109,14 @@ static void toggle_show_desktop(struct wm_server *server) {
 				t->target_y = dst_y;
 				t->pos_anim_spec = ui_spec;
 				t->ws_y_anim = false;
+				t->cross_output_anim = false;
 				t->animating_pos = true;
 				wlr_scene_node_set_position(&t->scene_tree->node, (int)llround(t->anim_x), (int)llround(t->anim_y));
 			}
+		}
+		struct wm_output *o;
+		wl_list_for_each(o, &server->outputs, link) {
+			if (o->wlr_output) wlr_output_schedule_frame(o->wlr_output);
 		}
 		start_anim_loop(server);
 	}
