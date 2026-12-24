@@ -11998,6 +11998,8 @@ static void move_focused_to_workspace(struct wm_server *server, int delta) {
 	if (!out) return;
 	int new_ws = out->active_ws + delta;
 	if (new_ws < 0 || new_ws >= MAX_WORKSPACES) return;
+	int start_x = t->scene_tree->node.x;
+	int start_y = t->scene_tree->node.y;
 	if (!toplevel_is_tiled(t) && !t->is_fullscreen && !t->maximized && !t->hiding_after_anim && !t->ws_y_anim) {
 		struct wlr_box g = t->xdg_toplevel->base->geometry;
 		t->pre_tile_geo.x = t->animating_pos ? (int)llround(t->target_x) : t->scene_tree->node.x;
@@ -12008,6 +12010,24 @@ static void move_focused_to_workspace(struct wm_server *server, int delta) {
 	}
 	t->workspace = new_ws;
 	switch_workspace(server, out, new_ws);
+	if (!server->overview_mode && !server->show_desktop_active && !t->hidden_by_show_desktop) {
+		wlr_scene_node_raise_to_top(&t->scene_tree->node);
+		t->hiding_after_anim = false;
+		t->anim_x = start_x;
+		t->anim_y = start_y;
+		t->vel_x = 0.0;
+		t->vel_y = 0.0;
+		t->ws_y_anim = false;
+		t->pos_anim_spec = server->cfg.anims.window_movement;
+		if (fabs(t->anim_x - t->target_x) > 0.5 || fabs(t->anim_y - t->target_y) > 0.5) {
+			t->animating_pos = true;
+			wlr_scene_node_set_position(&t->scene_tree->node, start_x, start_y);
+			start_anim_loop(server);
+		} else {
+			t->animating_pos = false;
+			wlr_scene_node_set_position(&t->scene_tree->node, (int)llround(t->target_x), (int)llround(t->target_y));
+		}
+	}
 }
 
 static void focus_tile_direction(struct wm_server *server, int dir) {
