@@ -485,6 +485,8 @@ struct wm_server {
 	int desktop_drag_start_ws;
 	struct wlr_scene_buffer *desktop_drag_previews[256];
 	bool show_desktop_active;
+	struct wlr_scene_tree *show_desktop_star_tree;
+	struct wlr_buffer *show_desktop_star_buf;
 	bool desktop_dragging;
 	bool desktop_rubber_banding;
 	double desktop_drag_last_x, desktop_drag_last_y;
@@ -546,6 +548,8 @@ struct wm_server {
 	bool ov_instant_layout;
 
 	struct wlr_scene_tree *launcher_tree;
+	struct wlr_scene_buffer *launcher_icon_nodes[LAUNCHER_MAX_VISIBLE];
+	int launcher_icon_app_idx[LAUNCHER_MAX_VISIBLE];
 	bool launcher_active;
 	double ln_anim_y, ln_target_y, ln_vel_y;
 	bool ln_animating;
@@ -4295,7 +4299,6 @@ static int handle_worker_notify(int fd, uint32_t mask, void *data) {
 		if (wbuf) wlr_buffer_drop(wbuf);
 		free(cur);
 	}
-	bool icon_updated = false;
 	while (ic_list) {
 		struct wm_icon_result *cur = ic_list;
 		ic_list = cur->next;
@@ -4308,15 +4311,24 @@ static int handle_worker_notify(int fd, uint32_t mask, void *data) {
 			if (ib) {
 				if (ae->icon_buf) wlr_buffer_drop(ae->icon_buf);
 				ae->icon_buf = ib;
-				icon_updated = true;
+				if (server->launcher_active && server->launcher_tree) {
+					float cur_a = (float)server->ln_alpha;
+					if (cur_a < 0.0f) cur_a = 0.0f;
+					if (cur_a > 1.0f) cur_a = 1.0f;
+					for (int si = 0; si < LAUNCHER_MAX_VISIBLE; si++) {
+						if (server->launcher_icon_app_idx[si] == cur->app_idx &&
+						    server->launcher_icon_nodes[si]) {
+							wlr_scene_buffer_set_buffer(server->launcher_icon_nodes[si], ae->icon_buf);
+							wlr_scene_buffer_set_dest_size(server->launcher_icon_nodes[si], 26, 26);
+							wlr_scene_buffer_set_opacity(server->launcher_icon_nodes[si], cur_a);
+						}
+					}
+				}
 			}
 		} else {
 			free(cur->pixels.data);
 		}
 		free(cur);
-	}
-	if (icon_updated && server->launcher_active) {
-		update_launcher_ui(server);
 	}
 	return 0;
 }
@@ -5609,6 +5621,10 @@ static int anim_timer_cb(void *data) {
 				if (server->launcher_tree) {
 					wlr_scene_node_destroy(&server->launcher_tree->node);
 					server->launcher_tree = NULL;
+				}
+				for (int si = 0; si < LAUNCHER_MAX_VISIBLE; si++) {
+					server->launcher_icon_nodes[si] = NULL;
+					server->launcher_icon_app_idx[si] = -1;
 				}
 				if (!any_output_fullscreen(server)) schedule_malloc_trim(server);
 			}
@@ -8059,9 +8075,110 @@ static void desktop_rebuild_drag_previews(struct wm_server *server) {
 	wlr_scene_node_raise_to_top(&server->drag_icon_tree->node);
 }
 
+static struct wlr_buffer *create_show_desktop_star_buffer(int sz) {
+	if (sz < 12) sz = 12;
+	size_t stride = (size_t)sz * 4;
+	uint8_t *data = calloc((size_t)sz, stride);
+	if (!data) return NULL;
+	double cx = (sz - 1) * 0.5;
+	double cy = (sz - 1) * 0.5;
+	double r_out = sz * 0.44;
+	double r_in = sz * 0.19;
+	double vx[10], vy[10];
+	for (int i = 0; i < 10; i++) {
+		double ang = -M_PI * 0.5 + i * (M_PI / 5.0);
+		double r = (i % 2 == 0) ? r_out : r_in;
+		vx[i] = cx + cos(ang) * r;
+		vy[i] = cy + sin(ang) * r;
+	}
+	const int sub = 4;
+	const double inv_sub = 1.0 / (double)sub;
+	const double inv_tot = 1.0 / (double)(sub * sub);
+	uint32_t *px = (uint32_t *)data;
+	for (int y = 0; y < sz; y++) {
+		for (int x = 0; x < sz; x++) {
+			int hits = 0;
+			int sh_hits = 0;
+			for (int sy = 0; sy < sub; sy++) {
+				double py = y + (sy + 0.5) * inv_sub;
+				for (int sx = 0; sx < sub; sx++) {
+					double ppx = x + (sx + 0.5) * inv_sub;
+					bool inside = false;
+					for (int i = 0, j = 9; i < 10; j = i++) {
+						if (((vy[i] > py) != (vy[j] > py)) &&
+						    (ppx < (vx[j] - vx[i]) * (py - vy[i]) / (vy[j] - vy[i]) + vx[i])) {
+							inside = !inside;
+						}
+					}
+					if (inside) hits++;
+					double spy = py - 1.0;
+					double spx = ppx;
+					bool sh_in = false;
+					for (int i = 0, j = 9; i < 10; j = i++) {
+						if (((vy[i] > spy) != (vy[j] > spy)) &&
+						    (spx < (vx[j] - vx[i]) * (spy - vy[i]) / (vy[j] - vy[i]) + vx[i])) {
+							sh_in = !sh_in;
+						}
+					}
+					if (sh_in) sh_hits++;
+				}
+			}
+			if (hits > 0 || sh_hits > 0) {
+				double fa = hits * inv_tot * 0.96;
+				double sa = sh_hits * inv_tot * 0.45;
+				double out_a = fa + sa * (1.0 - fa);
+				if (out_a > 0.0) {
+					double pr = 255.0 * fa;
+					double pg = 216.0 * fa;
+					double pb = 72.0 * fa;
+					uint32_t a = (uint32_t)(out_a * 255.0 + 0.5);
+					uint32_t r = (uint32_t)(pr + 0.5);
+					uint32_t g = (uint32_t)(pg + 0.5);
+					uint32_t b = (uint32_t)(pb + 0.5);
+					if (a > 255) a = 255;
+					if (r > a) r = a;
+					if (g > a) g = a;
+					if (b > a) b = a;
+					px[y * sz + x] = (a << 24) | (r << 16) | (g << 8) | b;
+				}
+			}
+		}
+	}
+	struct wm_raw_pixels rp = { .data = data, .width = sz, .height = sz, .stride = stride };
+	return wrap_raw_pixels(&rp);
+}
+
+static void hide_show_desktop_star(struct wm_server *server) {
+	if (!server || !server->show_desktop_star_tree) return;
+	wlr_scene_node_destroy(&server->show_desktop_star_tree->node);
+	server->show_desktop_star_tree = NULL;
+}
+
+static void show_show_desktop_star(struct wm_server *server, struct wm_output *out) {
+	if (!server) return;
+	hide_show_desktop_star(server);
+	if (!out || !out->wlr_output) return;
+	if (!server->show_desktop_star_buf) {
+		server->show_desktop_star_buf = create_show_desktop_star_buffer(24);
+	}
+	if (!server->show_desktop_star_buf) return;
+	struct wlr_box ob;
+	effective_output_box(server, out, &ob);
+	server->show_desktop_star_tree = wlr_scene_tree_create(&server->scene->tree);
+	if (!server->show_desktop_star_tree) return;
+	struct wlr_scene_buffer *sb = wlr_scene_buffer_create(server->show_desktop_star_tree, server->show_desktop_star_buf);
+	if (sb) {
+		wlr_scene_node_set_position(&sb->node, ob.x + 12, ob.y + 12);
+	}
+	wlr_scene_node_raise_to_top(&server->show_desktop_star_tree->node);
+}
+
 static void toggle_show_desktop(struct wm_server *server) {
 	if (!server) return;
 	if (!server->show_desktop_active) {
+		struct wm_toplevel *ft = focused_wm_toplevel(server);
+		struct wm_output *focus_out = ft ? output_for_toplevel(ft) : current_cursor_output(server);
+		if (!focus_out) focus_out = current_cursor_output(server);
 		server->show_desktop_active = true;
 		struct wm_toplevel *t;
 		wl_list_for_each(t, &server->toplevels, link) {
@@ -8078,8 +8195,10 @@ static void toggle_show_desktop(struct wm_server *server) {
 		}
 		clear_window_focus(server);
 		if (server->overview_mode) layout_overview(server);
+		show_show_desktop_star(server, focus_out);
 	} else {
 		server->show_desktop_active = false;
+		hide_show_desktop_star(server);
 		struct wm_output *cur_out = current_cursor_output(server);
 		struct wm_toplevel *t, *best_focus = NULL, *fallback_focus = NULL;
 		wl_list_for_each(t, &server->toplevels, link) {
@@ -10655,6 +10774,10 @@ static void update_launcher_ui(struct wm_server *server) {
 		wlr_scene_node_destroy(&server->launcher_tree->node);
 		server->launcher_tree = NULL;
 	}
+	for (int si = 0; si < LAUNCHER_MAX_VISIBLE; si++) {
+		server->launcher_icon_nodes[si] = NULL;
+		server->launcher_icon_app_idx[si] = -1;
+	}
 
 	struct wlr_output *cur_out = wlr_output_layout_output_at(
 		server->output_layout,
@@ -10738,6 +10861,8 @@ static void update_launcher_ui(struct wm_server *server) {
 			struct wlr_scene_buffer *sb = wlr_scene_buffer_create(server->launcher_tree, app->icon_buf);
 			wlr_scene_buffer_set_dest_size(sb, 26, 26);
 			wlr_scene_node_set_position(&sb->node, 18, ry + 4);
+			server->launcher_icon_nodes[i] = sb;
+			server->launcher_icon_app_idx[i] = matches[i];
 		} else {
 			struct wlr_buffer *pbuf = create_placeholder_app_icon_buffer(26);
 			if (pbuf) {
@@ -10745,6 +10870,8 @@ static void update_launcher_ui(struct wm_server *server) {
 				wlr_scene_buffer_set_dest_size(sb, 26, 26);
 				wlr_scene_node_set_position(&sb->node, 18, ry + 4);
 				wlr_buffer_drop(pbuf);
+				server->launcher_icon_nodes[i] = sb;
+				server->launcher_icon_app_idx[i] = matches[i];
 			} else {
 				struct wlr_scene_rect *fb = wlr_scene_rect_create(server->launcher_tree, 26, 26, COL_SW_FALLBACK);
 				wlr_scene_node_set_position(&fb->node, 18, ry + 4);
@@ -10829,6 +10956,7 @@ static void raise_overlays(struct wm_server *server) {
 	if (server->notif_tree) wlr_scene_node_raise_to_top(&server->notif_tree->node);
 	if (server->ss_tree) wlr_scene_node_raise_to_top(&server->ss_tree->node);
 	if (server->drag_icon_tree && server->seat && server->seat->drag) wlr_scene_node_raise_to_top(&server->drag_icon_tree->node);
+	if (server->show_desktop_star_tree) wlr_scene_node_raise_to_top(&server->show_desktop_star_tree->node);
 	if (server->lock_tree) wlr_scene_node_raise_to_top(&server->lock_tree->node);
 	if (server->warmth_tree && server->warmth_tree->node.enabled) wlr_scene_node_raise_to_top(&server->warmth_tree->node);
 }
@@ -11455,6 +11583,7 @@ static void focus_toplevel_ex(struct wm_toplevel *toplevel, bool scroll_tiling) 
 	raise_overlays(server);
 	if (server->show_desktop_active) {
 		server->show_desktop_active = false;
+		hide_show_desktop_star(server);
 		struct wm_toplevel *ht;
 		wl_list_for_each(ht, &server->toplevels, link) {
 			if (ht->hidden_by_show_desktop) {
@@ -25410,6 +25539,7 @@ int main(int argc, char *argv[]) {
 	wlr_backend_destroy(server->backend);
 	destroy_worker_pool(server);
 	wl_display_destroy(server->wl_display);
+	if (server->show_desktop_star_buf) wlr_buffer_drop(server->show_desktop_star_buf);
 	free(server->desktop_clip_paths);
 	free(server);
 	pthread_mutex_lock(&win_app_icon_cache_mu);
