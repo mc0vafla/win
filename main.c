@@ -512,6 +512,7 @@ struct wm_server {
 	bool desktop_rename_sel_all;
 	int desktop_rename_idx;
 	char desktop_rename_buf[256];
+	int desktop_rename_pos;
 	int desktop_rename_x, desktop_rename_y, desktop_rename_w, desktop_rename_h;
 	struct wlr_scene_tree *desktop_rename_tree;
 	struct wlr_scene_rect *ss_dim[4];
@@ -547,6 +548,7 @@ struct wm_server {
 	double ln_anim_y, ln_target_y, ln_vel_y;
 	bool ln_animating;
 	char launcher_query[128];
+	int launcher_cursor_pos;
 	int launcher_sel;
 	int launcher_scroll;
 	struct wm_app_entry apps[MAX_LAUNCHER_APPS];
@@ -7034,7 +7036,11 @@ static struct wlr_buffer *render_launcher_canvas(
 
 	char search_txt[160];
 	if (server->launcher_query[0]) {
-		snprintf(search_txt, sizeof(search_txt), "> %s_", server->launcher_query);
+		int qlen_r = (int)strlen(server->launcher_query);
+		int qpos_r = server->launcher_cursor_pos;
+		if (qpos_r < 0) qpos_r = 0;
+		if (qpos_r > qlen_r) qpos_r = qlen_r;
+		snprintf(search_txt, sizeof(search_txt), "> %.*s_%s", qpos_r, server->launcher_query, server->launcher_query + qpos_r);
 		cairo_set_source_rgba(cr, 0.92, 0.93, 0.95, 1.0);
 	} else {
 		snprintf(search_txt, sizeof(search_txt), "> Search apps or :emoji...");
@@ -7126,7 +7132,11 @@ static struct wlr_buffer *render_launcher_canvas(
 
 	char search_txt[160];
 	if (server->launcher_query[0]) {
-		snprintf(search_txt, sizeof(search_txt), "> %s_", server->launcher_query);
+		int qlen_r = (int)strlen(server->launcher_query);
+		int qpos_r = server->launcher_cursor_pos;
+		if (qpos_r < 0) qpos_r = 0;
+		if (qpos_r > qlen_r) qpos_r = qlen_r;
+		snprintf(search_txt, sizeof(search_txt), "> %.*s_%s", qpos_r, server->launcher_query, server->launcher_query + qpos_r);
 		fb_draw_text(px, w, w, h, 22, 22, 2, 0xFFEAECEF, search_txt);
 	} else {
 		fb_draw_text(px, w, w, h, 22, 22, 2, 0xFF80858E, "> Search apps...");
@@ -9157,6 +9167,7 @@ static void hide_desktop_rename(struct wm_server *server) {
 	server->desktop_rename_active = false;
 	server->desktop_rename_sel_all = false;
 	server->desktop_rename_idx = -1;
+	server->desktop_rename_pos = 0;
 	server->ln_repeat_kb = NULL;
 	if (server->ln_repeat_timer) wl_event_source_timer_update(server->ln_repeat_timer, 0);
 	if (server->desktop_rename_tree) {
@@ -9182,7 +9193,11 @@ static void render_desktop_rename_ui(struct wm_server *server) {
 	if (server->desktop_rename_sel_all) {
 		snprintf(txt, sizeof(txt), "%s", server->desktop_rename_buf);
 	} else {
-		snprintf(txt, sizeof(txt), "%s_", server->desktop_rename_buf);
+		int rlen_r = (int)strlen(server->desktop_rename_buf);
+		int rpos_r = server->desktop_rename_pos;
+		if (rpos_r < 0) rpos_r = 0;
+		if (rpos_r > rlen_r) rpos_r = rlen_r;
+		snprintf(txt, sizeof(txt), "%.*s_%s", rpos_r, server->desktop_rename_buf, server->desktop_rename_buf + rpos_r);
 	}
 #ifdef HAVE_PANGO
 	int text_max_w = w - 16;
@@ -9294,6 +9309,7 @@ static void desktop_start_rename(struct wm_server *server, int idx) {
 	server->desktop_rename_sel_all = false;
 	server->desktop_rename_idx = idx;
 	snprintf(server->desktop_rename_buf, sizeof(server->desktop_rename_buf), "%s", server->desktop_items[idx].name);
+	server->desktop_rename_pos = (int)strlen(server->desktop_rename_buf);
 	struct wm_output *out = server->desktop_items[idx].output;
 	if (!out) {
 		out = desktop_output_for_point(server,
@@ -10681,6 +10697,7 @@ static void toggle_launcher(struct wm_server *server) {
 	}
 	rescan_desktop_apps_if_needed(server);
 	server->launcher_query[0] = '\0';
+	server->launcher_cursor_pos = 0;
 	server->launcher_sel = 0;
 	server->launcher_scroll = 0;
 	update_launcher_ui(server);
@@ -21775,23 +21792,59 @@ static void keyboard_handle_modifiers(struct wl_listener *listener, void *data) 
 	wlr_seat_keyboard_notify_modifiers(server->seat, &keyboard->wlr_keyboard->modifiers);
 }
 
+static size_t wm_utf8_prev_pos(const char *s, size_t pos) {
+	if (pos == 0) return 0;
+	pos--;
+	while (pos > 0 && ((unsigned char)s[pos] & 0xC0) == 0x80) pos--;
+	return pos;
+}
+
+static size_t wm_utf8_next_pos(const char *s, size_t pos, size_t len) {
+	if (pos >= len) return len;
+	pos++;
+	while (pos < len && ((unsigned char)s[pos] & 0xC0) == 0x80) pos++;
+	return pos;
+}
+
+static bool wm_is_word_sep(unsigned char c) {
+	return isspace(c) || c == '.' || c == '_' || c == '-' || c == '/';
+}
+
+static size_t wm_word_prev_pos(const char *s, size_t pos) {
+	while (pos > 0 && wm_is_word_sep((unsigned char)s[pos - 1])) pos--;
+	while (pos > 0 && !wm_is_word_sep((unsigned char)s[pos - 1])) pos--;
+	return pos;
+}
+
+static size_t wm_word_next_pos(const char *s, size_t pos, size_t len) {
+	while (pos < len && !wm_is_word_sep((unsigned char)s[pos])) pos++;
+	while (pos < len && wm_is_word_sep((unsigned char)s[pos])) pos++;
+	return pos;
+}
+
 static bool process_launcher_key(struct wm_server *server, struct wm_keyboard *keyboard, uint32_t keycode) {
 	const xkb_keysym_t *syms;
 	int nsyms = xkb_state_key_get_syms(keyboard->wlr_keyboard->xkb_state, keycode, &syms);
 	uint32_t mods = wlr_keyboard_get_modifiers(keyboard->wlr_keyboard);
+	size_t qlen = strlen(server->launcher_query);
+	if (server->launcher_cursor_pos < 0) server->launcher_cursor_pos = 0;
+	if ((size_t)server->launcher_cursor_pos > qlen) server->launcher_cursor_pos = (int)qlen;
+	size_t qpos = (size_t)server->launcher_cursor_pos;
 	for (int i = 0; i < nsyms; i++) {
 		xkb_keysym_t s = syms[i];
 		if ((mods & WLR_MODIFIER_CTRL) && (s == XKB_KEY_BackSpace || s == XKB_KEY_w || s == XKB_KEY_W || keycode == KEY_W + 8)) {
-			size_t qlen = strlen(server->launcher_query);
-			while (qlen > 0 && isspace((unsigned char)server->launcher_query[qlen - 1])) qlen--;
-			while (qlen > 0 && !isspace((unsigned char)server->launcher_query[qlen - 1])) qlen--;
-			server->launcher_query[qlen] = '\0';
+			size_t start = qpos;
+			while (start > 0 && isspace((unsigned char)server->launcher_query[start - 1])) start--;
+			while (start > 0 && !isspace((unsigned char)server->launcher_query[start - 1])) start--;
+			memmove(server->launcher_query + start, server->launcher_query + qpos, qlen - qpos + 1);
+			server->launcher_cursor_pos = (int)start;
 			server->launcher_sel = 0;
 			update_launcher_ui(server);
 			return true;
 		}
 		if ((mods & WLR_MODIFIER_CTRL) && (s == XKB_KEY_h || s == XKB_KEY_H || keycode == KEY_H + 8)) {
 			server->launcher_query[0] = '\0';
+			server->launcher_cursor_pos = 0;
 			server->launcher_sel = 0;
 			update_launcher_ui(server);
 			return true;
@@ -21819,6 +21872,26 @@ static bool process_launcher_key(struct wm_server *server, struct wm_keyboard *k
 		if (s == XKB_KEY_Escape) {
 			hide_launcher(server);
 			return false;
+		} else if (s == XKB_KEY_Left) {
+			server->launcher_cursor_pos = (int)((mods & WLR_MODIFIER_CTRL)
+				? wm_word_prev_pos(server->launcher_query, qpos)
+				: wm_utf8_prev_pos(server->launcher_query, qpos));
+			update_launcher_ui(server);
+			return true;
+		} else if (s == XKB_KEY_Right) {
+			server->launcher_cursor_pos = (int)((mods & WLR_MODIFIER_CTRL)
+				? wm_word_next_pos(server->launcher_query, qpos, qlen)
+				: wm_utf8_next_pos(server->launcher_query, qpos, qlen));
+			update_launcher_ui(server);
+			return true;
+		} else if (s == XKB_KEY_Home) {
+			server->launcher_cursor_pos = 0;
+			update_launcher_ui(server);
+			return true;
+		} else if (s == XKB_KEY_End) {
+			server->launcher_cursor_pos = (int)qlen;
+			update_launcher_ui(server);
+			return true;
 		} else if (s == XKB_KEY_Up || s == XKB_KEY_ISO_Left_Tab) {
 			if (server->launcher_sel > 0) server->launcher_sel--;
 			update_launcher_ui(server);
@@ -21828,14 +21901,21 @@ static bool process_launcher_key(struct wm_server *server, struct wm_keyboard *k
 			update_launcher_ui(server);
 			return true;
 		} else if (s == XKB_KEY_BackSpace) {
-			size_t qlen = strlen(server->launcher_query);
-			if (qlen > 0) {
-				while (qlen > 0 && ((unsigned char)server->launcher_query[qlen - 1] & 0xC0) == 0x80) qlen--;
-				if (qlen > 0) qlen--;
-				server->launcher_query[qlen] = '\0';
+			if (qpos > 0) {
+				size_t prev = wm_utf8_prev_pos(server->launcher_query, qpos);
+				memmove(server->launcher_query + prev, server->launcher_query + qpos, qlen - qpos + 1);
+				server->launcher_cursor_pos = (int)prev;
 			}
 			server->launcher_sel = 0;
 			update_launcher_ui(server);
+			return true;
+		} else if (s == XKB_KEY_Delete) {
+			if (qpos < qlen) {
+				size_t next = wm_utf8_next_pos(server->launcher_query, qpos, qlen);
+				memmove(server->launcher_query + qpos, server->launcher_query + next, qlen - next + 1);
+				server->launcher_sel = 0;
+				update_launcher_ui(server);
+			}
 			return true;
 		} else if (s == XKB_KEY_Return || s == XKB_KEY_KP_Enter) {
 			int matches[MAX_LAUNCHER_APPS];
@@ -21851,9 +21931,10 @@ static bool process_launcher_key(struct wm_server *server, struct wm_keyboard *k
 	char utf8[16];
 	int n = xkb_state_key_get_utf8(keyboard->wlr_keyboard->xkb_state, keycode, utf8, sizeof(utf8));
 	if (n > 0 && (unsigned char)utf8[0] >= 0x20) {
-		size_t qlen = strlen(server->launcher_query);
 		if (qlen + (size_t)n < sizeof(server->launcher_query)) {
-			strcat(server->launcher_query, utf8);
+			memmove(server->launcher_query + qpos + (size_t)n, server->launcher_query + qpos, qlen - qpos + 1);
+			memcpy(server->launcher_query + qpos, utf8, (size_t)n);
+			server->launcher_cursor_pos = (int)(qpos + (size_t)n);
 			server->launcher_sel = 0;
 			update_launcher_ui(server);
 			return true;
@@ -21865,6 +21946,10 @@ static bool process_launcher_key(struct wm_server *server, struct wm_keyboard *k
 static bool process_desktop_rename_key(struct wm_server *server, struct wm_keyboard *keyboard, uint32_t keycode) {
 	uint32_t modifiers = wlr_keyboard_get_modifiers(keyboard->wlr_keyboard);
 	xkb_keysym_t sym = xkb_state_key_get_one_sym(keyboard->wlr_keyboard->xkb_state, keycode);
+	size_t rlen = strlen(server->desktop_rename_buf);
+	if (server->desktop_rename_pos < 0) server->desktop_rename_pos = 0;
+	if ((size_t)server->desktop_rename_pos > rlen) server->desktop_rename_pos = (int)rlen;
+	size_t rpos = (size_t)server->desktop_rename_pos;
 	if (sym == XKB_KEY_Return || sym == XKB_KEY_KP_Enter) {
 		desktop_commit_rename(server);
 		return false;
@@ -21883,31 +21968,28 @@ static bool process_desktop_rename_key(struct wm_server *server, struct wm_keybo
 	if (is_ctrl_w || sym == XKB_KEY_BackSpace || keycode == KEY_BACKSPACE + 8) {
 		if (server->desktop_rename_sel_all) {
 			server->desktop_rename_buf[0] = '\0';
+			server->desktop_rename_pos = 0;
 			server->desktop_rename_sel_all = false;
 		} else if (is_ctrl_w || (modifiers & WLR_MODIFIER_CTRL)) {
-			size_t rlen = strlen(server->desktop_rename_buf);
-			while (rlen > 0 && (isspace((unsigned char)server->desktop_rename_buf[rlen - 1]) ||
-			                    server->desktop_rename_buf[rlen - 1] == '.' ||
-			                    server->desktop_rename_buf[rlen - 1] == '_' ||
-			                    server->desktop_rename_buf[rlen - 1] == '-')) {
-				rlen--;
+			size_t start = rpos;
+			while (start > 0 && (isspace((unsigned char)server->desktop_rename_buf[start - 1]) ||
+			                     server->desktop_rename_buf[start - 1] == '.' ||
+			                     server->desktop_rename_buf[start - 1] == '_' ||
+			                     server->desktop_rename_buf[start - 1] == '-')) {
+				start--;
 			}
-			while (rlen > 0 && !isspace((unsigned char)server->desktop_rename_buf[rlen - 1]) &&
-			       server->desktop_rename_buf[rlen - 1] != '.' &&
-			       server->desktop_rename_buf[rlen - 1] != '_' &&
-			       server->desktop_rename_buf[rlen - 1] != '-') {
-				rlen--;
+			while (start > 0 && !isspace((unsigned char)server->desktop_rename_buf[start - 1]) &&
+			       server->desktop_rename_buf[start - 1] != '.' &&
+			       server->desktop_rename_buf[start - 1] != '_' &&
+			       server->desktop_rename_buf[start - 1] != '-') {
+				start--;
 			}
-			server->desktop_rename_buf[rlen] = '\0';
-		} else {
-			size_t rlen = strlen(server->desktop_rename_buf);
-			if (rlen > 0) {
-				while (rlen > 0 && ((unsigned char)server->desktop_rename_buf[rlen - 1] & 0xC0) == 0x80) {
-					rlen--;
-				}
-				if (rlen > 0) rlen--;
-				server->desktop_rename_buf[rlen] = '\0';
-			}
+			memmove(server->desktop_rename_buf + start, server->desktop_rename_buf + rpos, rlen - rpos + 1);
+			server->desktop_rename_pos = (int)start;
+		} else if (rpos > 0) {
+			size_t prev = wm_utf8_prev_pos(server->desktop_rename_buf, rpos);
+			memmove(server->desktop_rename_buf + prev, server->desktop_rename_buf + rpos, rlen - rpos + 1);
+			server->desktop_rename_pos = (int)prev;
 		}
 		render_desktop_rename_ui(server);
 		return true;
@@ -21915,17 +21997,51 @@ static bool process_desktop_rename_key(struct wm_server *server, struct wm_keybo
 	if (sym == XKB_KEY_Delete) {
 		if (server->desktop_rename_sel_all) {
 			server->desktop_rename_buf[0] = '\0';
+			server->desktop_rename_pos = 0;
 			server->desktop_rename_sel_all = false;
 			render_desktop_rename_ui(server);
+			return true;
+		} else if (rpos < rlen) {
+			size_t next = wm_utf8_next_pos(server->desktop_rename_buf, rpos, rlen);
+			memmove(server->desktop_rename_buf + rpos, server->desktop_rename_buf + next, rlen - next + 1);
+			render_desktop_rename_ui(server);
+			return true;
 		}
 		return false;
 	}
-	if (sym == XKB_KEY_Left || sym == XKB_KEY_Right || sym == XKB_KEY_Home || sym == XKB_KEY_End ||
-	    ((modifiers & (WLR_MODIFIER_CTRL | WLR_MODIFIER_ALT | WLR_MODIFIER_LOGO)) == WLR_MODIFIER_CTRL &&
-	     (sym == XKB_KEY_h || sym == XKB_KEY_H || keycode == KEY_H + 8 ||
-	      sym == XKB_KEY_j || sym == XKB_KEY_J || keycode == KEY_J + 8 ||
-	      sym == XKB_KEY_k || sym == XKB_KEY_K || keycode == KEY_K + 8 ||
-	      sym == XKB_KEY_l || sym == XKB_KEY_L || keycode == KEY_L + 8))) {
+	if (sym == XKB_KEY_Left) {
+		server->desktop_rename_sel_all = false;
+		server->desktop_rename_pos = (int)((modifiers & WLR_MODIFIER_CTRL)
+			? wm_word_prev_pos(server->desktop_rename_buf, rpos)
+			: wm_utf8_prev_pos(server->desktop_rename_buf, rpos));
+		render_desktop_rename_ui(server);
+		return true;
+	}
+	if (sym == XKB_KEY_Right) {
+		server->desktop_rename_sel_all = false;
+		server->desktop_rename_pos = (int)((modifiers & WLR_MODIFIER_CTRL)
+			? wm_word_next_pos(server->desktop_rename_buf, rpos, rlen)
+			: wm_utf8_next_pos(server->desktop_rename_buf, rpos, rlen));
+		render_desktop_rename_ui(server);
+		return true;
+	}
+	if (sym == XKB_KEY_Home) {
+		server->desktop_rename_sel_all = false;
+		server->desktop_rename_pos = 0;
+		render_desktop_rename_ui(server);
+		return true;
+	}
+	if (sym == XKB_KEY_End) {
+		server->desktop_rename_sel_all = false;
+		server->desktop_rename_pos = (int)rlen;
+		render_desktop_rename_ui(server);
+		return true;
+	}
+	if ((modifiers & (WLR_MODIFIER_CTRL | WLR_MODIFIER_ALT | WLR_MODIFIER_LOGO)) == WLR_MODIFIER_CTRL &&
+	    (sym == XKB_KEY_h || sym == XKB_KEY_H || keycode == KEY_H + 8 ||
+	     sym == XKB_KEY_j || sym == XKB_KEY_J || keycode == KEY_J + 8 ||
+	     sym == XKB_KEY_k || sym == XKB_KEY_K || keycode == KEY_K + 8 ||
+	     sym == XKB_KEY_l || sym == XKB_KEY_L || keycode == KEY_L + 8)) {
 		if (server->desktop_rename_sel_all) {
 			server->desktop_rename_sel_all = false;
 			render_desktop_rename_ui(server);
@@ -21938,12 +22054,15 @@ static bool process_desktop_rename_key(struct wm_server *server, struct wm_keybo
 		if (ulen > 0 && (unsigned char)u8[0] >= 0x20 && u8[0] != 0x7F && u8[0] != '/') {
 			if (server->desktop_rename_sel_all) {
 				server->desktop_rename_buf[0] = '\0';
+				rlen = 0;
+				rpos = 0;
+				server->desktop_rename_pos = 0;
 				server->desktop_rename_sel_all = false;
 			}
-			size_t rlen = strlen(server->desktop_rename_buf);
 			if (rlen + (size_t)ulen < sizeof(server->desktop_rename_buf) - 1) {
-				memcpy(server->desktop_rename_buf + rlen, u8, (size_t)ulen);
-				server->desktop_rename_buf[rlen + (size_t)ulen] = '\0';
+				memmove(server->desktop_rename_buf + rpos + (size_t)ulen, server->desktop_rename_buf + rpos, rlen - rpos + 1);
+				memcpy(server->desktop_rename_buf + rpos, u8, (size_t)ulen);
+				server->desktop_rename_pos = (int)(rpos + (size_t)ulen);
 				render_desktop_rename_ui(server);
 				return true;
 			}
