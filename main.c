@@ -12046,7 +12046,25 @@ static void move_tile_direction(struct wm_server *server, int dir) {
 	struct wl_list *target = (dir < 0) ? cur->tile_link.prev : cur->tile_link.next;
 	while (target != &server->tile_order) {
 		struct wm_toplevel *other = wl_container_of(target, other, tile_link);
-		if (!other->minimized && output_for_toplevel(other) == output_for_toplevel(cur) && other->workspace == cur->workspace) {
+		if (!other->minimized && !other->closing && toplevel_is_tiled(other) && output_for_toplevel(other) == output_for_toplevel(cur) && other->workspace == cur->workspace) {
+			if (!cur->animating_pos) {
+				cur->anim_x = cur->scene_tree->node.x;
+				cur->anim_y = cur->scene_tree->node.y;
+				cur->vel_x = 0.0;
+				cur->vel_y = 0.0;
+			}
+			cur->ws_y_anim = false;
+			cur->pos_anim_spec = server->cfg.anims.window_movement;
+			cur->animating_pos = true;
+			if (!other->animating_pos) {
+				other->anim_x = other->scene_tree->node.x;
+				other->anim_y = other->scene_tree->node.y;
+				other->vel_x = 0.0;
+				other->vel_y = 0.0;
+			}
+			other->ws_y_anim = false;
+			other->pos_anim_spec = server->cfg.anims.window_movement;
+			other->animating_pos = true;
 			wl_list_remove(&cur->tile_link);
 			if (dir < 0) {
 				wl_list_insert(other->tile_link.prev, &cur->tile_link);
@@ -12055,6 +12073,7 @@ static void move_tile_direction(struct wm_server *server, int dir) {
 			}
 			if (server->overview_mode) layout_overview(server);
 			else layout_tiling(server, cur);
+			start_anim_loop(server);
 			return;
 		}
 		target = (dir < 0) ? target->prev : target->next;
