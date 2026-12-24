@@ -23843,6 +23843,7 @@ static void xdg_toplevel_map(struct wl_listener *listener, void *data) {
 	apply_toplevel_opacity(toplevel);
 	struct wm_toplevel *prev_focused = focused_wm_toplevel(server);
 	struct wm_output *prev_out = (prev_focused && !prev_focused->closing && !prev_focused->minimized) ? output_for_toplevel(prev_focused) : NULL;
+	if (!prev_out) prev_out = current_cursor_output(server);
 	struct wm_output *new_out = output_for_toplevel(toplevel);
 	bool keep_other_mon_focus = (prev_out && new_out && prev_out != new_out);
 	bool on_active_ws = (!toplevel->output || toplevel->workspace == toplevel->output->active_ws);
