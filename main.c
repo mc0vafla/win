@@ -924,6 +924,12 @@ struct wm_toplevel {
 	int frame_h;
 	int tile_width;
 	int pre_full_tile_width;
+	struct {
+		struct wm_output *out;
+		int ws;
+		int idx;
+	} tile_slots[16];
+	int tile_slot_count;
 	double ov_win_scale;
 	int workspace;
 	bool active;
@@ -12047,11 +12053,78 @@ static void switch_workspace_ex(struct wm_server *server, struct wm_output *out,
 	start_anim_loop(server);
 }
 
+static int wm_toplevel_tile_idx_on(struct wm_server *server, struct wm_toplevel *t, struct wm_output *out, int ws) {
+	int idx = 0;
+	struct wm_toplevel *it;
+	wl_list_for_each(it, &server->tile_order, tile_link) {
+		if (it == t) return idx;
+		if (it->minimized || it->closing || !toplevel_is_tiled(it)) continue;
+		if (output_for_toplevel(it) != out || it->workspace != ws) continue;
+		idx++;
+	}
+	return idx;
+}
+
+static void wm_save_tile_slot(struct wm_server *server, struct wm_toplevel *t, struct wm_output *out, int ws) {
+	if (!t || !out || ws < 0) return;
+	int idx = wm_toplevel_tile_idx_on(server, t, out, ws);
+	for (int i = 0; i < t->tile_slot_count; i++) {
+		if (t->tile_slots[i].out == out && t->tile_slots[i].ws == ws) {
+			t->tile_slots[i].idx = idx;
+			return;
+		}
+	}
+	if (t->tile_slot_count < 16) {
+		int pos = t->tile_slot_count++;
+		t->tile_slots[pos].out = out;
+		t->tile_slots[pos].ws = ws;
+		t->tile_slots[pos].idx = idx;
+	} else {
+		memmove(&t->tile_slots[0], &t->tile_slots[1], 15 * sizeof(t->tile_slots[0]));
+		t->tile_slots[15].out = out;
+		t->tile_slots[15].ws = ws;
+		t->tile_slots[15].idx = idx;
+	}
+}
+
+static int wm_find_tile_slot(const struct wm_toplevel *t, struct wm_output *out, int ws) {
+	if (!t || !out || ws < 0) return -1;
+	for (int i = 0; i < t->tile_slot_count; i++) {
+		if (t->tile_slots[i].out == out && t->tile_slots[i].ws == ws) {
+			return t->tile_slots[i].idx;
+		}
+	}
+	return -1;
+}
+
+static void wm_place_tile_at_slot(struct wm_server *server, struct wm_toplevel *t, struct wm_output *out, int ws, int target_idx) {
+	if (!t || !out) return;
+	wl_list_remove(&t->tile_link);
+	if (target_idx < 0) {
+		wl_list_insert(server->tile_order.prev, &t->tile_link);
+		return;
+	}
+	int idx = 0;
+	struct wl_list *ins_before = &server->tile_order;
+	struct wm_toplevel *other;
+	wl_list_for_each(other, &server->tile_order, tile_link) {
+		if (other->minimized || other->closing || !toplevel_is_tiled(other)) continue;
+		if (output_for_toplevel(other) != out || other->workspace != ws) continue;
+		if (idx == target_idx) {
+			ins_before = &other->tile_link;
+			break;
+		}
+		idx++;
+	}
+	wl_list_insert(ins_before->prev, &t->tile_link);
+}
+
 static void move_focused_to_workspace(struct wm_server *server, int delta) {
 	struct wm_toplevel *t = focused_wm_toplevel(server);
 	if (!t) return;
 	struct wm_output *out = output_for_toplevel(t);
 	if (!out) return;
+	int old_ws = t->workspace;
 	int new_ws = out->active_ws + delta;
 	if (new_ws < 0 || new_ws >= MAX_WORKSPACES) return;
 	if (!toplevel_is_tiled(t) && !t->is_fullscreen && !t->maximized && !t->hiding_after_anim && !t->ws_y_anim) {
@@ -12062,7 +12135,14 @@ static void move_focused_to_workspace(struct wm_server *server, int delta) {
 		t->pre_tile_geo.height = g.height > 0 ? g.height : 400;
 		t->has_pre_tile_geo = true;
 	}
-	t->workspace = new_ws;
+	if (toplevel_is_tiled(t)) {
+		wm_save_tile_slot(server, t, out, old_ws);
+		int saved_idx = wm_find_tile_slot(t, out, new_ws);
+		t->workspace = new_ws;
+		wm_place_tile_at_slot(server, t, out, new_ws, saved_idx);
+	} else {
+		t->workspace = new_ws;
+	}
 	switch_workspace_ex(server, out, new_ws, t);
 }
 
@@ -12126,6 +12206,11 @@ static void move_tile_direction(struct wm_server *server, int dir) {
 				wl_list_insert(other->tile_link.prev, &cur->tile_link);
 			} else {
 				wl_list_insert(&other->tile_link, &cur->tile_link);
+			}
+			{
+				struct wm_output *co = output_for_toplevel(cur);
+				wm_save_tile_slot(server, cur, co, cur->workspace);
+				wm_save_tile_slot(server, other, co, other->workspace);
 			}
 			if (server->overview_mode) layout_overview(server);
 			else layout_tiling(server, cur);
@@ -13064,6 +13149,7 @@ static void reset_cursor_mode(struct wm_server *server) {
 			wl_list_for_each(do_it, &server->outputs, link) {
 				if (do_it->wlr_output == drop_wo) {
 					if (t->output != do_it) {
+						if (toplevel_is_tiled(t) && t->output) wm_save_tile_slot(server, t, t->output, t->workspace);
 						t->output = do_it;
 						t->workspace = do_it->active_ws;
 					}
@@ -13085,6 +13171,7 @@ static void reset_cursor_mode(struct wm_server *server) {
 				}
 			}
 			wl_list_insert(ins_before->prev, &t->tile_link);
+			wm_save_tile_slot(server, t, t->output, t->workspace);
 			t->anim_x = t->scene_tree->node.x;
 			t->anim_y = t->scene_tree->node.y;
 			t->vel_x = 0.0;
@@ -21194,8 +21281,16 @@ static void move_focused_to_monitor(struct wm_server *server, int dir) {
 	struct wlr_box tb, ob;
 	wlr_output_layout_get_box(server->output_layout, target->wlr_output, &tb);
 	effective_output_box(server, target, &ob);
-	t->output = target;
-	t->workspace = target->active_ws;
+	if (toplevel_is_tiled(t) && cur) {
+		wm_save_tile_slot(server, t, cur, t->workspace);
+		int saved_idx = wm_find_tile_slot(t, target, target->active_ws);
+		t->output = target;
+		t->workspace = target->active_ws;
+		wm_place_tile_at_slot(server, t, target, target->active_ws, saved_idx);
+	} else {
+		t->output = target;
+		t->workspace = target->active_ws;
+	}
 	wlr_scene_subsurface_tree_set_clip(&t->content_tree->node, NULL);
 	if (!wl_list_empty(&t->content_tree->children)) {
 		struct wlr_scene_node *sn = wl_container_of(t->content_tree->children.next, sn, link);
