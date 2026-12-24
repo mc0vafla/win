@@ -8139,9 +8139,9 @@ static struct wlr_buffer *create_show_desktop_star_buffer(int sz) {
 				double sa_a = sh_hits * inv_tot * 0.45;
 				double out_a = fa + sa_a * (1.0 - fa);
 				if (out_a > 0.0) {
-					double pr = 255.0 * fa;
-					double pg = 216.0 * fa;
-					double pb = 72.0 * fa;
+					double pr = 231.0 * fa;
+					double pg = 143.0 * fa;
+					double pb = 145.0 * fa;
 					uint32_t a = (uint32_t)(out_a * 255.0 + 0.5);
 					uint32_t r = (uint32_t)(pr + 0.5);
 					uint32_t g = (uint32_t)(pg + 0.5);
@@ -8187,9 +8187,18 @@ static void show_show_desktop_star(struct wm_server *server, struct wm_output *o
 static void toggle_show_desktop(struct wm_server *server) {
 	if (!server) return;
 	if (!server->show_desktop_active) {
-		struct wm_toplevel *ft = focused_wm_toplevel(server);
-		struct wm_output *focus_out = ft ? output_for_toplevel(ft) : current_cursor_output(server);
-		if (!focus_out) focus_out = current_cursor_output(server);
+		struct wm_output *focus_out = NULL;
+		struct wlr_output *wo = wlr_output_layout_output_at(server->output_layout, server->cursor->x, server->cursor->y);
+		if (wo) {
+			struct wm_output *o;
+			wl_list_for_each(o, &server->outputs, link) {
+				if (o->wlr_output == wo) { focus_out = o; break; }
+			}
+		}
+		if (!focus_out) {
+			struct wm_toplevel *ft = focused_wm_toplevel(server);
+			focus_out = ft ? output_for_toplevel(ft) : current_cursor_output(server);
+		}
 		server->show_desktop_active = true;
 		struct wm_toplevel *t;
 		wl_list_for_each(t, &server->toplevels, link) {
