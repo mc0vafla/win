@@ -10668,6 +10668,7 @@ static void toggle_launcher(struct wm_server *server) {
 static void hide_switcher(struct wm_server *server) {
 	if (!server->switcher_active && !server->sw_closing) return;
 	server->switcher_active = false;
+	update_pointer_constraint(server);
 	if (server->switcher_tree != NULL && !server->sw_closing) {
 		server->sw_closing = true;
 		server->sw_target_y = server->sw_anim_y - 14.0;
@@ -11284,6 +11285,7 @@ static void focus_toplevel_ex(struct wm_toplevel *toplevel, bool scroll_tiling) 
 		}
 		if (scroll_tiling && toplevel_is_tiled(toplevel)) layout_tiling(server, toplevel);
 		sync_pointer_to_focused(server, toplevel);
+		update_pointer_constraint(server);
 		return;
 	}
 	if (prev_surface != NULL) {
@@ -11381,6 +11383,7 @@ static void focus_toplevel_ex(struct wm_toplevel *toplevel, bool scroll_tiling) 
 		}
 	}
 	sync_pointer_to_focused(server, toplevel);
+	update_pointer_constraint(server);
 }
 
 static void focus_toplevel(struct wm_toplevel *toplevel) {
@@ -11430,6 +11433,7 @@ static void clear_window_focus(struct wm_server *server) {
 	server->client_cursor_hidden = false;
 	wlr_seat_keyboard_notify_clear_focus(server->seat);
 	wlr_seat_pointer_notify_clear_focus(server->seat);
+	update_pointer_constraint(server);
 	if (server->cursor_mode == CURSOR_PASSTHROUGH && !server->color_picker_mode && !server->screenshot_mode && !server->seat->drag) {
 		wlr_cursor_set_xcursor(server->cursor, server->cursor_mgr, "default");
 	}
@@ -11944,6 +11948,7 @@ static void switch_workspace(struct wm_server *server, struct wm_output *out, in
 	}
 	update_output_bar(server, out);
 	sync_fullscreen_bar_nodes(server);
+	update_pointer_constraint(server);
 	start_anim_loop(server);
 }
 
@@ -13670,6 +13675,46 @@ static void update_pointer_constraint(struct wm_server *server) {
 		next = wlr_pointer_constraints_v1_constraint_for_surface(
 			server->pointer_constraints, focused, server->seat);
 	}
+	if (!overlay_blocking && !next) {
+		struct wlr_surface *kbd_focused = server->seat->keyboard_state.focused_surface;
+		if (kbd_focused && kbd_focused != focused) {
+			struct wlr_pointer_constraint_v1 *kc = wlr_pointer_constraints_v1_constraint_for_surface(
+				server->pointer_constraints, kbd_focused, server->seat);
+			if (kc) {
+				struct wm_toplevel *kt;
+				wl_list_for_each(kt, &server->toplevels, link) {
+					if (kt->xdg_toplevel && kt->xdg_toplevel->base &&
+					    kt->xdg_toplevel->base->surface == kbd_focused &&
+					    kt->content_tree && !kt->minimized && !kt->closing) {
+						int lx = 0, ly = 0;
+						wlr_scene_node_coords(&kt->content_tree->node, &lx, &ly);
+						double sx = kbd_focused->current.width * 0.5;
+						double sy = kbd_focused->current.height * 0.5;
+						if (kc->type == WLR_POINTER_CONSTRAINT_V1_LOCKED &&
+						    kc->current.cursor_hint.enabled) {
+							sx = kc->current.cursor_hint.x;
+							sy = kc->current.cursor_hint.y;
+						} else {
+							pixman_box32_t ext = kc->region.extents;
+							if (ext.x2 > ext.x1 && ext.y2 > ext.y1) {
+								sx = (ext.x1 + ext.x2) * 0.5;
+								sy = (ext.y1 + ext.y2) * 0.5;
+							}
+						}
+						if (sx < 0.0) sx = 0.0;
+						if (sy < 0.0) sy = 0.0;
+						if (kbd_focused->current.width > 1 && sx > kbd_focused->current.width - 1.0) sx = kbd_focused->current.width - 1.0;
+						if (kbd_focused->current.height > 1 && sy > kbd_focused->current.height - 1.0) sy = kbd_focused->current.height - 1.0;
+						wlr_cursor_warp(server->cursor, NULL, lx + sx, ly + sy);
+						wlr_seat_pointer_notify_enter(server->seat, kbd_focused, sx, sy);
+						wlr_seat_pointer_notify_frame(server->seat);
+						next = kc;
+						break;
+					}
+				}
+			}
+		}
+	}
 	if (next == server->active_constraint) return;
 	if (server->active_constraint) {
 		struct wlr_pointer_constraint_v1 *old = server->active_constraint;
@@ -14113,6 +14158,28 @@ static void server_cursor_motion(struct wl_listener *listener, void *data) {
 		if (ny > max_y) ny = max_y;
 		dx = nx - sx;
 		dy = ny - sy;
+		struct wm_toplevel *ft;
+		wl_list_for_each(ft, &server->toplevels, link) {
+			if (ft->is_fullscreen && ft->xdg_toplevel && ft->xdg_toplevel->base &&
+			    ft->xdg_toplevel->base->surface == csurf) {
+				struct wm_output *fout = output_for_toplevel(ft);
+				if (fout && fout->wlr_output) {
+					struct wlr_box fob = {0};
+					wlr_output_layout_get_box(server->output_layout, fout->wlr_output, &fob);
+					if (fob.width > 0 && fob.height > 0) {
+						double fx = server->cursor->x + dx;
+						double fy = server->cursor->y + dy;
+						if (fx < fob.x) fx = fob.x;
+						if (fx > fob.x + fob.width - 1.0) fx = fob.x + fob.width - 1.0;
+						if (fy < fob.y) fy = fob.y;
+						if (fy > fob.y + fob.height - 1.0) fy = fob.y + fob.height - 1.0;
+						dx = fx - server->cursor->x;
+						dy = fy - server->cursor->y;
+					}
+				}
+				break;
+			}
+		}
 	}
 	if (server->cursor_mode == CURSOR_RESIZE && server->grabbed_toplevel) {
 		struct wm_output *rout = output_for_toplevel(server->grabbed_toplevel);
