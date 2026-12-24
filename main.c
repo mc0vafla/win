@@ -679,6 +679,22 @@ struct wm_server {
 	} notif_hits[4];
 	int notif_hit_count;
 	struct wm_output *notif_output;
+	struct {
+		uint32_t id;
+		struct wlr_scene_buffer *sb;
+		int w, h;
+		int btn_count;
+		struct {
+			int rx, ry, w, h;
+			char key[64];
+		} btns[4];
+		double x, target_x, vx;
+		double y, target_y, vy;
+		double alpha, target_alpha, va;
+		bool anim_x, anim_y, anim_a;
+		bool closing;
+	} notif_slots[8];
+	int notif_slot_count;
 
 	struct wlr_scene_tree *cc_tree;
 	struct wlr_scene_buffer *cc_buf;
@@ -712,12 +728,16 @@ struct wm_server {
 	int64_t power_lock_ms;
 
 	struct wlr_scene_tree *wifi_pw_tree;
-	bool wifi_pw_active;
+	bool wifi_pw_active, wifi_pw_closing;
 	char wifi_pw_ssid[64];
 	char wifi_pw_buf[128];
 	bool wifi_pw_show;
 	int wifi_pw_x, wifi_pw_y, wifi_pw_w, wifi_pw_h;
 	struct wm_output *wifi_pw_output;
+	double wifi_pw_anim_y, wifi_pw_target_y, wifi_pw_vel_y;
+	bool wifi_pw_animating;
+	double wifi_pw_alpha, wifi_pw_vel_alpha;
+	bool wifi_pw_animating_alpha;
 
 	struct wlr_scene_tree *pm_tree;
 	bool pm_active, pm_closing;
@@ -5930,28 +5950,50 @@ static int anim_timer_cb(void *data) {
 			if (btn_changed) render_control_center_ui(server);
 		}
 	}
-	if (server->notif_tree && (server->notif_animating || server->notif_animating_alpha)) {
-		if (server->notif_animating) {
-			server->notif_animating = step_spring(&server->notif_anim_x, server->notif_target_x, &server->notif_vel_x, &ui_spec, dt);
-			wlr_scene_node_set_position(&server->notif_tree->node, (int)llround(server->notif_anim_x), 0);
-			if (server->notif_animating) any_active = true;
-		}
-		if (server->notif_animating_alpha) {
-			double n_ta = server->notif_closing ? 0.0 : 1.0;
-			server->notif_animating_alpha = step_spring(&server->notif_alpha, n_ta, &server->notif_vel_alpha, &ui_spec, dt);
-			float a = (float)server->notif_alpha;
-			if (a < 0.0f) a = 0.0f;
-			if (a > 1.0f) a = 1.0f;
-			wlr_scene_node_for_each_buffer(&server->notif_tree->node, opacity_iter, &a);
-			if (server->notif_animating_alpha) {
-				any_active = true;
-			} else if (server->notif_closing) {
-				server->notif_closing = false;
-				if (server->notif_tree) {
-					wlr_scene_node_destroy(&server->notif_tree->node);
-					server->notif_tree = NULL;
-				}
+	if (server->notif_tree && server->notif_slot_count > 0) {
+		for (int si = 0; si < server->notif_slot_count; ) {
+			if (server->notif_slots[si].anim_x) {
+				server->notif_slots[si].anim_x = step_spring(&server->notif_slots[si].x, server->notif_slots[si].target_x, &server->notif_slots[si].vx, &ui_spec, dt);
 			}
+			if (server->notif_slots[si].anim_y) {
+				server->notif_slots[si].anim_y = step_spring(&server->notif_slots[si].y, server->notif_slots[si].target_y, &server->notif_slots[si].vy, &ui_spec, dt);
+			}
+			if (server->notif_slots[si].anim_a) {
+				server->notif_slots[si].anim_a = step_spring(&server->notif_slots[si].alpha, server->notif_slots[si].target_alpha, &server->notif_slots[si].va, &ui_spec, dt);
+			}
+			if (server->notif_slots[si].sb) {
+				wlr_scene_node_set_position(&server->notif_slots[si].sb->node, (int)llround(server->notif_slots[si].x), (int)llround(server->notif_slots[si].y));
+				float a = (float)server->notif_slots[si].alpha;
+				if (a < 0.0f) a = 0.0f;
+				if (a > 1.0f) a = 1.0f;
+				wlr_scene_buffer_set_opacity(server->notif_slots[si].sb, a);
+			}
+			if (server->notif_slots[si].anim_x || server->notif_slots[si].anim_y || server->notif_slots[si].anim_a) {
+				any_active = true;
+				si++;
+			} else if (server->notif_slots[si].closing) {
+				if (server->notif_slots[si].sb) wlr_scene_node_destroy(&server->notif_slots[si].sb->node);
+				for (int sj = si + 1; sj < server->notif_slot_count; sj++) server->notif_slots[sj - 1] = server->notif_slots[sj];
+				server->notif_slot_count--;
+			} else {
+				si++;
+			}
+		}
+		if (server->notif_slot_count == 0) {
+			server->notif_closing = false;
+			server->notif_animating = false;
+			server->notif_animating_alpha = false;
+			server->notif_output = NULL;
+			if (server->notif_tree) {
+				wlr_scene_node_destroy(&server->notif_tree->node);
+				server->notif_tree = NULL;
+			}
+		} else {
+			bool any_open = false;
+			for (int si = 0; si < server->notif_slot_count; si++) {
+				if (!server->notif_slots[si].closing) { any_open = true; break; }
+			}
+			server->notif_closing = !any_open;
 		}
 	}
 
@@ -6108,6 +6150,33 @@ static int anim_timer_cb(void *data) {
 				if (server->pk_tree) {
 					wlr_scene_node_destroy(&server->pk_tree->node);
 					server->pk_tree = NULL;
+				}
+			}
+		}
+	}
+
+	if ((server->wifi_pw_active || server->wifi_pw_closing) && server->wifi_pw_tree && (server->wifi_pw_animating || server->wifi_pw_animating_alpha)) {
+		if (server->wifi_pw_animating) {
+			server->wifi_pw_animating = step_spring(&server->wifi_pw_anim_y, server->wifi_pw_target_y, &server->wifi_pw_vel_y, &ui_spec, dt);
+			wlr_scene_node_set_position(&server->wifi_pw_tree->node, server->wifi_pw_x, (int)llround(server->wifi_pw_anim_y));
+			if (server->wifi_pw_animating) any_active = true;
+		}
+		if (server->wifi_pw_animating_alpha) {
+			double wp_ta = server->wifi_pw_closing ? 0.0 : 1.0;
+			server->wifi_pw_animating_alpha = step_spring(&server->wifi_pw_alpha, wp_ta, &server->wifi_pw_vel_alpha, &ui_spec, dt);
+			float a = (float)server->wifi_pw_alpha;
+			if (a < 0.0f) a = 0.0f;
+			if (a > 1.0f) a = 1.0f;
+			wlr_scene_node_for_each_buffer(&server->wifi_pw_tree->node, opacity_iter, &a);
+			if (server->wifi_pw_animating_alpha) {
+				any_active = true;
+			} else if (server->wifi_pw_closing) {
+				server->wifi_pw_closing = false;
+				server->wifi_pw_active = false;
+				server->wifi_pw_output = NULL;
+				if (server->wifi_pw_tree) {
+					wlr_scene_node_destroy(&server->wifi_pw_tree->node);
+					server->wifi_pw_tree = NULL;
 				}
 			}
 		}
@@ -15519,38 +15588,6 @@ static struct wm_output *wm_pin_output(struct wm_server *server, struct wm_outpu
 }
 
 static void render_notif_toasts(struct wm_server *server) {
-	bool had_notif = (server->notif_tree != NULL && !server->notif_closing);
-	int prev_vc = 0;
-	int64_t now0 = monotonic_ms();
-	for (int i = 0; i < server->notif_count; i++) {
-		if (server->notifs[i].toast_visible && (server->notifs[i].expire_ms <= 0 || now0 < server->notifs[i].expire_ms)) prev_vc++;
-	}
-	if (had_notif && (server->dnd || server->lock_active || server->lock_closing || prev_vc == 0)) {
-		server->notif_hit_count = 0;
-		server->notif_closing = true;
-		server->notif_target_x = 28.0;
-		server->notif_vel_x = 0.0;
-		server->notif_animating = true;
-		server->notif_vel_alpha = 0.0;
-		server->notif_animating_alpha = true;
-		start_anim_loop(server);
-		return;
-	}
-	if (server->notif_tree) {
-		wlr_scene_node_destroy(&server->notif_tree->node);
-		server->notif_tree = NULL;
-	}
-	server->notif_hit_count = 0;
-	if (server->dnd || server->lock_active || server->lock_closing || wl_list_empty(&server->outputs)) {
-		server->notif_output = NULL;
-		return;
-	}
-	struct wm_output *out = wm_pin_output(server, &server->notif_output, had_notif);
-	if (!out) return;
-	struct wlr_box ob;
-	wlr_output_layout_get_box(server->output_layout, out->wlr_output, &ob);
-	if (ob.width <= 0 || ob.height <= 0) return;
-
 	int vis_idx[8];
 	int vc = 0;
 	int64_t now = monotonic_ms();
@@ -15562,17 +15599,117 @@ static void render_notif_toasts(struct wm_server *server) {
 		}
 		vis_idx[vc++] = i;
 	}
-	if (vc == 0) {
+
+	bool hide_all = (server->dnd || server->lock_active || server->lock_closing || wl_list_empty(&server->outputs) || vc == 0);
+	if (hide_all) {
+		server->notif_hit_count = 0;
+		if (server->notif_tree && server->notif_slot_count > 0) {
+			bool any_closing = false;
+			for (int si = 0; si < server->notif_slot_count; si++) {
+				if (!server->notif_slots[si].closing) {
+					server->notif_slots[si].closing = true;
+					server->notif_slots[si].target_x = server->notif_slots[si].target_x + 44.0;
+					server->notif_slots[si].target_alpha = 0.0;
+					server->notif_slots[si].vx = 0.0;
+					server->notif_slots[si].va = 0.0;
+					server->notif_slots[si].anim_x = true;
+					server->notif_slots[si].anim_a = true;
+				}
+				any_closing = true;
+			}
+			if (any_closing) {
+				server->notif_closing = true;
+				server->notif_animating = true;
+				server->notif_animating_alpha = true;
+				start_anim_loop(server);
+				return;
+			}
+		}
+		if (server->notif_tree) {
+			wlr_scene_node_destroy(&server->notif_tree->node);
+			server->notif_tree = NULL;
+		}
+		server->notif_slot_count = 0;
+		server->notif_closing = false;
+		server->notif_animating = false;
+		server->notif_animating_alpha = false;
 		server->notif_output = NULL;
 		return;
 	}
 
+	bool had_live = (server->notif_tree != NULL && server->notif_slot_count > 0);
+	struct wm_output *out = wm_pin_output(server, &server->notif_output, had_live);
+	if (!out) return;
+	struct wlr_box ob;
+	wlr_output_layout_get_box(server->output_layout, out->wlr_output, &ob);
+	if (ob.width <= 0 || ob.height <= 0) return;
+
+	if (!server->notif_tree) {
+		server->notif_tree = wlr_scene_tree_create(&server->scene->tree);
+		wlr_scene_node_set_position(&server->notif_tree->node, 0, 0);
+		server->notif_slot_count = 0;
+	}
 	server->notif_closing = false;
-	server->notif_tree = wlr_scene_tree_create(&server->scene->tree);
+
+	bool matched[8];
+	memset(matched, 0, sizeof(matched));
+	server->notif_hit_count = 0;
+
 	int nw = 410, gap = 10;
 	int cur_y = ob.y + ob.height - 14;
+	int nx = ob.x + ob.width - nw - 14;
+	bool need_anim = false;
+
 	for (int k = 0; k < vc; k++) {
 		int ni = vis_idx[k];
+		uint32_t nid = server->notifs[ni].id;
+		int existing = -1;
+		for (int si = 0; si < server->notif_slot_count; si++) {
+			if (server->notif_slots[si].id == nid && !server->notif_slots[si].closing) {
+				existing = si;
+				break;
+			}
+		}
+
+		if (existing >= 0) {
+			matched[existing] = true;
+			int nh = server->notif_slots[existing].h;
+			cur_y -= nh;
+			if (fabs(server->notif_slots[existing].target_x - (double)nx) > 0.5) {
+				server->notif_slots[existing].target_x = (double)nx;
+				server->notif_slots[existing].anim_x = true;
+				need_anim = true;
+			}
+			if (fabs(server->notif_slots[existing].target_y - (double)cur_y) > 0.5) {
+				server->notif_slots[existing].target_y = (double)cur_y;
+				server->notif_slots[existing].anim_y = true;
+				need_anim = true;
+			}
+			if (server->notif_slots[existing].target_alpha < 0.99) {
+				server->notif_slots[existing].target_alpha = 1.0;
+				server->notif_slots[existing].anim_a = true;
+				need_anim = true;
+			}
+			server->notif_hits[k].id = nid;
+			server->notif_hits[k].x = nx;
+			server->notif_hits[k].y = cur_y;
+			server->notif_hits[k].w = server->notif_slots[existing].w;
+			server->notif_hits[k].h = nh;
+			server->notif_hits[k].btn_count = server->notif_slots[existing].btn_count;
+			for (int b = 0; b < server->notif_slots[existing].btn_count; b++) {
+				server->notif_hits[k].btns[b].x = nx + server->notif_slots[existing].btns[b].rx;
+				server->notif_hits[k].btns[b].y = cur_y + server->notif_slots[existing].btns[b].ry;
+				server->notif_hits[k].btns[b].w = server->notif_slots[existing].btns[b].w;
+				server->notif_hits[k].btns[b].h = server->notif_slots[existing].btns[b].h;
+				memcpy(server->notif_hits[k].btns[b].key,
+					server->notif_slots[existing].btns[b].key,
+					sizeof(server->notif_hits[k].btns[b].key));
+			}
+			server->notif_hit_count = k + 1;
+			cur_y -= gap;
+			continue;
+		}
+
 		int btn_idx[4];
 		int btn_cnt = 0;
 		for (int a = 0; a < server->notifs[ni].action_count && btn_cnt < 3; a++) {
@@ -15583,8 +15720,7 @@ static void render_notif_toasts(struct wm_server *server) {
 		}
 		int nh = (btn_cnt > 0) ? 104 : 74;
 		cur_y -= nh;
-		int nx = ob.x + ob.width - nw - 14;
-		server->notif_hits[k].id = server->notifs[ni].id;
+		server->notif_hits[k].id = nid;
 		server->notif_hits[k].x = nx;
 		server->notif_hits[k].y = cur_y;
 		server->notif_hits[k].w = nw;
@@ -15709,24 +15845,78 @@ static void render_notif_toasts(struct wm_server *server) {
 #endif
 		server->notif_hit_count = k + 1;
 		struct wm_pixel_buffer *buf = calloc(1, sizeof(*buf));
+		if (!buf) {
+			free(raw);
+			cur_y -= gap;
+			continue;
+		}
 		wlr_buffer_init(&buf->base, &pixel_buffer_impl, nw, nh);
 		buf->data = raw; buf->width = nw; buf->height = nh; buf->stride = stride;
 		struct wlr_scene_buffer *sb = wlr_scene_buffer_create(server->notif_tree, &buf->base);
 		wlr_buffer_drop(&buf->base);
-		wlr_scene_node_set_position(&sb->node, nx, cur_y);
+
+		if (server->notif_slot_count >= 8) {
+			int drop_idx = -1;
+			for (int si = 0; si < server->notif_slot_count; si++) {
+				if (server->notif_slots[si].closing) { drop_idx = si; break; }
+			}
+			if (drop_idx < 0) drop_idx = 0;
+			if (server->notif_slots[drop_idx].sb) wlr_scene_node_destroy(&server->notif_slots[drop_idx].sb->node);
+			for (int sj = drop_idx + 1; sj < server->notif_slot_count; sj++) server->notif_slots[sj - 1] = server->notif_slots[sj];
+			server->notif_slot_count--;
+		}
+		int nsi = server->notif_slot_count++;
+		memset(&server->notif_slots[nsi], 0, sizeof(server->notif_slots[nsi]));
+		server->notif_slots[nsi].id = nid;
+		server->notif_slots[nsi].sb = sb;
+		server->notif_slots[nsi].w = nw;
+		server->notif_slots[nsi].h = nh;
+		server->notif_slots[nsi].btn_count = server->notif_hits[k].btn_count;
+		for (int b = 0; b < server->notif_hits[k].btn_count; b++) {
+			server->notif_slots[nsi].btns[b].rx = server->notif_hits[k].btns[b].x - nx;
+			server->notif_slots[nsi].btns[b].ry = server->notif_hits[k].btns[b].y - cur_y;
+			server->notif_slots[nsi].btns[b].w = server->notif_hits[k].btns[b].w;
+			server->notif_slots[nsi].btns[b].h = server->notif_hits[k].btns[b].h;
+			memcpy(server->notif_slots[nsi].btns[b].key,
+				server->notif_hits[k].btns[b].key,
+				sizeof(server->notif_slots[nsi].btns[b].key));
+		}
+		server->notif_slots[nsi].x = (double)nx + 42.0;
+		server->notif_slots[nsi].target_x = (double)nx;
+		server->notif_slots[nsi].vx = 0.0;
+		server->notif_slots[nsi].y = (double)cur_y;
+		server->notif_slots[nsi].target_y = (double)cur_y;
+		server->notif_slots[nsi].vy = 0.0;
+		server->notif_slots[nsi].alpha = 0.0;
+		server->notif_slots[nsi].target_alpha = 1.0;
+		server->notif_slots[nsi].va = 0.0;
+		server->notif_slots[nsi].anim_x = true;
+		server->notif_slots[nsi].anim_y = false;
+		server->notif_slots[nsi].anim_a = true;
+		server->notif_slots[nsi].closing = false;
+		matched[nsi] = true;
+		wlr_scene_node_set_position(&sb->node, (int)llround(server->notif_slots[nsi].x), cur_y);
+		wlr_scene_buffer_set_opacity(sb, 0.0f);
+		need_anim = true;
 		cur_y -= gap;
 	}
-	if (!had_notif) {
-		server->notif_anim_x = 34.0;
-		server->notif_target_x = 0.0;
-		server->notif_vel_x = 0.0;
+
+	for (int si = 0; si < server->notif_slot_count; si++) {
+		if (!matched[si] && !server->notif_slots[si].closing) {
+			server->notif_slots[si].closing = true;
+			server->notif_slots[si].target_x = server->notif_slots[si].target_x + 44.0;
+			server->notif_slots[si].target_alpha = 0.0;
+			server->notif_slots[si].vx = 0.0;
+			server->notif_slots[si].va = 0.0;
+			server->notif_slots[si].anim_x = true;
+			server->notif_slots[si].anim_a = true;
+			need_anim = true;
+		}
+	}
+
+	if (need_anim) {
 		server->notif_animating = true;
-		server->notif_alpha = 0.0;
-		server->notif_vel_alpha = 0.0;
 		server->notif_animating_alpha = true;
-		wlr_scene_node_set_position(&server->notif_tree->node, (int)server->notif_anim_x, 0);
-		float a0 = 0.0f;
-		wlr_scene_node_for_each_buffer(&server->notif_tree->node, opacity_iter, &a0);
 		start_anim_loop(server);
 	}
 	wlr_scene_node_raise_to_top(&server->notif_tree->node);
@@ -16113,6 +16303,8 @@ static void hide_control_center(struct wm_server *server) {
 	server->cc_hover_btn = -1;
 	server->cc_scroll_drag = 0;
 	server->cc_hover_sb = 0;
+	server->wifi_scroll = 0;
+	server->notif_scroll = 0;
 	if (server->cc_tree && !server->cc_closing) {
 		server->cc_closing = true;
 		server->cc_target_y = server->cc_anim_y - 14.0;
@@ -16426,6 +16618,8 @@ static void render_control_center_ui(struct wm_server *server) {
 		server->cc_hover_btn = -1;
 		server->cc_scroll_drag = 0;
 		server->cc_hover_sb = 0;
+		server->wifi_scroll = 0;
+		server->notif_scroll = 0;
 		for (int bi = 0; bi < 4; bi++) {
 			server->cc_btn_anim[bi] = 0.0;
 			server->cc_btn_vel[bi] = 0.0;
@@ -16458,12 +16652,18 @@ static void render_control_center_ui(struct wm_server *server) {
 }
 
 static void hide_wifi_pw_modal(struct wm_server *server) {
+	if (!server->wifi_pw_active && !server->wifi_pw_closing) return;
 	server->wifi_pw_active = false;
 	server->wifi_pw_output = NULL;
 	server->wifi_pw_buf[0] = '\0';
-	if (server->wifi_pw_tree) {
-		wlr_scene_node_destroy(&server->wifi_pw_tree->node);
-		server->wifi_pw_tree = NULL;
+	if (server->wifi_pw_tree && !server->wifi_pw_closing) {
+		server->wifi_pw_closing = true;
+		server->wifi_pw_target_y = server->wifi_pw_anim_y - 14.0;
+		server->wifi_pw_vel_y = 0.0;
+		server->wifi_pw_animating = true;
+		server->wifi_pw_vel_alpha = 0.0;
+		server->wifi_pw_animating_alpha = true;
+		start_anim_loop(server);
 	}
 }
 
@@ -16508,7 +16708,7 @@ static void render_wifi_pw_modal(struct wm_server *server) {
 	char masked[136];
 	size_t plen = strlen(server->wifi_pw_buf);
 	if (plen == 0) {
-		snprintf(masked, sizeof(masked), "Password (empty if open)_");
+		snprintf(masked, sizeof(masked), "Password");
 	} else if (server->wifi_pw_show) {
 		snprintf(masked, sizeof(masked), "%.24s_", server->wifi_pw_buf);
 	} else {
@@ -16521,8 +16721,8 @@ static void render_wifi_pw_modal(struct wm_server *server) {
 #ifndef HAVE_PANGO
 	fb_draw_text(px, w, w, h, 16, 16, 2, 0xFFF2F0EC, title);
 	fb_draw_text(px, w, w, h, 24, 58, 2, plen ? 0xFFE6E4E0 : 0xFF88847E, masked);
-	fb_draw_text(px, w, w, h, 30, 111, 2, 0xFFE6E4E0, "Cancel");
-	fb_draw_text(px, w, w, h, w - 114, 111, 2, 0xFFF2F0EC, "Connect");
+	fb_draw_text(px, w, w, h, 16 + (100 - 6 * 12) / 2, 111, 2, 0xFFE6E4E0, "Cancel");
+	fb_draw_text(px, w, w, h, (w - 126) + (110 - 7 * 12) / 2, 111, 2, 0xFFF2F0EC, "Connect");
 #else
 	cairo_surface_t *surf = cairo_image_surface_create_for_data(raw, CAIRO_FORMAT_ARGB32, w, h, (int)stride);
 	cairo_t *cr = cairo_create(surf);
@@ -16535,9 +16735,17 @@ static void render_wifi_pw_modal(struct wm_server *server) {
 	pango_layout_set_text(layout, title, -1); cairo_move_to(cr, 16, 14); pango_cairo_show_layout(cr, layout);
 	if (plen == 0) cairo_set_source_rgba(cr, 0.55, 0.53, 0.50, 1.0);
 	pango_layout_set_text(layout, masked, -1); cairo_move_to(cr, 24, 55); pango_cairo_show_layout(cr, layout);
+	int tw = 0, th = 0;
+	pango_layout_set_width(layout, -1);
 	cairo_set_source_rgba(cr, 0.92, 0.91, 0.89, 1.0);
-	pango_layout_set_text(layout, "Cancel", -1); cairo_move_to(cr, 42, 108); pango_cairo_show_layout(cr, layout);
-	pango_layout_set_text(layout, "Connect", -1); cairo_move_to(cr, w - 102, 108); pango_cairo_show_layout(cr, layout);
+	pango_layout_set_text(layout, "Cancel", -1);
+	pango_layout_get_pixel_size(layout, &tw, &th);
+	cairo_move_to(cr, 16.0 + (100.0 - tw) / 2.0, 102.0 + (32.0 - th) / 2.0);
+	pango_cairo_show_layout(cr, layout);
+	pango_layout_set_text(layout, "Connect", -1);
+	pango_layout_get_pixel_size(layout, &tw, &th);
+	cairo_move_to(cr, (w - 126.0) + (110.0 - tw) / 2.0, 102.0 + (32.0 - th) / 2.0);
+	pango_cairo_show_layout(cr, layout);
 	pango_font_description_free(desc);
 	g_object_unref(layout);
 	cairo_destroy(cr);
@@ -16547,10 +16755,30 @@ static void render_wifi_pw_modal(struct wm_server *server) {
 	struct wm_pixel_buffer *buf = calloc(1, sizeof(*buf));
 	wlr_buffer_init(&buf->base, &pixel_buffer_impl, w, h);
 	buf->data = raw; buf->width = w; buf->height = h; buf->stride = stride;
+	bool first_open = !server->wifi_pw_active || server->wifi_pw_closing;
+	server->wifi_pw_closing = false;
 	server->wifi_pw_tree = wlr_scene_tree_create(&server->scene->tree);
 	wlr_scene_buffer_create(server->wifi_pw_tree, &buf->base);
 	wlr_buffer_drop(&buf->base);
-	wlr_scene_node_set_position(&server->wifi_pw_tree->node, bx, by);
+	if (first_open) {
+		server->wifi_pw_anim_y = by - 14.0;
+		server->wifi_pw_target_y = by;
+		server->wifi_pw_vel_y = 0.0;
+		server->wifi_pw_animating = true;
+		server->wifi_pw_alpha = 0.0;
+		server->wifi_pw_vel_alpha = 0.0;
+		server->wifi_pw_animating_alpha = true;
+		wlr_scene_node_set_position(&server->wifi_pw_tree->node, bx, (int)server->wifi_pw_anim_y);
+		float a0 = 0.0f;
+		wlr_scene_node_for_each_buffer(&server->wifi_pw_tree->node, opacity_iter, &a0);
+		start_anim_loop(server);
+	} else {
+		wlr_scene_node_set_position(&server->wifi_pw_tree->node, bx, (int)llround(server->wifi_pw_anim_y));
+		float a = (float)server->wifi_pw_alpha;
+		if (a < 0.0f) a = 0.0f;
+		if (a > 1.0f) a = 1.0f;
+		if (server->wifi_pw_animating_alpha) wlr_scene_node_for_each_buffer(&server->wifi_pw_tree->node, opacity_iter, &a);
+	}
 	wlr_scene_node_raise_to_top(&server->wifi_pw_tree->node);
 	if (server->warmth_tree && server->warmth_tree->node.enabled) {
 		wlr_scene_node_raise_to_top(&server->warmth_tree->node);
@@ -17061,7 +17289,7 @@ static void render_lock_screen(struct wm_server *server) {
 					if (server->lock_verifying) {
 						snprintf(masked, sizeof(masked), "Verifying...");
 					} else if (plen == 0) {
-						masked[0] = '\0';
+						snprintf(masked, sizeof(masked), "Password");
 					} else if (server->lock_pw_show) {
 						int lpos = server->lock_pw_pos;
 						if (lpos < 0) lpos = 0;
@@ -17108,7 +17336,8 @@ static void render_lock_screen(struct wm_server *server) {
 						pango_layout_set_single_paragraph_mode(layout, TRUE);
 						pango_layout_set_text(layout, masked, -1);
 						pango_layout_get_pixel_size(layout, &tw, &th);
-						cairo_set_source_rgba(cr, 0.96, 0.95, 0.93, 1.0);
+						if (plen == 0 && !server->lock_verifying) cairo_set_source_rgba(cr, 0.56, 0.54, 0.51, 1.0);
+						else cairo_set_source_rgba(cr, 0.96, 0.95, 0.93, 1.0);
 						cairo_move_to(cr, 36.0, 84.0 + (44.0 - th) / 2.0);
 						pango_cairo_show_layout(cr, layout);
 						pango_font_description_free(pdesc);
@@ -17121,7 +17350,7 @@ static void render_lock_screen(struct wm_server *server) {
 					int time_w = (int)strlen(time_str) * 24;
 					fb_draw_text(px, cw, cw, ch, (cw - time_w) / 2, 24, 4, 0xFFF5F2EE, time_str);
 					if (masked[0]) {
-						fb_draw_text(px, cw, cw - 36, ch, 36, 99, 2, 0xFFF5F2EE, masked);
+						fb_draw_text(px, cw, cw - 36, ch, 36, 99, 2, (plen == 0 && !server->lock_verifying) ? 0xFF8A827A : 0xFFF5F2EE, masked);
 					}
 #endif
 
@@ -17231,9 +17460,11 @@ static void start_lock_screen(struct wm_server *server) {
 	if (server->notif_tree) {
 		wlr_scene_node_destroy(&server->notif_tree->node);
 		server->notif_tree = NULL;
+		server->notif_slot_count = 0;
 		server->notif_closing = false;
 		server->notif_animating = false;
 		server->notif_animating_alpha = false;
+		server->notif_output = NULL;
 	}
 	server->color_picker_mode = false;
 
@@ -17876,6 +18107,8 @@ static void render_calendar_panel_ui(struct wm_server *server) {
 	if (!raw) return;
 	uint32_t *px = (uint32_t *)raw;
 
+	bool first_open = !server->cal_active || server->cal_closing;
+	if (first_open) server->cal_hover_btn = -1;
 	draw_rounded_panel_bg(px, w, h, server->cfg.canvas_color, server->cfg.accent_color, server->cfg.corner_radius);
 	uint32_t card_bg = 0xFF282522;
 	uint32_t btn_bg = 0xFF282522;
@@ -18003,13 +18236,11 @@ static void render_calendar_panel_ui(struct wm_server *server) {
 	struct wm_pixel_buffer *buf = calloc(1, sizeof(*buf));
 	wlr_buffer_init(&buf->base, &pixel_buffer_impl, w, h);
 	buf->data = raw; buf->width = w; buf->height = h; buf->stride = stride;
-	bool first_open = !server->cal_active || server->cal_closing;
 	server->cal_closing = false;
 	server->cal_tree = wlr_scene_tree_create(&server->scene->tree);
 	wlr_scene_buffer_create(server->cal_tree, &buf->base);
 	wlr_buffer_drop(&buf->base);
 	if (first_open) {
-		server->cal_hover_btn = -1;
 		server->cal_anim_y = by - 14.0;
 		server->cal_target_y = by;
 		server->cal_vel_y = 0.0;
