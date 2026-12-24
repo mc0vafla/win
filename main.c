@@ -4472,8 +4472,51 @@ static void get_tile_content_size(struct wm_toplevel *t, struct wm_output *out, 
 	*out_ch = ch;
 }
 
+static void clip_fullscreen_toplevel_to_output(struct wm_toplevel *t, struct wm_output *out) {
+	if (!t || !t->content_tree || !t->scene_tree || !out || !out->wlr_output) return;
+	struct wlr_box fob = {0};
+	wlr_output_layout_get_box(t->server->output_layout, out->wlr_output, &fob);
+	if (fob.width <= 0 || fob.height <= 0) return;
+	int tx = t->scene_tree->node.x + t->content_tree->node.x;
+	int ty = t->scene_tree->node.y + t->content_tree->node.y;
+	struct wlr_box clip = {
+		.x = fob.x - tx,
+		.y = fob.y - ty,
+		.width = fob.width,
+		.height = fob.height
+	};
+	wlr_scene_subsurface_tree_set_clip(&t->content_tree->node, &clip);
+	if (!wl_list_empty(&t->content_tree->children)) {
+		struct wlr_scene_node *sn = wl_container_of(t->content_tree->children.next, sn, link);
+		struct wlr_box geo = (t->xdg_toplevel && t->xdg_toplevel->base) ? t->xdg_toplevel->base->geometry : (struct wlr_box){0};
+		struct wlr_surface *surf = (t->xdg_toplevel && t->xdg_toplevel->base) ? t->xdg_toplevel->base->surface : NULL;
+		int surf_w = surf ? surf->current.width : 0;
+		int surf_h = surf ? surf->current.height : 0;
+		int sx0 = geo.x + clip.x;
+		int sy0 = geo.y + clip.y;
+		int sw0 = clip.width;
+		int sh0 = clip.height;
+		if (sx0 < 0) { sw0 += sx0; sx0 = 0; }
+		if (sy0 < 0) { sh0 += sy0; sy0 = 0; }
+		if (surf_w > 0 && sx0 + sw0 > surf_w) sw0 = surf_w - sx0;
+		if (surf_h > 0 && sy0 + sh0 > surf_h) sh0 = surf_h - sy0;
+		if (sw0 > 0 && sh0 > 0) {
+			struct wlr_box sub_clip = { .x = sx0, .y = sy0, .width = sw0, .height = sh0 };
+			wlr_scene_subsurface_tree_set_clip(sn, &sub_clip);
+		} else {
+			wlr_scene_subsurface_tree_set_clip(sn, NULL);
+		}
+	}
+}
+
 static void clip_toplevel_to_output(struct wm_toplevel *t, struct wm_output *out, const struct wlr_box *out_box) {
 	if (!t || !t->content_tree) return;
+	if (t->is_fullscreen && out && !t->server->overview_mode && !t->cross_output_anim &&
+	    !(t == t->server->grabbed_toplevel && t->server->cursor_mode == CURSOR_MOVE)) {
+		clip_fullscreen_toplevel_to_output(t, out);
+		wlr_scene_node_set_enabled(&t->content_tree->node, true);
+		return;
+	}
 	if (!out || !out->tiling_mode || t->server->overview_mode || t->is_fullscreen || t->maximized ||
 	    t->cross_output_anim ||
 	    (t == t->server->grabbed_toplevel && t->server->cursor_mode == CURSOR_MOVE)) {
@@ -11433,11 +11476,7 @@ static void toggle_maximize_toplevel(struct wm_toplevel *toplevel) {
 
 		toplevel->is_fullscreen = true;
 		toplevel->maximized = true;
-		wlr_scene_subsurface_tree_set_clip(&toplevel->content_tree->node, NULL);
-		if (!wl_list_empty(&toplevel->content_tree->children)) {
-			struct wlr_scene_node *sn = wl_container_of(toplevel->content_tree->children.next, sn, link);
-			wlr_scene_subsurface_tree_set_clip(sn, NULL);
-		}
+		clip_fullscreen_toplevel_to_output(toplevel, wm_out);
 		wlr_scene_node_set_enabled(&toplevel->content_tree->node, true);
 		wlr_scene_node_set_enabled(&toplevel->scene_tree->node, true);
 		wlr_scene_node_raise_to_top(&toplevel->scene_tree->node);
@@ -23441,6 +23480,7 @@ static void xdg_toplevel_map(struct wl_listener *listener, void *data) {
 				toplevel->target_x = fs_box.x;
 				toplevel->target_y = fs_box.y;
 				toplevel->animating_pos = false;
+				clip_fullscreen_toplevel_to_output(toplevel, fs_out);
 				update_toplevel_decorations(toplevel);
 				apply_toplevel_opacity(toplevel);
 				layout_tiling(server, NULL);
@@ -23652,6 +23692,7 @@ static void xdg_toplevel_commit(struct wl_listener *listener, void *data) {
 	if (toplevel->is_fullscreen && !toplevel->animating_alpha && toplevel->anim_alpha >= 0.999) {
 		struct wm_output *fout = output_for_toplevel(toplevel);
 		if (fout) {
+			clip_fullscreen_toplevel_to_output(toplevel, fout);
 			struct wlr_box fob = {0};
 			wlr_output_layout_get_box(server->output_layout, fout->wlr_output, &fob);
 			if (fob.width > 0 && fob.height > 0 && toplevel->frame_w == fob.width && toplevel->frame_h == fob.height) {
@@ -23858,6 +23899,7 @@ static void xdg_toplevel_request_fullscreen(
 		toplevel->target_x = out_box.x;
 		toplevel->target_y = out_box.y;
 		toplevel->animating_pos = false;
+		clip_fullscreen_toplevel_to_output(toplevel, out);
 		wlr_xdg_toplevel_set_size(toplevel->xdg_toplevel, out_box.width, out_box.height);
 		update_toplevel_decorations(toplevel);
 		apply_toplevel_opacity(toplevel);
