@@ -4963,6 +4963,112 @@ static void bar_fill_rect(uint32_t *px, int bw, int bh, int rx, int ry, int rw, 
 	}
 }
 
+static void ui_blend_px(uint32_t *px, int bw, int bh, int x, int y, uint32_t src_argb, double cov) {
+	if (x < 0 || y < 0 || x >= bw || y >= bh || cov <= 0.001) return;
+	if (cov > 1.0) cov = 1.0;
+	double sa = (((src_argb >> 24) & 0xFFu) / 255.0) * cov;
+	if (sa <= 0.001) return;
+	double sr = (((src_argb >> 16) & 0xFFu) / 255.0) * sa;
+	double sg = (((src_argb >> 8) & 0xFFu) / 255.0) * sa;
+	double sb = ((src_argb & 0xFFu) / 255.0) * sa;
+	uint32_t dst = px[y * bw + x];
+	double da = ((dst >> 24) & 0xFFu) / 255.0;
+	double dr = ((dst >> 16) & 0xFFu) / 255.0;
+	double dg = ((dst >> 8) & 0xFFu) / 255.0;
+	double db = (dst & 0xFFu) / 255.0;
+	double inv = 1.0 - sa;
+	double oa = sa + da * inv;
+	double or_c = sr + dr * inv;
+	double og_c = sg + dg * inv;
+	double ob_c = sb + db * inv;
+	if (oa > 1.0) oa = 1.0;
+	if (or_c > oa) or_c = oa;
+	if (og_c > oa) og_c = oa;
+	if (ob_c > oa) ob_c = oa;
+	px[y * bw + x] = ((uint32_t)llround(oa * 255.0) << 24) |
+		((uint32_t)llround(or_c * 255.0) << 16) |
+		((uint32_t)llround(og_c * 255.0) << 8) |
+		(uint32_t)llround(ob_c * 255.0);
+}
+
+static void ui_fill_rounded_rect(uint32_t *px, int bw, int bh, int rx, int ry, int rw, int rh, int rad, uint32_t col) {
+	if (rw <= 0 || rh <= 0) return;
+	int max_r = (rw < rh ? rw : rh) / 2;
+	if (rad < 0) rad = 0;
+	if (rad > max_r) rad = max_r;
+	int x0 = rx < 0 ? 0 : rx;
+	int y0 = ry < 0 ? 0 : ry;
+	int x1 = rx + rw > bw ? bw : rx + rw;
+	int y1 = ry + rh > bh ? bh : ry + rh;
+	for (int y = y0; y < y1; y++) {
+		int ly = y - ry;
+		if (rad > 0 && ly >= rad && ly < rh - rad) {
+			for (int x = x0; x < x1; x++) ui_blend_px(px, bw, bh, x, y, col, 1.0);
+			continue;
+		}
+		for (int x = x0; x < x1; x++) {
+			int lx = x - rx;
+			double dx = 0.0, dy = 0.0;
+			if (lx < rad) dx = (rad - 0.5) - lx;
+			else if (lx >= rw - rad) dx = lx - (rw - rad - 0.5);
+			if (ly < rad) dy = (rad - 0.5) - ly;
+			else if (ly >= rh - rad) dy = ly - (rh - rad - 0.5);
+			double cov = 1.0;
+			if (dx > 0.0 && dy > 0.0) {
+				double dist = sqrt(dx * dx + dy * dy);
+				cov = (double)rad - dist + 0.5;
+				if (cov < 0.0) cov = 0.0;
+				if (cov > 1.0) cov = 1.0;
+			}
+			if (cov > 0.001) ui_blend_px(px, bw, bh, x, y, col, cov);
+		}
+	}
+}
+
+static void ui_stroke_rounded_rect(uint32_t *px, int bw, int bh, int rx, int ry, int rw, int rh, int rad, uint32_t col) {
+	if (rw <= 2 || rh <= 2) return;
+	int max_r = (rw < rh ? rw : rh) / 2;
+	if (rad < 0) rad = 0;
+	if (rad > max_r) rad = max_r;
+	int x0 = rx < 0 ? 0 : rx;
+	int y0 = ry < 0 ? 0 : ry;
+	int x1 = rx + rw > bw ? bw : rx + rw;
+	int y1 = ry + rh > bh ? bh : ry + rh;
+	for (int y = y0; y < y1; y++) {
+		int ly = y - ry;
+		for (int x = x0; x < x1; x++) {
+			int lx = x - rx;
+			double dx = 0.0, dy = 0.0;
+			if (lx < rad) dx = (rad - 0.5) - lx;
+			else if (lx >= rw - rad) dx = lx - (rw - rad - 0.5);
+			if (ly < rad) dy = (rad - 0.5) - ly;
+			else if (ly >= rh - rad) dy = ly - (rh - rad - 0.5);
+			double cov = 0.0;
+			if (dx > 0.0 && dy > 0.0) {
+				double dist = sqrt(dx * dx + dy * dy);
+				double outer = (double)rad - dist + 0.5;
+				double inner = dist - (double)(rad - 1) + 0.5;
+				if (outer < 0.0) outer = 0.0;
+				if (outer > 1.0) outer = 1.0;
+				if (inner < 0.0) inner = 0.0;
+				if (inner > 1.0) inner = 1.0;
+				cov = outer < inner ? outer : inner;
+			} else if (lx == 0 || lx == rw - 1 || ly == 0 || ly == rh - 1) {
+				cov = 1.0;
+			}
+			if (cov > 0.001) ui_blend_px(px, bw, bh, x, y, col, cov);
+		}
+	}
+}
+
+static void ui_blend_hline(uint32_t *px, int bw, int bh, int x, int y, int len, uint32_t col) {
+	if (y < 0 || y >= bh || len <= 0) return;
+	for (int i = 0; i < len; i++) ui_blend_px(px, bw, bh, x + i, y, col, 1.0);
+}
+
+static void draw_rounded_panel_bg(uint32_t *px, int w, int h, const float *canvas_col, const float *accent_col, int rad);
+
+
 static struct wlr_buffer *render_bar_buffer(struct wm_server *server, struct wm_output *out, int w) {
 	(void)out;
 	int h = BAR_H;
@@ -7094,26 +7200,65 @@ static struct wlr_buffer *render_launcher_canvas(
 	cairo_surface_t *surf = cairo_image_surface_create_for_data(raw_px, CAIRO_FORMAT_ARGB32, w, h, stride_i);
 	cairo_t *cr = cairo_create(surf);
 
-	double r_ln = server->cfg.corner_radius > 0 ? (double)server->cfg.corner_radius : 8.0;
+	double r_ln = server->cfg.corner_radius > 0 ? (double)server->cfg.corner_radius : 10.0;
 	if (r_ln > 12.0) r_ln = 12.0;
+	double cc0 = server->cfg.canvas_color[0];
+	double cc1 = server->cfg.canvas_color[1];
+	double cc2 = server->cfg.canvas_color[2];
+	double ac0 = server->cfg.accent_color[0];
+	double ac1 = server->cfg.accent_color[1];
+	double ac2 = server->cfg.accent_color[2];
+
 	cairo_new_sub_path(cr);
 	cairo_arc(cr, w - r_ln - 0.5, r_ln + 0.5, r_ln, -M_PI / 2.0, 0.0);
 	cairo_arc(cr, w - r_ln - 0.5, h - r_ln - 0.5, r_ln, 0.0, M_PI / 2.0);
 	cairo_arc(cr, r_ln + 0.5, h - r_ln - 0.5, r_ln, M_PI / 2.0, M_PI);
 	cairo_arc(cr, r_ln + 0.5, r_ln + 0.5, r_ln, M_PI, 3.0 * M_PI / 2.0);
 	cairo_close_path(cr);
-	cairo_set_source_rgba(cr, server->cfg.canvas_color[0], server->cfg.canvas_color[1], server->cfg.canvas_color[2], 0.96);
+	cairo_pattern_t *bg_pat = cairo_pattern_create_linear(0, 0, 0, h);
+	cairo_pattern_add_color_stop_rgba(bg_pat, 0.0, fmin(1.0, cc0 * 1.08 + 0.015), fmin(1.0, cc1 * 1.08 + 0.015), fmin(1.0, cc2 * 1.08 + 0.015), 0.97);
+	cairo_pattern_add_color_stop_rgba(bg_pat, 1.0, cc0 * 0.92, cc1 * 0.92, cc2 * 0.92, 0.97);
+	cairo_set_source(cr, bg_pat);
 	cairo_fill_preserve(cr);
-	cairo_set_source_rgba(cr, server->cfg.accent_color[0], server->cfg.accent_color[1], server->cfg.accent_color[2], 0.84);
+	cairo_pattern_destroy(bg_pat);
+	cairo_pattern_t *bd_pat = cairo_pattern_create_linear(0, 0, 0, h);
+	cairo_pattern_add_color_stop_rgba(bd_pat, 0.0, ac0, ac1, ac2, 0.56);
+	cairo_pattern_add_color_stop_rgba(bd_pat, 1.0, ac0, ac1, ac2, 0.28);
+	cairo_set_source(cr, bd_pat);
+	cairo_set_line_width(cr, 1.0);
+	cairo_stroke(cr);
+	cairo_pattern_destroy(bd_pat);
+
+	cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, 0.07);
+	cairo_move_to(cr, r_ln + 2.0, 1.5);
+	cairo_line_to(cr, w - r_ln - 2.0, 1.5);
+	cairo_stroke(cr);
+
+	double sr = 8.0;
+	double sx = 12.0, sy = 12.0, sw = w - 24.0, sh = 34.0;
+	cairo_new_sub_path(cr);
+	cairo_arc(cr, sx + sw - sr, sy + sr, sr, -M_PI / 2.0, 0.0);
+	cairo_arc(cr, sx + sw - sr, sy + sh - sr, sr, 0.0, M_PI / 2.0);
+	cairo_arc(cr, sx + sr, sy + sh - sr, sr, M_PI / 2.0, M_PI);
+	cairo_arc(cr, sx + sr, sy + sr, sr, M_PI, 3.0 * M_PI / 2.0);
+	cairo_close_path(cr);
+	cairo_set_source_rgba(cr, 0.16, 0.15, 0.13, 0.96);
+	cairo_fill_preserve(cr);
+	if (server->launcher_query[0]) {
+		cairo_set_source_rgba(cr, ac0, ac1, ac2, 0.44);
+	} else {
+		cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, 0.10);
+	}
 	cairo_set_line_width(cr, 1.0);
 	cairo_stroke(cr);
 
-	cairo_set_source_rgba(cr, 0.16, 0.15, 0.13, 1.0);
-	cairo_rectangle(cr, 12, 12, w - 24, 34);
-	cairo_fill(cr);
+	cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, 0.07);
+	cairo_move_to(cr, 16.0, 50.5);
+	cairo_line_to(cr, w - 16.0, 50.5);
+	cairo_stroke(cr);
 
 	PangoLayout *layout = pango_cairo_create_layout(cr);
-	PangoFontDescription *desc = wm_pango_font_px(18.0, false);
+	PangoFontDescription *desc = wm_pango_font_px(17.0, false);
 	pango_layout_set_font_description(layout, desc);
 
 	char search_txt[160];
@@ -7122,11 +7267,11 @@ static struct wlr_buffer *render_launcher_canvas(
 		int qpos_r = server->launcher_cursor_pos;
 		if (qpos_r < 0) qpos_r = 0;
 		if (qpos_r > qlen_r) qpos_r = qlen_r;
-		snprintf(search_txt, sizeof(search_txt), "> %.*s_%s", qpos_r, server->launcher_query, server->launcher_query + qpos_r);
-		cairo_set_source_rgba(cr, 0.92, 0.93, 0.95, 1.0);
+		snprintf(search_txt, sizeof(search_txt), "> %.*s|%s", qpos_r, server->launcher_query, server->launcher_query + qpos_r);
+		cairo_set_source_rgba(cr, 0.94, 0.94, 0.96, 1.0);
 	} else {
 		snprintf(search_txt, sizeof(search_txt), "> Search apps or :emoji...");
-		cairo_set_source_rgba(cr, 0.50, 0.52, 0.56, 1.0);
+		cairo_set_source_rgba(cr, 0.56, 0.57, 0.60, 1.0);
 	}
 	pango_layout_set_text(layout, search_txt, -1);
 	cairo_move_to(cr, 22, 19);
@@ -7136,8 +7281,27 @@ static struct wlr_buffer *render_launcher_canvas(
 	for (int i = 0; i < match_count; i++) {
 		int ry = 56 + i * 38;
 		if (i + server->launcher_scroll == server->launcher_sel) {
-			cairo_set_source_rgba(cr, server->cfg.accent_color[0], server->cfg.accent_color[1], server->cfg.accent_color[2], 0.35);
-			cairo_rectangle(cr, 12, ry, w - 24, 34);
+			double rr = 7.0;
+			double rx = 12.0, ryy = (double)ry, rw = w - 24.0, rh = 34.0;
+			cairo_new_sub_path(cr);
+			cairo_arc(cr, rx + rw - rr, ryy + rr, rr, -M_PI / 2.0, 0.0);
+			cairo_arc(cr, rx + rw - rr, ryy + rh - rr, rr, 0.0, M_PI / 2.0);
+			cairo_arc(cr, rx + rr, ryy + rh - rr, rr, M_PI / 2.0, M_PI);
+			cairo_arc(cr, rx + rr, ryy + rr, rr, M_PI, 3.0 * M_PI / 2.0);
+			cairo_close_path(cr);
+			cairo_set_source_rgba(cr, ac0, ac1, ac2, 0.22);
+			cairo_fill_preserve(cr);
+			cairo_set_source_rgba(cr, ac0, ac1, ac2, 0.42);
+			cairo_set_line_width(cr, 1.0);
+			cairo_stroke(cr);
+			double px0 = rx + 2.5, py0 = ryy + 7.0, pw = 3.0, ph = rh - 14.0, pr = 1.5;
+			cairo_new_sub_path(cr);
+			cairo_arc(cr, px0 + pw - pr, py0 + pr, pr, -M_PI / 2.0, 0.0);
+			cairo_arc(cr, px0 + pw - pr, py0 + ph - pr, pr, 0.0, M_PI / 2.0);
+			cairo_arc(cr, px0 + pr, py0 + ph - pr, pr, M_PI / 2.0, M_PI);
+			cairo_arc(cr, px0 + pr, py0 + pr, pr, M_PI, 3.0 * M_PI / 2.0);
+			cairo_close_path(cr);
+			cairo_set_source_rgba(cr, ac0, ac1, ac2, 0.92);
 			cairo_fill(cr);
 		}
 		cairo_set_source_rgba(cr, 0.90, 0.91, 0.93, 1.0);
@@ -15907,8 +16071,13 @@ static void render_control_center_ui(struct wm_server *server) {
 		if (b0 > 255) b0 = 255;
 		uint32_t bc = (0xF5u << 24) | ((uint32_t)r0 << 16) | ((uint32_t)g0 << 8) | (uint32_t)b0;
 		int inset = (int)llround(pr * 2.0);
-		bar_fill_rect(px, w, h, btn_x[bi] + inset, btn_y[bi] + inset, half_w - inset * 2, 30 - inset * 2, bc);
+		int bx0 = btn_x[bi] + inset, by0 = btn_y[bi] + inset;
+		int bw0 = half_w - inset * 2, bh0 = 30 - inset * 2;
+		ui_fill_rounded_rect(px, w, h, bx0, by0, bw0, bh0, 8, bc);
+		ui_stroke_rounded_rect(px, w, h, bx0, by0, bw0, bh0, 8, btn_on[bi] ? 0x55FFFFFF : 0x18FFFFFF);
 	}
+
+	ui_blend_hline(px, w, h, 14, 114, w - 28, 0x18FFFFFF);
 
 	for (int i = 0; i < wf_vis; i++) {
 		int wi = server->wifi_scroll + i;
@@ -15918,16 +16087,19 @@ static void render_control_center_ui(struct wm_server *server) {
 			int r0 = ((rc >> 16) & 0xFF) + 18, g0 = ((rc >> 8) & 0xFF) + 18, b0 = (rc & 0xFF) + 18;
 			rc = (0xF5u << 24) | ((uint32_t)(r0 > 255 ? 255 : r0) << 16) | ((uint32_t)(g0 > 255 ? 255 : g0) << 8) | (uint32_t)(b0 > 255 ? 255 : b0);
 		}
-		bar_fill_rect(px, w, h, 14, ry, w - 28, 22, rc);
+		ui_fill_rounded_rect(px, w, h, 14, ry, w - 28, 22, 6, rc);
+		ui_stroke_rounded_rect(px, w, h, 14, ry, w - 28, 22, 6, w_acts[wi] ? 0x44FFFFFF : 0x12FFFFFF);
 	}
 	if (wc > 4) {
 		int track_h = 100;
 		int thumb_h = (track_h * 4) / wc;
 		if (thumb_h < 14) thumb_h = 14;
 		int thumb_y = 136 + ((track_h - thumb_h) * server->wifi_scroll) / max_wf_scroll;
-		bar_fill_rect(px, w, h, w - 10, 136, 3, track_h, 0x33FFFFFF);
-		bar_fill_rect(px, w, h, w - 10, thumb_y, 3, thumb_h, 0xAAFFFFFF);
+		ui_fill_rounded_rect(px, w, h, w - 10, 136, 4, track_h, 2, 0x24FFFFFF);
+		ui_fill_rounded_rect(px, w, h, w - 10, thumb_y, 4, thumb_h, 2, 0x88FFFFFF);
 	}
+
+	ui_blend_hline(px, w, h, 14, 248, w - 28, 0x18FFFFFF);
 
 	int max_n_scroll = server->notif_count > 3 ? server->notif_count - 3 : 0;
 	if (server->notif_scroll < 0) server->notif_scroll = 0;
@@ -15938,15 +16110,16 @@ static void render_control_center_ui(struct wm_server *server) {
 	for (int i = 0; i < n_show; i++) {
 		int ry = 282 + i * 40;
 		uint32_t rc = (server->cc_hover_btn == 30 + i) ? 0xFF36322E : card_off;
-		bar_fill_rect(px, w, h, 14, ry, w - 28, 36, rc);
+		ui_fill_rounded_rect(px, w, h, 14, ry, w - 28, 36, 7, rc);
+		ui_stroke_rounded_rect(px, w, h, 14, ry, w - 28, 36, 7, 0x14FFFFFF);
 	}
 	if (server->notif_count > 3) {
 		int track_h = 116;
 		int thumb_h = (track_h * 3) / server->notif_count;
 		if (thumb_h < 16) thumb_h = 16;
 		int thumb_y = 282 + ((track_h - thumb_h) * server->notif_scroll) / max_n_scroll;
-		bar_fill_rect(px, w, h, w - 10, 282, 3, track_h, 0x33FFFFFF);
-		bar_fill_rect(px, w, h, w - 10, thumb_y, 3, thumb_h, 0xAAFFFFFF);
+		ui_fill_rounded_rect(px, w, h, w - 10, 282, 4, track_h, 2, 0x24FFFFFF);
+		ui_fill_rounded_rect(px, w, h, w - 10, thumb_y, 4, thumb_h, 2, 0x88FFFFFF);
 	}
 
 	const char *pm_short = "Bal";
@@ -16342,9 +16515,12 @@ static void render_power_menu_ui(struct wm_server *server) {
 		((uint32_t)llround((bg[0]*0.45f + server->cfg.accent_color[0]*0.55f) * 245.0f) << 16) |
 		((uint32_t)llround((bg[1]*0.45f + server->cfg.accent_color[1]*0.55f) * 245.0f) << 8) |
 		(uint32_t)llround((bg[2]*0.45f + server->cfg.accent_color[2]*0.55f) * 245.0f);
+	ui_blend_hline(px, w, h, 14, 36, w - 28, 0x18FFFFFF);
 	for (int i = 0; i < 3; i++) {
 		int ry = 42 + i * 36;
-		bar_fill_rect(px, w, h, 12, ry, w - 24, 30, (i == server->pm_sel) ? sel_col : 0xFF282522);
+		bool sel = (i == server->pm_sel);
+		ui_fill_rounded_rect(px, w, h, 12, ry, w - 24, 30, 7, sel ? sel_col : 0xFF282522);
+		ui_stroke_rounded_rect(px, w, h, 12, ry, w - 24, 30, 7, sel ? 0x55FFFFFF : 0x14FFFFFF);
 	}
 
 #ifndef HAVE_PANGO
@@ -16989,19 +17165,29 @@ static void poll_mixer_async(struct wm_server *server) {
 }
 
 static void draw_rounded_panel_bg(uint32_t *px, int w, int h, const float *canvas_col, const float *accent_col, int rad) {
-	if (rad < 2) rad = 8;
+	if (rad < 2) rad = 10;
 	if (rad > 12) rad = 12;
-	float bg[4] = {canvas_col[0], canvas_col[1], canvas_col[2], 0.96f};
-	float bdr[4] = {accent_col[0], accent_col[1], accent_col[2], 0.84f};
-	uint32_t bg_u32 = ((uint32_t)llround(bg[3] * 255.0) << 24) |
-		((uint32_t)llround(bg[0] * bg[3] * 255.0) << 16) |
-		((uint32_t)llround(bg[1] * bg[3] * 255.0) << 8) |
-		(uint32_t)llround(bg[2] * bg[3] * 255.0);
-	uint32_t bdr_u32 = ((uint32_t)llround(bdr[3] * 255.0) << 24) |
-		((uint32_t)llround(bdr[0] * bdr[3] * 255.0) << 16) |
-		((uint32_t)llround(bdr[1] * bdr[3] * 255.0) << 8) |
-		(uint32_t)llround(bdr[2] * bdr[3] * 255.0);
+	double inv_h = h > 1 ? 1.0 / (double)(h - 1) : 0.0;
 	for (int y = 0; y < h; y++) {
+		double t = y * inv_h;
+		double lum = 1.07 - 0.14 * t;
+		double lift = 0.015 * (1.0 - t);
+		float bg[4] = {
+			(float)fmin(1.0, canvas_col[0] * lum + lift),
+			(float)fmin(1.0, canvas_col[1] * lum + lift),
+			(float)fmin(1.0, canvas_col[2] * lum + lift),
+			0.97f
+		};
+		float ba = (float)(0.56 - 0.28 * t);
+		float bdr[4] = {accent_col[0], accent_col[1], accent_col[2], ba};
+		uint32_t bg_u32 = ((uint32_t)llround(bg[3] * 255.0) << 24) |
+			((uint32_t)llround(bg[0] * bg[3] * 255.0) << 16) |
+			((uint32_t)llround(bg[1] * bg[3] * 255.0) << 8) |
+			(uint32_t)llround(bg[2] * bg[3] * 255.0);
+		uint32_t bdr_u32 = ((uint32_t)llround(bdr[3] * 255.0) << 24) |
+			((uint32_t)llround(bdr[0] * bdr[3] * 255.0) << 16) |
+			((uint32_t)llround(bdr[1] * bdr[3] * 255.0) << 8) |
+			(uint32_t)llround(bdr[2] * bdr[3] * 255.0);
 		if (y >= rad && y < h - rad && w > 2) {
 			uint32_t *row = px + y * w;
 			row[0] = bdr_u32;
@@ -17037,6 +17223,7 @@ static void draw_rounded_panel_bg(uint32_t *px, int w, int h, const float *canva
 			}
 		}
 	}
+	ui_blend_hline(px, w, h, rad + 1, 1, w - 2 * rad - 2, 0x14FFFFFF);
 }
 
 static void hide_volume_panel(struct wm_server *server) {
@@ -17126,16 +17313,17 @@ static void render_volume_panel_ui(struct wm_server *server) {
 		bool muted = (r == 0) ? out_muted : (r == 1 ? mic_muted : s_mute[r - 2]);
 		if (pct < 0) pct = 0;
 		if (pct > 100) pct = 100;
-		bar_fill_rect(px, w, h, w - 42, ry - 2, 26, 20, muted ? btn_m_on : btn_m_off);
+		ui_fill_rounded_rect(px, w, h, w - 42, ry - 2, 26, 20, 6, muted ? btn_m_on : btn_m_off);
+		ui_stroke_rounded_rect(px, w, h, w - 42, ry - 2, 26, 20, 6, muted ? 0x44FFFFFF : 0x14FFFFFF);
 		int sy = ry + 24;
 		int sw = w - 32;
-		bar_fill_rect(px, w, h, 16, sy, sw, 8, track_col);
+		ui_fill_rounded_rect(px, w, h, 16, sy, sw, 8, 4, track_col);
 		int fw = (sw * pct) / 100;
-		if (fw > 0) bar_fill_rect(px, w, h, 16, sy, fw, 8, muted ? muted_col : acc_col);
+		if (fw > 0) ui_fill_rounded_rect(px, w, h, 16, sy, fw, 8, 4, muted ? muted_col : acc_col);
 		int kx = 16 + fw - 4;
 		if (kx < 14) kx = 14;
 		if (kx > w - 24) kx = w - 24;
-		bar_fill_rect(px, w, h, kx, sy - 3, 8, 14, 0xFFF2F0EC);
+		ui_fill_rounded_rect(px, w, h, kx, sy - 3, 8, 14, 4, 0xFFF2F0EC);
 	}
 	uint32_t dev_act_col = ((uint32_t)0xF5u << 24) |
 		((uint32_t)llround((server->cfg.canvas_color[0]*0.45f + server->cfg.accent_color[0]*0.55f) * 245.0f) << 16) |
@@ -17143,7 +17331,8 @@ static void render_volume_panel_ui(struct wm_server *server) {
 		(uint32_t)llround((server->cfg.canvas_color[2]*0.45f + server->cfg.accent_color[2]*0.55f) * 245.0f);
 	for (int i = 0; i < oc; i++) {
 		int dy = out_y0 + 22 + i * 26;
-		bar_fill_rect(px, w, h, 14, dy, w - 28, 22, o_act[i] ? dev_act_col : 0xFF282522);
+		ui_fill_rounded_rect(px, w, h, 14, dy, w - 28, 22, 6, o_act[i] ? dev_act_col : 0xFF282522);
+		ui_stroke_rounded_rect(px, w, h, 14, dy, w - 28, 22, 6, o_act[i] ? 0x44FFFFFF : 0x12FFFFFF);
 	}
 
 #ifndef HAVE_PANGO
@@ -17531,8 +17720,11 @@ static void render_calendar_panel_ui(struct wm_server *server) {
 	uint32_t *px = (uint32_t *)raw;
 
 	draw_rounded_panel_bg(px, w, h, server->cfg.canvas_color, server->cfg.accent_color, server->cfg.corner_radius);
-	bar_fill_rect(px, w, h, 14, 12, 28, 24, 0xFF2E2A27);
-	bar_fill_rect(px, w, h, w - 42, 12, 28, 24, 0xFF2E2A27);
+	ui_fill_rounded_rect(px, w, h, 14, 12, 28, 24, 6, 0xFF2E2A27);
+	ui_stroke_rounded_rect(px, w, h, 14, 12, 28, 24, 6, 0x18FFFFFF);
+	ui_fill_rounded_rect(px, w, h, w - 42, 12, 28, 24, 6, 0xFF2E2A27);
+	ui_stroke_rounded_rect(px, w, h, w - 42, 12, 28, 24, 6, 0x18FFFFFF);
+	ui_blend_hline(px, w, h, 16, 65, w - 32, 0x18FFFFFF);
 
 	uint32_t acc_col = ((uint32_t)0xF5u << 24) |
 		((uint32_t)llround(server->cfg.accent_color[0] * 245.0f) << 16) |
@@ -17550,7 +17742,8 @@ static void render_calendar_panel_ui(struct wm_server *server) {
 		if (y == today_y && m == today_m && d == today_d) {
 			int cx = grid_x0 + col * cell_w + 3;
 			int cy = grid_y0 + row * cell_h + 1;
-			bar_fill_rect(px, w, h, cx, cy, cell_w - 6, cell_h - 4, acc_col);
+			ui_fill_rounded_rect(px, w, h, cx, cy, cell_w - 6, cell_h - 4, 6, acc_col);
+			ui_stroke_rounded_rect(px, w, h, cx, cy, cell_w - 6, cell_h - 4, 6, 0x44FFFFFF);
 		}
 	}
 
@@ -17781,9 +17974,9 @@ static void render_sys_panel_ui(struct wm_server *server) {
 		int pct = bars[i].pct;
 		if (pct < 0) pct = 0;
 		if (pct > 100) pct = 100;
-		bar_fill_rect(px, w, h, 16, sy, sw, 8, track_col);
+		ui_fill_rounded_rect(px, w, h, 16, sy, sw, 8, 4, track_col);
 		int fw = (sw * pct) / 100;
-		if (fw > 0) bar_fill_rect(px, w, h, 16, sy, fw, 8, acc_col);
+		if (fw > 0) ui_fill_rounded_rect(px, w, h, 16, sy, fw, 8, 4, acc_col);
 	}
 
 	long uh = up_s / 3600;
@@ -17934,7 +18127,8 @@ static void render_minimized_menu_ui(struct wm_server *server) {
 	for (int i = 0; i < show_cnt; i++) {
 		int ry = 42 + i * row_h;
 		if (i == server->min_sel) {
-			bar_fill_rect(px, w, h, 12, ry, w - 24, row_h - 4, hl_col);
+			ui_fill_rounded_rect(px, w, h, 12, ry, w - 24, row_h - 4, 6, hl_col);
+			ui_stroke_rounded_rect(px, w, h, 12, ry, w - 24, row_h - 4, 6, 0x44FFFFFF);
 		}
 		struct wm_toplevel *t = items[i];
 		if (!t->icon_buf && !t->icon_searched && t->xdg_toplevel && t->xdg_toplevel->app_id) {
@@ -18118,14 +18312,17 @@ static void render_polkit_modal(struct wm_server *server) {
 		}
 	}
 
-	bar_fill_rect(px, w, h, 18, 114, w - 36, 36, 0xFF242220);
+	ui_fill_rounded_rect(px, w, h, 18, 114, w - 36, 36, 7, 0xFF242220);
+	ui_stroke_rounded_rect(px, w, h, 18, 114, w - 36, 36, 7, 0x33FFFFFF);
 	uint32_t btn_cancel = 0xFF2E2A27;
 	uint32_t btn_ok = ((uint32_t)0xF5u << 24) |
 		((uint32_t)llround((bg[0]*0.45f + server->cfg.accent_color[0]*0.55f) * 245.0f) << 16) |
 		((uint32_t)llround((bg[1]*0.45f + server->cfg.accent_color[1]*0.55f) * 245.0f) << 8) |
 		(uint32_t)llround((bg[2]*0.45f + server->cfg.accent_color[2]*0.55f) * 245.0f);
-	bar_fill_rect(px, w, h, 18, 174, 110, 32, btn_cancel);
-	bar_fill_rect(px, w, h, w - 186, 174, 168, 32, btn_ok);
+	ui_fill_rounded_rect(px, w, h, 18, 174, 110, 32, 7, btn_cancel);
+	ui_stroke_rounded_rect(px, w, h, 18, 174, 110, 32, 7, 0x18FFFFFF);
+	ui_fill_rounded_rect(px, w, h, w - 186, 174, 168, 32, 7, btn_ok);
+	ui_stroke_rounded_rect(px, w, h, w - 186, 174, 168, 32, 7, 0x44FFFFFF);
 
 	char user_line[96];
 	snprintf(user_line, sizeof(user_line), "User: %s", server->pk_user[0] ? server->pk_user : "root");
