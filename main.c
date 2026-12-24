@@ -5259,6 +5259,12 @@ static int autostart_timer_cb(void *data) {
 	return 0;
 }
 
+static void wm_save_tile_slot(struct wm_server *server, struct wm_toplevel *t, struct wm_output *out, int ws);
+static int wm_find_tile_slot(const struct wm_toplevel *t, struct wm_output *out, int ws);
+static void wm_place_tile_at_slot(struct wm_server *server, struct wm_toplevel *t, struct wm_output *out, int ws, int target_idx);
+static void effective_deco_insets(struct wm_server *server, struct wm_toplevel *toplevel, int *bpx_out, int *tbh_out);
+static void process_cursor_motion(struct wm_server *server, uint32_t time);
+
 static int anim_timer_cb(void *data) {
 	struct wm_server *server = data;
 	if (server->session && !server->session->active) return 0;
