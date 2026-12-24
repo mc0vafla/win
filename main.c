@@ -9988,7 +9988,7 @@ static void apply_toplevel_opacity(struct wm_toplevel *t) {
 	wlr_scene_node_for_each_buffer(&t->content_tree->node, opacity_iter, &a);
 
 	const float *base_bcol = t->active
-		? t->server->cfg.border_color
+		? (t->server->overview_mode ? t->server->cfg.accent_color : t->server->cfg.border_color)
 		: t->server->cfg.inactive_border_color;
 	float bcol[4] = { base_bcol[0], base_bcol[1], base_bcol[2], base_bcol[3] * a };
 	float bp[4] = { bcol[0] * bcol[3], bcol[1] * bcol[3], bcol[2] * bcol[3], bcol[3] };
@@ -11053,7 +11053,7 @@ static void create_toplevel_decorations(struct wm_toplevel *toplevel) {
 static void update_toplevel_decorations(struct wm_toplevel *toplevel) {
 	struct wm_server *server = toplevel->server;
 	if (server->overview_mode) {
-		const float *obcol = toplevel->active ? server->cfg.border_color : server->cfg.inactive_border_color;
+		const float *obcol = toplevel->active ? server->cfg.accent_color : server->cfg.inactive_border_color;
 		set_rect_color_premul(toplevel->border_top, obcol);
 		set_rect_color_premul(toplevel->border_bottom, obcol);
 		set_rect_color_premul(toplevel->border_left, obcol);
@@ -12466,7 +12466,8 @@ static void layout_overview(struct wm_server *server) {
 				int tx = ov_tiling ? (start_x + cur_x) : (start_x + (int)llround(rel_x * ws_sc));
 				int ty = ov_tiling ? (wy + (ws_h - sh) / 2) : (wy + (int)llround(rel_y * ws_sc));
 
-				bool ov_vis = !t->closing && (t->cross_output_anim || !(tx + sw <= out_box.x || tx >= out_box.x + out_box.width));
+				bool no_clip = t->cross_output_anim || t->animating_pos;
+				bool ov_vis = !t->closing && (no_clip || !(tx + sw <= out_box.x || tx >= out_box.x + out_box.width));
 				wlr_scene_subsurface_tree_set_clip(&t->content_tree->node, NULL);
 				int sn_x = 0, sn_y = 0;
 				if (!wl_list_empty(&t->content_tree->children)) {
@@ -12486,13 +12487,13 @@ static void layout_overview(struct wm_server *server) {
 				set_rect_color_premul(t->border_bottom, obcol);
 				set_rect_color_premul(t->border_left, obcol);
 				set_rect_color_premul(t->border_right, obcol);
-				int b_l = t->cross_output_anim ? 0 : (out_box.x - tx); if (b_l < 0) b_l = 0;
-				int b_r = t->cross_output_anim ? sw : ((out_box.x + out_box.width) - tx); if (b_r > sw) b_r = sw;
+				int b_l = no_clip ? 0 : (out_box.x - tx); if (b_l < 0) b_l = 0;
+				int b_r = no_clip ? sw : ((out_box.x + out_box.width) - tx); if (b_r > sw) b_r = sw;
 				int b_w = b_r > b_l ? b_r - b_l : 1;
-				wlr_scene_node_set_enabled(&t->border_top->node, t->cross_output_anim || b_r > b_l);
-				wlr_scene_node_set_enabled(&t->border_bottom->node, t->cross_output_anim || b_r > b_l);
-				wlr_scene_node_set_enabled(&t->border_left->node, t->cross_output_anim || tx >= out_box.x);
-				wlr_scene_node_set_enabled(&t->border_right->node, t->cross_output_anim || tx + sw <= out_box.x + out_box.width);
+				wlr_scene_node_set_enabled(&t->border_top->node, no_clip || b_r > b_l);
+				wlr_scene_node_set_enabled(&t->border_bottom->node, no_clip || b_r > b_l);
+				wlr_scene_node_set_enabled(&t->border_left->node, no_clip || tx >= out_box.x);
+				wlr_scene_node_set_enabled(&t->border_right->node, no_clip || tx + sw <= out_box.x + out_box.width);
 				wlr_scene_node_set_position(&t->border_top->node, b_l, 0);
 				wlr_scene_rect_set_size(t->border_top, b_w, bth);
 				wlr_scene_node_set_position(&t->border_bottom->node, b_l, sh > bth ? sh - bth : 0);
@@ -21387,6 +21388,16 @@ static void move_focused_to_monitor(struct wm_server *server, int dir) {
 	wlr_seat_pointer_notify_clear_focus(server->seat);
 	wlr_seat_pointer_notify_frame(server->seat);
 	wlr_cursor_warp(server->cursor, NULL, tb.x + tb.width / 2.0, tb.y + tb.height / 2.0);
+	if (server->overview_mode) {
+		if (!t->animating_pos) {
+			t->anim_x = t->scene_tree->node.x;
+			t->anim_y = t->scene_tree->node.y;
+			t->vel_x = 0.0;
+			t->vel_y = 0.0;
+		}
+		t->cross_output_anim = true;
+		t->ws_y_anim = false;
+	}
 	wlr_scene_node_set_enabled(&t->scene_tree->node, true);
 	wlr_scene_node_set_enabled(&t->content_tree->node, true);
 	focus_toplevel(t);
