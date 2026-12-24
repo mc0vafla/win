@@ -4476,34 +4476,71 @@ static void clip_fullscreen_toplevel_to_output(struct wm_toplevel *t, struct wm_
 	if (!t || !t->content_tree || !t->scene_tree || !out || !out->wlr_output) return;
 	struct wlr_box fob = {0};
 	wlr_output_layout_get_box(t->server->output_layout, out->wlr_output, &fob);
-	if (fob.width <= 0 || fob.height <= 0) return;
+	if (fob.width <= 0 || fob.height <= 0) {
+		wlr_scene_subsurface_tree_set_clip(&t->content_tree->node, NULL);
+		if (!wl_list_empty(&t->content_tree->children)) {
+			struct wlr_scene_node *sn = wl_container_of(t->content_tree->children.next, sn, link);
+			wlr_scene_subsurface_tree_set_clip(sn, NULL);
+		}
+		return;
+	}
+	struct wlr_box geo = (t->xdg_toplevel && t->xdg_toplevel->base) ? t->xdg_toplevel->base->geometry : (struct wlr_box){0};
+	struct wlr_surface *surf = (t->xdg_toplevel && t->xdg_toplevel->base) ? t->xdg_toplevel->base->surface : NULL;
+	int surf_w = surf ? surf->current.width : 0;
+	int surf_h = surf ? surf->current.height : 0;
+	if (surf_w <= 0 || surf_h <= 0) {
+		wlr_scene_subsurface_tree_set_clip(&t->content_tree->node, NULL);
+		if (!wl_list_empty(&t->content_tree->children)) {
+			struct wlr_scene_node *sn = wl_container_of(t->content_tree->children.next, sn, link);
+			wlr_scene_subsurface_tree_set_clip(sn, NULL);
+		}
+		return;
+	}
+	int cw = geo.width > 0 ? geo.width : surf_w;
+	int ch = geo.height > 0 ? geo.height : surf_h;
 	int tx = t->scene_tree->node.x + t->content_tree->node.x;
 	int ty = t->scene_tree->node.y + t->content_tree->node.y;
-	struct wlr_box clip = {
-		.x = fob.x - tx,
-		.y = fob.y - ty,
-		.width = fob.width,
-		.height = fob.height
-	};
-	wlr_scene_subsurface_tree_set_clip(&t->content_tree->node, &clip);
-	if (!wl_list_empty(&t->content_tree->children)) {
-		struct wlr_scene_node *sn = wl_container_of(t->content_tree->children.next, sn, link);
-		struct wlr_box geo = (t->xdg_toplevel && t->xdg_toplevel->base) ? t->xdg_toplevel->base->geometry : (struct wlr_box){0};
-		struct wlr_surface *surf = (t->xdg_toplevel && t->xdg_toplevel->base) ? t->xdg_toplevel->base->surface : NULL;
-		int surf_w = surf ? surf->current.width : 0;
-		int surf_h = surf ? surf->current.height : 0;
-		int sx0 = geo.x + clip.x;
-		int sy0 = geo.y + clip.y;
-		int sw0 = clip.width;
-		int sh0 = clip.height;
-		if (sx0 < 0) { sw0 += sx0; sx0 = 0; }
-		if (sy0 < 0) { sh0 += sy0; sy0 = 0; }
-		if (surf_w > 0 && sx0 + sw0 > surf_w) sw0 = surf_w - sx0;
-		if (surf_h > 0 && sy0 + sh0 > surf_h) sh0 = surf_h - sy0;
-		if (sw0 > 0 && sh0 > 0) {
-			struct wlr_box sub_clip = { .x = sx0, .y = sy0, .width = sw0, .height = sh0 };
-			wlr_scene_subsurface_tree_set_clip(sn, &sub_clip);
-		} else {
+	int c_l = fob.x - tx;
+	if (c_l < 0) c_l = 0;
+	int c_r = (fob.x + fob.width) - tx;
+	if (c_r > cw) c_r = cw;
+	int c_t = fob.y - ty;
+	if (c_t < 0) c_t = 0;
+	int c_b = (fob.y + fob.height) - ty;
+	if (c_b > ch) c_b = ch;
+	if (c_r <= c_l || c_b <= c_t) {
+		wlr_scene_subsurface_tree_set_clip(&t->content_tree->node, NULL);
+		if (!wl_list_empty(&t->content_tree->children)) {
+			struct wlr_scene_node *sn = wl_container_of(t->content_tree->children.next, sn, link);
+			wlr_scene_subsurface_tree_set_clip(sn, NULL);
+		}
+		return;
+	}
+	bool has_csd_margin = (geo.x > 0 || geo.y > 0 || geo.width < surf_w || geo.height < surf_h);
+	if (c_l > 0 || c_r < cw || c_t > 0 || c_b < ch || has_csd_margin) {
+		struct wlr_box clip = { .x = c_l, .y = c_t, .width = c_r - c_l, .height = c_b - c_t };
+		wlr_scene_subsurface_tree_set_clip(&t->content_tree->node, &clip);
+		if (!wl_list_empty(&t->content_tree->children)) {
+			struct wlr_scene_node *sn = wl_container_of(t->content_tree->children.next, sn, link);
+			int sx0 = geo.x + c_l;
+			int sy0 = geo.y + c_t;
+			int sw0 = c_r - c_l;
+			int sh0 = c_b - c_t;
+			if (sx0 < 0) { sw0 += sx0; sx0 = 0; }
+			if (sy0 < 0) { sh0 += sy0; sy0 = 0; }
+			if (sx0 + sw0 > surf_w) sw0 = surf_w - sx0;
+			if (sy0 + sh0 > surf_h) sh0 = surf_h - sy0;
+			if (sw0 > 0 && sh0 > 0) {
+				struct wlr_box sub_clip = { .x = sx0, .y = sy0, .width = sw0, .height = sh0 };
+				wlr_scene_subsurface_tree_set_clip(sn, &sub_clip);
+			} else {
+				wlr_scene_subsurface_tree_set_clip(sn, NULL);
+			}
+		}
+	} else {
+		wlr_scene_subsurface_tree_set_clip(&t->content_tree->node, NULL);
+		if (!wl_list_empty(&t->content_tree->children)) {
+			struct wlr_scene_node *sn = wl_container_of(t->content_tree->children.next, sn, link);
 			wlr_scene_subsurface_tree_set_clip(sn, NULL);
 		}
 	}
