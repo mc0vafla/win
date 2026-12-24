@@ -4815,7 +4815,9 @@ static void layout_tiling(struct wm_server *server, struct wm_toplevel *focused_
 			if (t == server->grabbed_toplevel && server->cursor_mode == CURSOR_MOVE) {
 				continue;
 			}
-			t->target_x = tx;
+			double final_tx = out_box.x + TILING_GAP + cur_x - out->target_scroll_x;
+			double use_tx = t->cross_output_anim ? final_tx : tx;
+			t->target_x = use_tx;
 			t->target_y = ty;
 			t->pos_anim_spec = server->cfg.anims.window_movement;
 			if (!t->animating_pos) {
@@ -4823,17 +4825,16 @@ static void layout_tiling(struct wm_server *server, struct wm_toplevel *focused_
 				t->anim_y = t->scene_tree->node.y;
 			}
 			int actual_fw = (t->frame_w > fw) ? t->frame_w : fw;
-			double final_tx = out_box.x + TILING_GAP + cur_x - out->target_scroll_x;
 			bool cur_in_view = !(t->anim_x + actual_fw <= out_box.x || t->anim_x >= out_box.x + out_box.width);
 			bool target_in_view = !(final_tx + actual_fw <= out_box.x || final_tx >= out_box.x + out_box.width);
-			bool in_view = !(tx + actual_fw <= out_box.x || tx >= out_box.x + out_box.width) || cur_in_view || target_in_view;
+			bool in_view = t->cross_output_anim || !(tx + actual_fw <= out_box.x || tx >= out_box.x + out_box.width) || cur_in_view || target_in_view;
 			if (!t->hiding_after_anim) {
 				wlr_scene_node_set_enabled(&t->scene_tree->node, in_view && !t->hidden_by_show_desktop);
 			}
 			if (in_view && (t->animating_alpha || t->anim_alpha < 0.999)) apply_toplevel_opacity(t);
-			bool dx_far = fabs(t->anim_x - tx) > 0.5;
+			bool dx_far = fabs(t->anim_x - use_tx) > 0.5;
 			bool dy_far = fabs(t->anim_y - ty) > 0.5;
-			if (out->scroll_animating && !t->ws_y_anim && !t->animating_pos) {
+			if (out->scroll_animating && !t->ws_y_anim && !t->animating_pos && !t->cross_output_anim) {
 				t->anim_x = tx;
 				t->vel_x = 0.0;
 				dx_far = false;
@@ -4844,12 +4845,12 @@ static void layout_tiling(struct wm_server *server, struct wm_toplevel *focused_
 				clip_toplevel_to_output(t, out, &out_box);
 				start_anim_loop(server);
 			} else {
-				t->anim_x = tx;
+				t->anim_x = use_tx;
 				t->anim_y = ty;
 				t->vel_x = 0.0;
 				t->vel_y = 0.0;
 				t->animating_pos = false;
-				wlr_scene_node_set_position(&t->scene_tree->node, (int)llround(tx), (int)llround(ty));
+				wlr_scene_node_set_position(&t->scene_tree->node, (int)llround(use_tx), (int)llround(ty));
 				clip_toplevel_to_output(t, out, &out_box);
 			}
 
@@ -5431,7 +5432,7 @@ static int anim_timer_cb(void *data) {
 				if (w < 120) w = 120;
 				if (w > max_w) w = max_w;
 				int fw = w + 2 * TILING_ACTIVE_BORDER_PX;
-				t->target_x = out_box.x + TILING_GAP + cur_x - out->scroll_x;
+				t->target_x = out_box.x + TILING_GAP + cur_x - (t->cross_output_anim ? out->target_scroll_x : out->scroll_x);
 				t->target_y = out_box.y + TILING_GAP;
 				if ((out->scroll_animating || abs(t->scene_tree->node.x - (int)llround(t->target_x)) >= 1) && (!t->animating_pos || t->ws_y_anim) && !t->cross_output_anim && !(t == server->grabbed_toplevel && server->cursor_mode == CURSOR_MOVE)) {
 					t->anim_x = t->target_x;
@@ -13009,6 +13010,11 @@ static void reset_cursor_mode(struct wm_server *server) {
 				}
 			}
 			wl_list_insert(ins_before->prev, &t->tile_link);
+			t->anim_x = t->scene_tree->node.x;
+			t->anim_y = t->scene_tree->node.y;
+			t->vel_x = 0.0;
+			t->vel_y = 0.0;
+			t->animating_pos = false;
 			t->cross_output_anim = true;
 			server->cursor_mode = CURSOR_PASSTHROUGH;
 			server->grabbed_toplevel = NULL;
@@ -21150,6 +21156,7 @@ static void move_focused_to_monitor(struct wm_server *server, int dir) {
 				t->vel_x = 0.0;
 				t->vel_y = 0.0;
 			}
+			t->cross_output_anim = true;
 			t->target_x = tb.x;
 			t->target_y = tb.y;
 			t->pos_anim_spec = server->cfg.anims.window_movement;
@@ -21165,6 +21172,7 @@ static void move_focused_to_monitor(struct wm_server *server, int dir) {
 				t->vel_x = 0.0;
 				t->vel_y = 0.0;
 			}
+			t->cross_output_anim = true;
 			t->target_x = ob.x;
 			t->target_y = ob.y;
 			t->pos_anim_spec = server->cfg.anims.window_movement;
@@ -21172,6 +21180,14 @@ static void move_focused_to_monitor(struct wm_server *server, int dir) {
 			start_anim_loop(server);
 		}
 	} else if (toplevel_is_tiled(t)) {
+		if (!t->animating_pos) {
+			t->anim_x = t->scene_tree->node.x;
+			t->anim_y = t->scene_tree->node.y;
+			t->vel_x = 0.0;
+			t->vel_y = 0.0;
+		}
+		t->cross_output_anim = true;
+		t->ws_y_anim = false;
 		if (t->xdg_toplevel) {
 			wlr_xdg_toplevel_set_tiled(t->xdg_toplevel, WLR_EDGE_TOP | WLR_EDGE_BOTTOM | WLR_EDGE_LEFT | WLR_EDGE_RIGHT);
 			if (server->overview_mode) {
@@ -21189,6 +21205,7 @@ static void move_focused_to_monitor(struct wm_server *server, int dir) {
 				t->vel_x = 0.0;
 				t->vel_y = 0.0;
 			}
+			t->cross_output_anim = true;
 			t->target_x = fx;
 			t->target_y = fy;
 			t->pos_anim_spec = server->cfg.anims.window_movement;
@@ -21200,9 +21217,12 @@ static void move_focused_to_monitor(struct wm_server *server, int dir) {
 	wlr_seat_pointer_notify_clear_focus(server->seat);
 	wlr_seat_pointer_notify_frame(server->seat);
 	wlr_cursor_warp(server->cursor, NULL, tb.x + tb.width / 2.0, tb.y + tb.height / 2.0);
+	wlr_scene_node_set_enabled(&t->scene_tree->node, true);
+	wlr_scene_node_set_enabled(&t->content_tree->node, true);
 	focus_toplevel(t);
 	layout_tiling(server, t);
 	if (server->overview_mode) layout_overview(server);
+	if (!t->animating_pos) t->cross_output_anim = false;
 	process_cursor_motion(server, (uint32_t)monotonic_ms());
 	wlr_seat_pointer_notify_frame(server->seat);
 	wl_display_flush_clients(server->wl_display);
