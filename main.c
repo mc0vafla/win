@@ -4138,6 +4138,7 @@ static void desktop_sync_visibility(struct wm_server *server);
 static void poll_mixer_async(struct wm_server *server);
 static void render_notif_toasts(struct wm_server *server);
 static void render_control_center_ui(struct wm_server *server);
+static bool cc_update_scroll_from_y(struct wm_server *server, int which, int ly);
 static void render_power_menu_ui(struct wm_server *server);
 static void hide_power_menu(struct wm_server *server);
 static void render_polkit_modal(struct wm_server *server);
