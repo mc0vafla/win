@@ -23746,9 +23746,19 @@ static void xdg_toplevel_map(struct wl_listener *listener, void *data) {
 		update_toplevel_decorations(toplevel);
 	}
 	apply_toplevel_opacity(toplevel);
+	struct wm_toplevel *prev_focused = focused_wm_toplevel(server);
+	struct wm_output *prev_out = (prev_focused && !prev_focused->closing && !prev_focused->minimized) ? output_for_toplevel(prev_focused) : NULL;
+	struct wm_output *new_out = output_for_toplevel(toplevel);
+	bool keep_other_mon_focus = (prev_out && new_out && prev_out != new_out);
 	bool on_active_ws = (!toplevel->output || toplevel->workspace == toplevel->output->active_ws);
 	if (on_active_ws) {
-		focus_toplevel(toplevel);
+		if (keep_other_mon_focus) {
+			wlr_scene_node_set_enabled(&toplevel->scene_tree->node, !toplevel->hidden_by_show_desktop);
+			if (toplevel_is_tiled(toplevel) && !server->overview_mode) layout_tiling(server, NULL);
+			set_toplevel_deco_active(toplevel, false);
+		} else {
+			focus_toplevel(toplevel);
+		}
 	} else if (!server->overview_mode) {
 		wlr_scene_node_set_enabled(&toplevel->scene_tree->node, false);
 		toplevel->animating_pos = false;
@@ -23770,9 +23780,9 @@ static void xdg_toplevel_map(struct wl_listener *listener, void *data) {
 			effective_output_box(server, tout, &ob);
 			clip_toplevel_to_output(toplevel, tout, &ob);
 		}
-		sync_pointer_to_focused(server, toplevel);
+		if (!keep_other_mon_focus) sync_pointer_to_focused(server, toplevel);
 	}
-	server->last_hover_toplevel = toplevel;
+	if (!keep_other_mon_focus) server->last_hover_toplevel = toplevel;
 	if (toplevel->pending_fullscreen || toplevel->xdg_toplevel->requested.fullscreen) {
 		toplevel->pending_fullscreen = false;
 		struct wm_output *fs_out = output_for_wlr_output(server, toplevel->xdg_toplevel->requested.fullscreen_output);
@@ -23818,7 +23828,7 @@ static void xdg_toplevel_map(struct wl_listener *listener, void *data) {
 				update_toplevel_decorations(toplevel);
 				apply_toplevel_opacity(toplevel);
 				layout_tiling(server, NULL);
-				focus_toplevel_ex(toplevel, false);
+				if (!(prev_out && fs_out != prev_out)) focus_toplevel_ex(toplevel, false);
 				sync_fullscreen_bar_nodes(server);
 				wlr_output_schedule_frame(fs_out->wlr_output);
 				wl_display_flush_clients(server->wl_display);
