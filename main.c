@@ -1246,21 +1246,6 @@ static struct wlr_buffer *wrap_raw_pixels(struct wm_raw_pixels *rp) {
 }
 
 #ifdef HAVE_PANGO
-static struct wlr_buffer *wlr_buffer_from_cairo(cairo_surface_t *surf) {
-	if (!surf) return NULL;
-	cairo_surface_flush(surf);
-	int w = cairo_image_surface_get_width(surf);
-	int h = cairo_image_surface_get_height(surf);
-	int stride = cairo_image_surface_get_stride(surf);
-	const uint8_t *src = cairo_image_surface_get_data(surf);
-	if (w <= 0 || h <= 0 || stride <= 0 || !src) return NULL;
-	uint8_t *raw = malloc((size_t)h * (size_t)stride);
-	if (!raw) return NULL;
-	memcpy(raw, src, (size_t)h * (size_t)stride);
-	struct wm_raw_pixels rp = { raw, w, h, (size_t)stride };
-	return wrap_raw_pixels(&rp);
-}
-
 static PangoFontDescription *wm_pango_font_px(double px, bool bold) {
 	PangoFontDescription *desc = pango_font_description_new();
 	pango_font_description_set_family(desc, "Departure Mono, DepartureMono Nerd Font, Noto Color Emoji, emoji, Monospace");
@@ -4335,6 +4320,18 @@ static void destroy_worker_pool(struct wm_server *server) {
 	for (int i = 0; i < server->worker_count; i++) {
 		pthread_join(server->workers[i], NULL);
 	}
+	while (server->task_head) {
+		struct wm_task *t = server->task_head;
+		server->task_head = t->next;
+		if (t->payload) {
+			if (t->type == TASK_POLKIT_AUTH || t->type == TASK_LOCK_AUTH) {
+				memset(t->payload, 0, strlen(t->payload));
+			}
+			free(t->payload);
+		}
+		free(t);
+	}
+	server->task_tail = NULL;
 	while (server->wp_done_head) {
 		struct wm_wp_result *c = server->wp_done_head;
 		server->wp_done_head = c->next;
@@ -6926,7 +6923,11 @@ static struct wlr_buffer *render_launcher_canvas(
 	int match_count
 ) {
 #ifdef HAVE_PANGO
-	cairo_surface_t *surf = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, w, h);
+	int stride_i = cairo_format_stride_for_width(CAIRO_FORMAT_ARGB32, w);
+	if (stride_i <= 0 || h <= 0) return NULL;
+	uint8_t *raw_px = calloc((size_t)h, (size_t)stride_i);
+	if (!raw_px) return NULL;
+	cairo_surface_t *surf = cairo_image_surface_create_for_data(raw_px, CAIRO_FORMAT_ARGB32, w, h, stride_i);
 	cairo_t *cr = cairo_create(surf);
 
 	double r_ln = server->cfg.corner_radius > 0 ? (double)server->cfg.corner_radius : 8.0;
@@ -6991,20 +6992,11 @@ static struct wlr_buffer *render_launcher_canvas(
 	pango_font_description_free(desc);
 	g_object_unref(layout);
 	cairo_surface_flush(surf);
-
-	size_t stride = (size_t)cairo_image_surface_get_stride(surf);
-	uint8_t *copy = malloc(stride * (size_t)h);
-	memcpy(copy, cairo_image_surface_get_data(surf), stride * (size_t)h);
 	cairo_destroy(cr);
 	cairo_surface_destroy(surf);
 
-	struct wm_pixel_buffer *buf = calloc(1, sizeof(*buf));
-	wlr_buffer_init(&buf->base, &pixel_buffer_impl, w, h);
-	buf->data = copy;
-	buf->width = w;
-	buf->height = h;
-	buf->stride = stride;
-	return &buf->base;
+	struct wm_raw_pixels rp = { raw_px, w, h, (size_t)stride_i };
+	return wrap_raw_pixels(&rp);
 #else
 	size_t stride = (size_t)w * 4;
 	uint8_t *raw = calloc((size_t)h, stride);
@@ -7466,8 +7458,9 @@ static void desktop_save_positions_ws(struct wm_server *server, int ws) {
 	snprintf(cdir, sizeof(cdir), "%.512s/.cache/win", home);
 	mkdir(cdir, 0755);
 
-	struct desktop_saved_pos_table tbl;
-	desktop_load_saved_pos_table(ws, &tbl);
+	struct desktop_saved_pos_table *tbl = calloc(1, sizeof(*tbl));
+	if (!tbl) return;
+	desktop_load_saved_pos_table(ws, tbl);
 	for (int i = 0; i < server->desktop_item_count; i++) {
 		if (server->desktop_items[i].ws != ws) continue;
 		const char *key = server->desktop_items[i].is_trash ? "__TRASH__" : server->desktop_items[i].name;
@@ -7475,21 +7468,21 @@ static void desktop_save_positions_ws(struct wm_server *server, int ws) {
 		                     server->desktop_items[i].output->wlr_output->name)
 		                    ? server->desktop_items[i].output->wlr_output->name : "";
 		bool found = false;
-		for (int k = 0; k < tbl.count; k++) {
-			if (strcmp(tbl.entries[k].name, key) == 0) {
-				tbl.entries[k].x = server->desktop_items[i].x;
-				tbl.entries[k].y = server->desktop_items[i].y;
-				if (oname[0]) snprintf(tbl.entries[k].output_name, sizeof(tbl.entries[k].output_name), "%s", oname);
+		for (int k = 0; k < tbl->count; k++) {
+			if (strcmp(tbl->entries[k].name, key) == 0) {
+				tbl->entries[k].x = server->desktop_items[i].x;
+				tbl->entries[k].y = server->desktop_items[i].y;
+				if (oname[0]) snprintf(tbl->entries[k].output_name, sizeof(tbl->entries[k].output_name), "%s", oname);
 				found = true;
 				break;
 			}
 		}
-		if (!found && tbl.count < 260) {
-			snprintf(tbl.entries[tbl.count].name, sizeof(tbl.entries[tbl.count].name), "%s", key);
-			tbl.entries[tbl.count].x = server->desktop_items[i].x;
-			tbl.entries[tbl.count].y = server->desktop_items[i].y;
-			snprintf(tbl.entries[tbl.count].output_name, sizeof(tbl.entries[tbl.count].output_name), "%s", oname);
-			tbl.count++;
+		if (!found && tbl->count < 260) {
+			snprintf(tbl->entries[tbl->count].name, sizeof(tbl->entries[tbl->count].name), "%s", key);
+			tbl->entries[tbl->count].x = server->desktop_items[i].x;
+			tbl->entries[tbl->count].y = server->desktop_items[i].y;
+			snprintf(tbl->entries[tbl->count].output_name, sizeof(tbl->entries[tbl->count].output_name), "%s", oname);
+			tbl->count++;
 		}
 	}
 
@@ -7500,15 +7493,19 @@ static void desktop_save_positions_ws(struct wm_server *server, int ws) {
 		snprintf(path, sizeof(path), "%s/desktop_positions_ws%d.txt", cdir, ws);
 	}
 	FILE *f = fopen(path, "w");
-	if (!f) return;
-	for (int k = 0; k < tbl.count; k++) {
-		if (tbl.entries[k].output_name[0]) {
-			fprintf(f, "%s\t%d\t%d\t%s\n", tbl.entries[k].name, tbl.entries[k].x, tbl.entries[k].y, tbl.entries[k].output_name);
+	if (!f) {
+		free(tbl);
+		return;
+	}
+	for (int k = 0; k < tbl->count; k++) {
+		if (tbl->entries[k].output_name[0]) {
+			fprintf(f, "%s\t%d\t%d\t%s\n", tbl->entries[k].name, tbl->entries[k].x, tbl->entries[k].y, tbl->entries[k].output_name);
 		} else {
-			fprintf(f, "%s\t%d\t%d\n", tbl.entries[k].name, tbl.entries[k].x, tbl.entries[k].y);
+			fprintf(f, "%s\t%d\t%d\n", tbl->entries[k].name, tbl->entries[k].x, tbl->entries[k].y);
 		}
 	}
 	fclose(f);
+	free(tbl);
 }
 
 static void desktop_save_moved_positions_ws(int ws, const char *out_name, char names[][256], const int *xs, const int *ys, int cnt) {
@@ -7521,25 +7518,26 @@ static void desktop_save_moved_positions_ws(int ws, const char *out_name, char n
 	snprintf(cdir, sizeof(cdir), "%.512s/.cache/win", home);
 	mkdir(cdir, 0755);
 
-	struct desktop_saved_pos_table tbl;
-	desktop_load_saved_pos_table(ws, &tbl);
+	struct desktop_saved_pos_table *tbl = calloc(1, sizeof(*tbl));
+	if (!tbl) return;
+	desktop_load_saved_pos_table(ws, tbl);
 	for (int m = 0; m < cnt; m++) {
 		bool found = false;
-		for (int k = 0; k < tbl.count; k++) {
-			if (strcmp(tbl.entries[k].name, names[m]) == 0) {
-				tbl.entries[k].x = xs[m];
-				tbl.entries[k].y = ys[m];
-				if (out_name && out_name[0]) snprintf(tbl.entries[k].output_name, sizeof(tbl.entries[k].output_name), "%s", out_name);
+		for (int k = 0; k < tbl->count; k++) {
+			if (strcmp(tbl->entries[k].name, names[m]) == 0) {
+				tbl->entries[k].x = xs[m];
+				tbl->entries[k].y = ys[m];
+				if (out_name && out_name[0]) snprintf(tbl->entries[k].output_name, sizeof(tbl->entries[k].output_name), "%s", out_name);
 				found = true;
 				break;
 			}
 		}
-		if (!found && tbl.count < 260) {
-			snprintf(tbl.entries[tbl.count].name, sizeof(tbl.entries[tbl.count].name), "%.*s", (int)sizeof(tbl.entries[tbl.count].name) - 1, names[m]);
-			tbl.entries[tbl.count].x = xs[m];
-			tbl.entries[tbl.count].y = ys[m];
-			if (out_name && out_name[0]) snprintf(tbl.entries[tbl.count].output_name, sizeof(tbl.entries[tbl.count].output_name), "%s", out_name);
-			tbl.count++;
+		if (!found && tbl->count < 260) {
+			snprintf(tbl->entries[tbl->count].name, sizeof(tbl->entries[tbl->count].name), "%.*s", (int)sizeof(tbl->entries[tbl->count].name) - 1, names[m]);
+			tbl->entries[tbl->count].x = xs[m];
+			tbl->entries[tbl->count].y = ys[m];
+			if (out_name && out_name[0]) snprintf(tbl->entries[tbl->count].output_name, sizeof(tbl->entries[tbl->count].output_name), "%s", out_name);
+			tbl->count++;
 		}
 	}
 
@@ -7550,15 +7548,19 @@ static void desktop_save_moved_positions_ws(int ws, const char *out_name, char n
 		snprintf(path, sizeof(path), "%s/desktop_positions_ws%d.txt", cdir, ws);
 	}
 	FILE *f = fopen(path, "w");
-	if (!f) return;
-	for (int k = 0; k < tbl.count; k++) {
-		if (tbl.entries[k].output_name[0]) {
-			fprintf(f, "%s\t%d\t%d\t%s\n", tbl.entries[k].name, tbl.entries[k].x, tbl.entries[k].y, tbl.entries[k].output_name);
+	if (!f) {
+		free(tbl);
+		return;
+	}
+	for (int k = 0; k < tbl->count; k++) {
+		if (tbl->entries[k].output_name[0]) {
+			fprintf(f, "%s\t%d\t%d\t%s\n", tbl->entries[k].name, tbl->entries[k].x, tbl->entries[k].y, tbl->entries[k].output_name);
 		} else {
-			fprintf(f, "%s\t%d\t%d\n", tbl.entries[k].name, tbl.entries[k].x, tbl.entries[k].y);
+			fprintf(f, "%s\t%d\t%d\n", tbl->entries[k].name, tbl->entries[k].x, tbl->entries[k].y);
 		}
 	}
 	fclose(f);
+	free(tbl);
 }
 
 static void desktop_save_positions(struct wm_server *server) {
@@ -7600,11 +7602,12 @@ static struct wlr_buffer *render_desktop_item_buf(
 	int cell_h
 ) {
 #ifdef HAVE_PANGO
-	cairo_surface_t *surf = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, cell_w, cell_h);
+	int stride_i = cairo_format_stride_for_width(CAIRO_FORMAT_ARGB32, cell_w);
+	if (stride_i <= 0 || cell_h <= 0) return NULL;
+	uint8_t *raw_px = calloc((size_t)cell_h, (size_t)stride_i);
+	if (!raw_px) return NULL;
+	cairo_surface_t *surf = cairo_image_surface_create_for_data(raw_px, CAIRO_FORMAT_ARGB32, cell_w, cell_h, stride_i);
 	cairo_t *cr = cairo_create(surf);
-	cairo_set_operator(cr, CAIRO_OPERATOR_SOURCE);
-	cairo_set_source_rgba(cr, 0, 0, 0, 0);
-	cairo_paint(cr);
 	cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
 
 	double ix = (cell_w - icon_sz) * 0.5;
@@ -7732,10 +7735,11 @@ static struct wlr_buffer *render_desktop_item_buf(
 
 	pango_font_description_free(desc);
 	g_object_unref(layout);
-	struct wlr_buffer *buf = wlr_buffer_from_cairo(surf);
+	cairo_surface_flush(surf);
 	cairo_destroy(cr);
 	cairo_surface_destroy(surf);
-	return buf;
+	struct wm_raw_pixels rp = { raw_px, cell_w, cell_h, (size_t)stride_i };
+	return wrap_raw_pixels(&rp);
 #else
 	size_t stride = (size_t)cell_w * 4;
 	uint8_t *raw = calloc((size_t)cell_h, stride);
@@ -8007,8 +8011,9 @@ static void desktop_rescan_ws(struct wm_server *server, int ws) {
 	if (cell_w < 108) cell_w = 108;
 	int cell_h = icon_sz + 58;
 
-	struct desktop_saved_pos_table pos_tbl;
-	desktop_load_saved_pos_table(ws, &pos_tbl);
+	struct desktop_saved_pos_table *pos_tbl = calloc(1, sizeof(*pos_tbl));
+	if (!pos_tbl) return;
+	desktop_load_saved_pos_table(ws, pos_tbl);
 	int gx = ob.x + 24;
 	int gy = ob.y + BAR_H + 24;
 	struct wm_output *placed_out[256];
@@ -8029,7 +8034,7 @@ static void desktop_rescan_ws(struct wm_server *server, int ws) {
 			int sx = 0, sy = 0;
 			char saved_oname[64] = "";
 			struct wm_output *item_out = first_o;
-			if (desktop_lookup_saved_pos(&pos_tbl, ent->d_name, &sx, &sy, saved_oname, sizeof(saved_oname))) {
+			if (desktop_lookup_saved_pos(pos_tbl, ent->d_name, &sx, &sy, saved_oname, sizeof(saved_oname))) {
 				struct wm_output *so = NULL;
 				if (saved_oname[0]) {
 					struct wm_output *oit;
@@ -8142,7 +8147,7 @@ static void desktop_rescan_ws(struct wm_server *server, int ws) {
 		int sx = 0, sy = 0;
 		char saved_oname[64] = "";
 		struct wm_output *item_out = first_o;
-		if (desktop_lookup_saved_pos(&pos_tbl, "__TRASH__", &sx, &sy, saved_oname, sizeof(saved_oname))) {
+		if (desktop_lookup_saved_pos(pos_tbl, "__TRASH__", &sx, &sy, saved_oname, sizeof(saved_oname))) {
 			struct wm_output *so = NULL;
 			if (saved_oname[0]) {
 				struct wm_output *oit;
@@ -8225,6 +8230,7 @@ static void desktop_rescan_ws(struct wm_server *server, int ws) {
 			wlr_scene_node_set_enabled(&server->desktop_rb_bdr[b]->node, false);
 		}
 	}
+	free(pos_tbl);
 	wlr_scene_node_place_above(&server->desktop_tree->node, &server->bg_tree->node);
 	desktop_sync_visibility(server);
 }
@@ -8588,7 +8594,7 @@ static void desktop_make_unique_path(const char *dir, const char *base, bool is_
 
 struct desktop_clip_source {
 	struct wlr_data_source base;
-	char paths[256][768];
+	char (*paths)[768];
 	int count;
 	bool is_cut;
 };
@@ -8620,6 +8626,7 @@ static void desktop_clip_source_send(struct wlr_data_source *wlr_src, const char
 
 static void desktop_clip_source_destroy(struct wlr_data_source *wlr_src) {
 	struct desktop_clip_source *src = wl_container_of(wlr_src, src, base);
+	free(src->paths);
 	free(src);
 }
 
@@ -8640,6 +8647,11 @@ static void desktop_copy_selected(struct wm_server *server, bool is_cut) {
 	if (server->desktop_clip_count > 0 && server->seat && server->wl_display) {
 		struct desktop_clip_source *csrc = calloc(1, sizeof(*csrc));
 		if (csrc) {
+			csrc->paths = calloc((size_t)server->desktop_clip_count, sizeof(*csrc->paths));
+			if (!csrc->paths) {
+				free(csrc);
+				return;
+			}
 			wlr_data_source_init(&csrc->base, &desktop_clip_source_impl);
 			csrc->count = server->desktop_clip_count;
 			csrc->is_cut = is_cut;
@@ -8913,7 +8925,10 @@ static void render_desktop_menu_ui(struct wm_server *server) {
 
 	struct wlr_buffer *buf = NULL;
 #ifdef HAVE_PANGO
-	cairo_surface_t *surf = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, w, h);
+	int stride_dm = cairo_format_stride_for_width(CAIRO_FORMAT_ARGB32, w);
+	uint8_t *raw_dm = (stride_dm > 0 && h > 0) ? calloc((size_t)h, (size_t)stride_dm) : NULL;
+	if (raw_dm) {
+	cairo_surface_t *surf = cairo_image_surface_create_for_data(raw_dm, CAIRO_FORMAT_ARGB32, w, h, stride_dm);
 	cairo_t *cr = cairo_create(surf);
 	double r_dm = server->cfg.corner_radius > 0 ? (double)server->cfg.corner_radius : 8.0;
 	if (r_dm > 12.0) r_dm = 12.0;
@@ -8947,9 +8962,12 @@ static void render_desktop_menu_ui(struct wm_server *server) {
 	}
 	pango_font_description_free(desc);
 	g_object_unref(layout);
-	buf = wlr_buffer_from_cairo(surf);
+	cairo_surface_flush(surf);
 	cairo_destroy(cr);
 	cairo_surface_destroy(surf);
+	struct wm_raw_pixels rp_dm = { raw_dm, w, h, (size_t)stride_dm };
+	buf = wrap_raw_pixels(&rp_dm);
+	}
 #else
 	size_t stride = (size_t)w * 4;
 	uint8_t *raw = calloc((size_t)h, stride);
@@ -9087,7 +9105,10 @@ static void render_desktop_rename_ui(struct wm_server *server) {
 		snprintf(txt, sizeof(txt), "%s_", server->desktop_rename_buf);
 	}
 #ifdef HAVE_PANGO
-	cairo_surface_t *surf = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, w, h);
+	int stride_dr = cairo_format_stride_for_width(CAIRO_FORMAT_ARGB32, w);
+	uint8_t *raw_dr = (stride_dr > 0 && h > 0) ? calloc((size_t)h, (size_t)stride_dr) : NULL;
+	if (raw_dr) {
+	cairo_surface_t *surf = cairo_image_surface_create_for_data(raw_dr, CAIRO_FORMAT_ARGB32, w, h, stride_dr);
 	cairo_t *cr = cairo_create(surf);
 	double r_dr = server->cfg.corner_radius > 0 ? (double)server->cfg.corner_radius : 8.0;
 	if (r_dr > 10.0) r_dr = 10.0;
@@ -9119,9 +9140,12 @@ static void render_desktop_rename_ui(struct wm_server *server) {
 	pango_cairo_show_layout(cr, layout);
 	pango_font_description_free(desc);
 	g_object_unref(layout);
-	buf = wlr_buffer_from_cairo(surf);
+	cairo_surface_flush(surf);
 	cairo_destroy(cr);
 	cairo_surface_destroy(surf);
+	struct wm_raw_pixels rp_dr = { raw_dr, w, h, (size_t)stride_dr };
+	buf = wrap_raw_pixels(&rp_dr);
+	}
 #else
 	size_t stride = (size_t)w * 4;
 	uint8_t *raw = calloc((size_t)h, stride);
@@ -9444,6 +9468,20 @@ static void apply_output_wallpaper(struct wm_output *output) {
 	    (strcmp(output->cur_wp_path, wp_path) != 0 || output->cur_wp_blur != server->cfg.blur_wallpaper)) {
 		wlr_buffer_unlock(output->wp_buf);
 		output->wp_buf = NULL;
+	}
+	if (output->wp_buf == NULL && wp_path[0] != '\0') {
+		struct wm_output *other_out;
+		wl_list_for_each(other_out, &server->outputs, link) {
+			if (other_out != output && other_out->wp_buf != NULL &&
+			    strcmp(other_out->cur_wp_path, wp_path) == 0 &&
+			    other_out->cur_wp_blur == server->cfg.blur_wallpaper) {
+				output->wp_buf = wlr_buffer_lock(other_out->wp_buf);
+				output->wp_loading = false;
+				snprintf(output->cur_wp_path, sizeof(output->cur_wp_path), "%s", wp_path);
+				output->cur_wp_blur = server->cfg.blur_wallpaper;
+				break;
+			}
+		}
 	}
 	if (output->wp_buf == NULL && wp_path[0] != '\0') {
 		if (!output->wp_loading || strcmp(output->loading_wp_path, wp_path) != 0 || output->loading_wp_blur != server->cfg.blur_wallpaper) {
@@ -24260,6 +24298,7 @@ int main(int argc, char *argv[]) {
 	setpriority(PRIO_PROCESS, 0, -5);
 	mallopt(M_ARENA_MAX, 2);
 	mallopt(M_TRIM_THRESHOLD, 64 * 1024);
+	mallopt(M_MMAP_THRESHOLD, 128 * 1024);
 	prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0);
 
 	struct wm_server *server = calloc(1, sizeof(*server));
@@ -24730,6 +24769,22 @@ int main(int argc, char *argv[]) {
 	destroy_worker_pool(server);
 	wl_display_destroy(server->wl_display);
 	free(server);
+	pthread_mutex_lock(&win_app_icon_cache_mu);
+	for (int i = 0; i < 128; i++) {
+		if (win_app_icon_cache[i].sp) win_shared_pixels_unref(win_app_icon_cache[i].sp);
+		memset(&win_app_icon_cache[i], 0, sizeof(win_app_icon_cache[i]));
+	}
+	pthread_mutex_unlock(&win_app_icon_cache_mu);
+	pthread_mutex_lock(&win_ph_cache_mu);
+	for (int i = 0; i < 8; i++) {
+		if (win_ph_cache[i].sp) win_shared_pixels_unref(win_ph_cache[i].sp);
+		memset(&win_ph_cache[i], 0, sizeof(win_ph_cache[i]));
+	}
+	pthread_mutex_unlock(&win_ph_cache_mu);
+	free(launcher_emojis);
+	launcher_emojis = NULL;
+	launcher_emoji_count = 0;
+	launcher_emojis_loaded = false;
 
 	return 0;
 }
