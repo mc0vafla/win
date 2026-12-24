@@ -21807,7 +21807,7 @@ static size_t wm_utf8_next_pos(const char *s, size_t pos, size_t len) {
 }
 
 static bool wm_is_word_sep(unsigned char c) {
-	return isspace(c) || c == '.' || c == '_' || c == '-' || c == '/';
+	return isspace(c) || ispunct(c);
 }
 
 static size_t wm_word_prev_pos(const char *s, size_t pos) {
@@ -21833,9 +21833,7 @@ static bool process_launcher_key(struct wm_server *server, struct wm_keyboard *k
 	for (int i = 0; i < nsyms; i++) {
 		xkb_keysym_t s = syms[i];
 		if ((mods & WLR_MODIFIER_CTRL) && (s == XKB_KEY_BackSpace || s == XKB_KEY_w || s == XKB_KEY_W || keycode == KEY_W + 8)) {
-			size_t start = qpos;
-			while (start > 0 && isspace((unsigned char)server->launcher_query[start - 1])) start--;
-			while (start > 0 && !isspace((unsigned char)server->launcher_query[start - 1])) start--;
+			size_t start = wm_word_prev_pos(server->launcher_query, qpos);
 			memmove(server->launcher_query + start, server->launcher_query + qpos, qlen - qpos + 1);
 			server->launcher_cursor_pos = (int)start;
 			server->launcher_sel = 0;
@@ -21971,19 +21969,7 @@ static bool process_desktop_rename_key(struct wm_server *server, struct wm_keybo
 			server->desktop_rename_pos = 0;
 			server->desktop_rename_sel_all = false;
 		} else if (is_ctrl_w || (modifiers & WLR_MODIFIER_CTRL)) {
-			size_t start = rpos;
-			while (start > 0 && (isspace((unsigned char)server->desktop_rename_buf[start - 1]) ||
-			                     server->desktop_rename_buf[start - 1] == '.' ||
-			                     server->desktop_rename_buf[start - 1] == '_' ||
-			                     server->desktop_rename_buf[start - 1] == '-')) {
-				start--;
-			}
-			while (start > 0 && !isspace((unsigned char)server->desktop_rename_buf[start - 1]) &&
-			       server->desktop_rename_buf[start - 1] != '.' &&
-			       server->desktop_rename_buf[start - 1] != '_' &&
-			       server->desktop_rename_buf[start - 1] != '-') {
-				start--;
-			}
+			size_t start = wm_word_prev_pos(server->desktop_rename_buf, rpos);
 			memmove(server->desktop_rename_buf + start, server->desktop_rename_buf + rpos, rlen - rpos + 1);
 			server->desktop_rename_pos = (int)start;
 		} else if (rpos > 0) {
