@@ -931,6 +931,8 @@ struct wm_toplevel {
 	} tile_slots[16];
 	int tile_slot_count;
 	double ov_win_scale;
+	bool ov_move_pending;
+	struct wm_output *ov_move_target;
 	int workspace;
 	bool active;
 	bool minimized;
@@ -5479,15 +5481,87 @@ static int anim_timer_cb(void *data) {
 				t->anim_alpha = 0.0;
 				if (t->scene_tree) wlr_scene_node_set_enabled(&t->scene_tree->node, false);
 				if (t->xdg_toplevel) wlr_xdg_toplevel_send_close(t->xdg_toplevel);
-			} else if (t->hidden_by_show_desktop && t->target_alpha <= 0.001) {
-				t->anim_alpha = 0.0;
-				if (t->hiding_after_anim) {
-					t->hiding_after_anim = false;
+			} else if (t->ov_move_pending && t->target_alpha <= 0.001) {
+				struct wm_output *mv_target = t->ov_move_target;
+				t->ov_move_pending = false;
+				t->ov_move_target = NULL;
+				if (mv_target && mv_target->wlr_output && !t->closing && !t->minimized) {
+					struct wm_output *mv_cur = output_for_toplevel(t);
+					struct wlr_box mv_tb, mv_ob;
+					wlr_output_layout_get_box(server->output_layout, mv_target->wlr_output, &mv_tb);
+					effective_output_box(server, mv_target, &mv_ob);
+					if (toplevel_is_tiled(t) && mv_cur) {
+						wm_save_tile_slot(server, t, mv_cur, t->workspace);
+						int saved_idx = wm_find_tile_slot(t, mv_target, mv_target->active_ws);
+						t->output = mv_target;
+						t->workspace = mv_target->active_ws;
+						wm_place_tile_at_slot(server, t, mv_target, mv_target->active_ws, saved_idx);
+					} else {
+						t->output = mv_target;
+						t->workspace = mv_target->active_ws;
+					}
+					if (t->is_fullscreen) {
+						if (t->xdg_toplevel) wlr_xdg_toplevel_set_size(t->xdg_toplevel, mv_tb.width, mv_tb.height);
+					} else if (t->maximized) {
+						if (t->xdg_toplevel) wlr_xdg_toplevel_set_size(t->xdg_toplevel, mv_ob.width, mv_ob.height);
+					} else if (toplevel_is_tiled(t)) {
+						if (t->xdg_toplevel) {
+							wlr_xdg_toplevel_set_tiled(t->xdg_toplevel, WLR_EDGE_TOP | WLR_EDGE_BOTTOM | WLR_EDGE_LEFT | WLR_EDGE_RIGHT);
+							if (server->overview_mode) {
+								int tcw, tch;
+								get_tile_content_size(t, mv_target, &tcw, &tch);
+								wlr_xdg_toplevel_set_size(t->xdg_toplevel, tcw, tch);
+							}
+						}
+					} else {
+						if (t->xdg_toplevel) wlr_xdg_toplevel_set_tiled(t->xdg_toplevel, WLR_EDGE_NONE);
+						int bpx, tbh;
+						effective_deco_insets(server, t, &bpx, &tbh);
+						struct wlr_box geo = t->xdg_toplevel->base->geometry;
+						int cw = geo.width > 0 ? geo.width : 640;
+						int ch = geo.height > 0 ? geo.height : 400;
+						int fx = mv_ob.x + (mv_ob.width - (cw + 2 * bpx)) / 2;
+						int fy = mv_ob.y + (mv_ob.height - (ch + tbh + bpx)) / 2;
+						if (fx < mv_ob.x) fx = mv_ob.x;
+						if (fy < mv_ob.y) fy = mv_ob.y;
+						t->pre_tile_geo.x = fx;
+						t->pre_tile_geo.y = fy;
+					}
+					wlr_seat_pointer_notify_clear_focus(server->seat);
+					wlr_seat_pointer_notify_frame(server->seat);
+					wlr_cursor_warp(server->cursor, NULL, mv_tb.x + mv_tb.width / 2.0, mv_tb.y + mv_tb.height / 2.0);
+					wlr_scene_node_set_enabled(&t->scene_tree->node, true);
+					wlr_scene_node_set_enabled(&t->content_tree->node, true);
+					focus_toplevel(t);
+					t->cross_output_anim = false;
+					t->ws_y_anim = false;
 					t->animating_pos = false;
-				}
-				if (t->scene_tree) wlr_scene_node_set_enabled(&t->scene_tree->node, false);
-				if (!toplevel_is_tiled(t) && t->has_pre_tile_geo && !t->is_fullscreen && !t->maximized && t->scene_tree) {
-					wlr_scene_node_set_position(&t->scene_tree->node, t->pre_tile_geo.x, t->pre_tile_geo.y);
+					if (server->overview_mode) layout_overview(server);
+					else layout_tiling(server, t);
+					double dst_x = t->animating_pos ? t->target_x : (double)t->scene_tree->node.x;
+					double dst_y = t->animating_pos ? t->target_y : (double)t->scene_tree->node.y;
+					t->anim_x = dst_x;
+					t->anim_y = dst_y - 14.0;
+					t->vel_x = 0.0;
+					t->vel_y = 0.0;
+					t->target_x = dst_x;
+					t->target_y = dst_y;
+					t->pos_anim_spec = (struct wm_anim_spec){
+						.kind = ANIM_SPRING, .damping_ratio = 0.92, .stiffness = 1520.0, .epsilon = 0.001
+					};
+					t->cross_output_anim = false;
+					t->ws_y_anim = false;
+					t->animating_pos = true;
+					wlr_scene_node_set_position(&t->scene_tree->node, (int)llround(t->anim_x), (int)llround(t->anim_y));
+					t->anim_alpha = 0.0;
+					t->target_alpha = 1.0;
+					t->vel_alpha = 0.0;
+					t->animating_alpha = true;
+					apply_toplevel_opacity(t);
+					process_cursor_motion(server, (uint32_t)monotonic_ms());
+					wlr_seat_pointer_notify_frame(server->seat);
+					wl_display_flush_clients(server->wl_display);
+					any_active = true;
 				}
 			}
 		}
@@ -8011,52 +8085,23 @@ static void desktop_rebuild_drag_previews(struct wm_server *server) {
 
 static void toggle_show_desktop(struct wm_server *server) {
 	if (!server) return;
-	struct wm_anim_spec ui_spec = { .kind = ANIM_SPRING, .damping_ratio = 0.92, .stiffness = 1520.0, .epsilon = 0.001 };
 	if (!server->show_desktop_active) {
 		server->show_desktop_active = true;
-		clear_window_focus(server);
 		struct wm_toplevel *t;
 		wl_list_for_each(t, &server->toplevels, link) {
 			if (!t->minimized && !t->closing && t->scene_tree) {
 				t->hidden_by_show_desktop = true;
-				if (t->scene_tree->node.enabled) {
-					if (!t->animating_pos) {
-						t->anim_x = t->scene_tree->node.x;
-						t->anim_y = t->scene_tree->node.y;
-						t->vel_x = 0.0;
-						t->vel_y = 0.0;
-					}
-					if (!toplevel_is_tiled(t) && !t->is_fullscreen && !t->maximized && !server->overview_mode) {
-						t->pre_tile_geo.x = t->scene_tree->node.x;
-						t->pre_tile_geo.y = t->scene_tree->node.y;
-						t->has_pre_tile_geo = true;
-					}
-					t->target_x = t->anim_x;
-					t->target_y = t->anim_y - 14.0;
-					t->pos_anim_spec = ui_spec;
-					t->ws_y_anim = false;
-					t->cross_output_anim = false;
-					t->hiding_after_anim = true;
-					t->animating_pos = true;
-					t->anim_alpha = 1.0;
-					t->target_alpha = 0.0;
-					t->vel_alpha = 0.0;
-					t->animating_alpha = true;
-				} else {
-					t->animating_pos = false;
-					t->hiding_after_anim = false;
-					t->animating_alpha = false;
-					t->anim_alpha = 0.0;
-					t->target_alpha = 0.0;
-					apply_toplevel_opacity(t);
-				}
+				t->hiding_after_anim = false;
+				t->animating_pos = false;
+				t->animating_alpha = false;
+				t->anim_alpha = 1.0;
+				t->target_alpha = 1.0;
+				t->vel_alpha = 0.0;
+				wlr_scene_node_set_enabled(&t->scene_tree->node, false);
 			}
 		}
-		struct wm_output *o;
-		wl_list_for_each(o, &server->outputs, link) {
-			if (o->wlr_output) wlr_output_schedule_frame(o->wlr_output);
-		}
-		start_anim_loop(server);
+		clear_window_focus(server);
+		if (server->overview_mode) layout_overview(server);
 	} else {
 		server->show_desktop_active = false;
 		struct wm_output *cur_out = current_cursor_output(server);
@@ -8065,23 +8110,21 @@ static void toggle_show_desktop(struct wm_server *server) {
 			if (t->hidden_by_show_desktop) {
 				t->hidden_by_show_desktop = false;
 				t->hiding_after_anim = false;
+				t->animating_pos = false;
+				t->animating_alpha = false;
+				t->anim_alpha = 1.0;
+				t->target_alpha = 1.0;
+				t->vel_alpha = 0.0;
 				if (!t->minimized && !t->closing && t->scene_tree) {
+					apply_toplevel_opacity(t);
 					struct wm_output *tout = output_for_toplevel(t);
 					bool vis = server->overview_mode || (tout && t->workspace == tout->active_ws);
 					wlr_scene_node_set_enabled(&t->scene_tree->node, vis);
 					if (vis) {
-						t->animating_alpha = true;
-						t->target_alpha = 1.0;
 						if (!best_focus && (!cur_out || (tout == cur_out && t->workspace == cur_out->active_ws))) {
 							best_focus = t;
 						}
 						if (!fallback_focus) fallback_focus = t;
-					} else {
-						t->anim_alpha = 1.0;
-						t->target_alpha = 1.0;
-						t->vel_alpha = 0.0;
-						t->animating_alpha = false;
-						apply_toplevel_opacity(t);
 					}
 				}
 			}
@@ -8094,31 +8137,6 @@ static void toggle_show_desktop(struct wm_server *server) {
 			layout_tiling(server, best_focus ? best_focus : focused_wm_toplevel(server));
 			if (best_focus) focus_toplevel(best_focus);
 		}
-		wl_list_for_each(t, &server->toplevels, link) {
-			if (!t->minimized && !t->closing && t->scene_tree && t->animating_alpha && t->target_alpha >= 0.999) {
-				double dst_x = t->animating_pos ? t->target_x : (double)t->scene_tree->node.x;
-				double dst_y = t->animating_pos ? t->target_y : (double)t->scene_tree->node.y;
-				t->anim_alpha = 0.0;
-				t->vel_alpha = 0.0;
-				apply_toplevel_opacity(t);
-				t->anim_x = dst_x;
-				t->anim_y = dst_y - 14.0;
-				t->vel_x = 0.0;
-				t->vel_y = 0.0;
-				t->target_x = dst_x;
-				t->target_y = dst_y;
-				t->pos_anim_spec = ui_spec;
-				t->ws_y_anim = false;
-				t->cross_output_anim = false;
-				t->animating_pos = true;
-				wlr_scene_node_set_position(&t->scene_tree->node, (int)llround(t->anim_x), (int)llround(t->anim_y));
-			}
-		}
-		struct wm_output *o;
-		wl_list_for_each(o, &server->outputs, link) {
-			if (o->wlr_output) wlr_output_schedule_frame(o->wlr_output);
-		}
-		start_anim_loop(server);
 	}
 }
 
@@ -21364,6 +21382,29 @@ static void move_focused_to_monitor(struct wm_server *server, int dir) {
 	struct wm_output *target = find_adjacent_output(server, cur, dir);
 	if (!target) return;
 	server->user_pointer_active = true;
+	if (server->overview_mode && t->scene_tree && t->scene_tree->node.enabled) {
+		struct wm_anim_spec ui_spec = { .kind = ANIM_SPRING, .damping_ratio = 0.92, .stiffness = 1520.0, .epsilon = 0.001 };
+		t->ov_move_pending = true;
+		t->ov_move_target = target;
+		if (!t->animating_pos) {
+			t->anim_x = t->scene_tree->node.x;
+			t->anim_y = t->scene_tree->node.y;
+			t->vel_x = 0.0;
+			t->vel_y = 0.0;
+		}
+		t->target_x = t->anim_x;
+		t->target_y = t->anim_y - 14.0;
+		t->pos_anim_spec = ui_spec;
+		t->ws_y_anim = false;
+		t->cross_output_anim = false;
+		t->animating_pos = true;
+		t->anim_alpha = 1.0;
+		t->target_alpha = 0.0;
+		t->vel_alpha = 0.0;
+		t->animating_alpha = true;
+		start_anim_loop(server);
+		return;
+	}
 	struct wlr_box tb, ob;
 	wlr_output_layout_get_box(server->output_layout, target->wlr_output, &tb);
 	effective_output_box(server, target, &ob);
