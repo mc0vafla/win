@@ -5462,7 +5462,7 @@ static int anim_timer_cb(void *data) {
 	struct wm_toplevel *t;
 	wl_list_for_each(t, &server->toplevels, link) {
 		if (t->animating_alpha) {
-			struct wm_anim_spec fade_spec = { .stiffness = t->closing ? 3400.0 : 2080.0, .damping_ratio = 1.0, .epsilon = 0.02 };
+			struct wm_anim_spec fade_spec = { .stiffness = 1520.0, .damping_ratio = 0.92, .epsilon = 0.001 };
 			t->animating_alpha = step_spring(&t->anim_alpha, t->target_alpha, &t->vel_alpha, &fade_spec, dt);
 			apply_toplevel_opacity(t);
 			if (t->animating_alpha) {
@@ -11771,9 +11771,9 @@ static void close_toplevel_animated(struct wm_toplevel *t) {
 			t->vel_y = 0.0;
 		}
 		t->target_x = t->anim_x;
-		t->target_y = t->anim_y + 12.0;
+		t->target_y = t->anim_y - 14.0;
 		t->pos_anim_spec = (struct wm_anim_spec){
-			.kind = ANIM_SPRING, .damping_ratio = 1.0, .stiffness = 2800.0, .epsilon = 0.01
+			.kind = ANIM_SPRING, .damping_ratio = 0.92, .stiffness = 1520.0, .epsilon = 0.001
 		};
 		t->ws_y_anim = false;
 		t->animating_pos = true;
@@ -23754,10 +23754,16 @@ static void xdg_toplevel_map(struct wl_listener *listener, void *data) {
 		toplevel->animating_pos = false;
 	}
 	if (on_active_ws && toplevel_is_tiled(toplevel) && !toplevel->pending_fullscreen && !toplevel->xdg_toplevel->requested.fullscreen && !server->overview_mode) {
-		wlr_scene_node_set_position(&toplevel->scene_tree->node, (int)llround(toplevel->target_x), (int)llround(toplevel->target_y));
 		toplevel->anim_x = toplevel->target_x;
-		toplevel->anim_y = toplevel->target_y;
-		toplevel->animating_pos = false;
+		toplevel->anim_y = toplevel->target_y - 14.0;
+		toplevel->vel_x = 0.0;
+		toplevel->vel_y = 0.0;
+		toplevel->pos_anim_spec = (struct wm_anim_spec){
+			.kind = ANIM_SPRING, .damping_ratio = 0.92, .stiffness = 1520.0, .epsilon = 0.001
+		};
+		toplevel->ws_y_anim = false;
+		toplevel->animating_pos = true;
+		wlr_scene_node_set_position(&toplevel->scene_tree->node, (int)llround(toplevel->anim_x), (int)llround(toplevel->anim_y));
 		struct wm_output *tout = output_for_toplevel(toplevel);
 		if (tout) {
 			struct wlr_box ob;
