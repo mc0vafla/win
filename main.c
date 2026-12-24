@@ -915,6 +915,7 @@ struct wm_toplevel {
 	bool animating_alpha;
 	double anim_tile_w, target_tile_w, vel_tile_w;
 	bool animating_tile_w;
+	bool cross_output_anim;
 
 	int frame_w;
 	int frame_h;
@@ -4473,6 +4474,7 @@ static void get_tile_content_size(struct wm_toplevel *t, struct wm_output *out, 
 static void clip_toplevel_to_output(struct wm_toplevel *t, struct wm_output *out, const struct wlr_box *out_box) {
 	if (!t || !t->content_tree) return;
 	if (!out || !out->tiling_mode || t->server->overview_mode || t->is_fullscreen || t->maximized ||
+	    t->cross_output_anim ||
 	    (t == t->server->grabbed_toplevel && t->server->cursor_mode == CURSOR_MOVE)) {
 		wlr_scene_subsurface_tree_set_clip(&t->content_tree->node, NULL);
 		if (!wl_list_empty(&t->content_tree->children)) {
@@ -5348,7 +5350,7 @@ static int anim_timer_cb(void *data) {
 				int fw = w + 2 * TILING_ACTIVE_BORDER_PX;
 				t->target_x = out_box.x + TILING_GAP + cur_x - out->scroll_x;
 				t->target_y = out_box.y + TILING_GAP;
-				if ((out->scroll_animating || abs(t->scene_tree->node.x - (int)llround(t->target_x)) >= 1) && (!t->animating_pos || t->ws_y_anim) && !(t == server->grabbed_toplevel && server->cursor_mode == CURSOR_MOVE)) {
+				if ((out->scroll_animating || abs(t->scene_tree->node.x - (int)llround(t->target_x)) >= 1) && (!t->animating_pos || t->ws_y_anim) && !t->cross_output_anim && !(t == server->grabbed_toplevel && server->cursor_mode == CURSOR_MOVE)) {
 					t->anim_x = t->target_x;
 					t->vel_x = 0.0;
 					if (!t->animating_pos) {
@@ -5399,7 +5401,10 @@ static int anim_timer_cb(void *data) {
 			}
 			bool ay = step_spring(&t->anim_y, t->target_y, &t->vel_y, &t->pos_anim_spec, dt);
 			t->animating_pos = ax || ay;
-			if (!t->animating_pos) t->ws_y_anim = false;
+			if (!t->animating_pos) {
+				t->ws_y_anim = false;
+				t->cross_output_anim = false;
+			}
 			int nx = (int)llround(t->anim_x);
 			int ny = (int)llround(t->anim_y);
 			struct wm_output *tout = output_for_toplevel(t);
@@ -5413,7 +5418,7 @@ static int anim_timer_cb(void *data) {
 				struct wlr_box ob;
 				effective_output_box(server, tout, &ob);
 				int check_fw = t->frame_w > 0 ? t->frame_w : 120;
-				bool in_view = !(nx + check_fw <= ob.x || nx >= ob.x + ob.width) && !t->hidden_by_show_desktop;
+				bool in_view = (t->cross_output_anim || !(nx + check_fw <= ob.x || nx >= ob.x + ob.width)) && !t->hidden_by_show_desktop;
 				wlr_scene_node_set_enabled(&t->scene_tree->node, in_view);
 				if (in_view) clip_toplevel_to_output(t, tout, &ob);
 			}
@@ -12134,7 +12139,7 @@ static void layout_overview(struct wm_server *server) {
 				int tx = ov_tiling ? (start_x + cur_x) : (start_x + (int)llround(rel_x * ws_sc));
 				int ty = ov_tiling ? (wy + (ws_h - sh) / 2) : (wy + (int)llround(rel_y * ws_sc));
 
-				bool ov_vis = !t->closing && !(tx + sw <= out_box.x || tx >= out_box.x + out_box.width);
+				bool ov_vis = !t->closing && (t->cross_output_anim || !(tx + sw <= out_box.x || tx >= out_box.x + out_box.width));
 				wlr_scene_subsurface_tree_set_clip(&t->content_tree->node, NULL);
 				int sn_x = 0, sn_y = 0;
 				if (!wl_list_empty(&t->content_tree->children)) {
@@ -12154,13 +12159,13 @@ static void layout_overview(struct wm_server *server) {
 				set_rect_color_premul(t->border_bottom, obcol);
 				set_rect_color_premul(t->border_left, obcol);
 				set_rect_color_premul(t->border_right, obcol);
-				int b_l = out_box.x - tx; if (b_l < 0) b_l = 0;
-				int b_r = (out_box.x + out_box.width) - tx; if (b_r > sw) b_r = sw;
+				int b_l = t->cross_output_anim ? 0 : (out_box.x - tx); if (b_l < 0) b_l = 0;
+				int b_r = t->cross_output_anim ? sw : ((out_box.x + out_box.width) - tx); if (b_r > sw) b_r = sw;
 				int b_w = b_r > b_l ? b_r - b_l : 1;
-				wlr_scene_node_set_enabled(&t->border_top->node, b_r > b_l);
-				wlr_scene_node_set_enabled(&t->border_bottom->node, b_r > b_l);
-				wlr_scene_node_set_enabled(&t->border_left->node, tx >= out_box.x);
-				wlr_scene_node_set_enabled(&t->border_right->node, tx + sw <= out_box.x + out_box.width);
+				wlr_scene_node_set_enabled(&t->border_top->node, t->cross_output_anim || b_r > b_l);
+				wlr_scene_node_set_enabled(&t->border_bottom->node, t->cross_output_anim || b_r > b_l);
+				wlr_scene_node_set_enabled(&t->border_left->node, t->cross_output_anim || tx >= out_box.x);
+				wlr_scene_node_set_enabled(&t->border_right->node, t->cross_output_anim || tx + sw <= out_box.x + out_box.width);
 				wlr_scene_node_set_position(&t->border_top->node, b_l, 0);
 				wlr_scene_rect_set_size(t->border_top, b_w, bth);
 				wlr_scene_node_set_position(&t->border_bottom->node, b_l, sh > bth ? sh - bth : 0);
@@ -12798,10 +12803,12 @@ static void reset_cursor_mode(struct wm_server *server) {
 		server->ov_preview_out = NULL;
 		server->ov_preview_ws = -1;
 		server->ov_preview_idx = -1;
+		t->cross_output_anim = true;
 		server->cursor_mode = CURSOR_PASSTHROUGH;
 		server->grabbed_toplevel = NULL;
 		focus_toplevel(t);
 		layout_overview(server);
+		if (!t->animating_pos) t->cross_output_anim = false;
 	} else if (server->cursor_mode == CURSOR_MOVE && server->grabbed_toplevel != NULL) {
 		struct wm_toplevel *t = server->grabbed_toplevel;
 		struct wlr_output *drop_wo = wlr_output_layout_output_at(server->output_layout, server->cursor->x, server->cursor->y);
@@ -12836,11 +12843,13 @@ static void reset_cursor_mode(struct wm_server *server) {
 				}
 			}
 			wl_list_insert(ins_before->prev, &t->tile_link);
+			t->cross_output_anim = true;
 			server->cursor_mode = CURSOR_PASSTHROUGH;
 			server->grabbed_toplevel = NULL;
 			wlr_scene_node_set_enabled(&t->scene_tree->node, true);
 			wlr_scene_node_set_enabled(&t->content_tree->node, true);
 			layout_tiling(server, t);
+			if (!t->animating_pos) t->cross_output_anim = false;
 		} else {
 			int fx = t->scene_tree->node.x;
 			int fy = t->scene_tree->node.y;
@@ -12861,6 +12870,7 @@ static void reset_cursor_mode(struct wm_server *server) {
 					fy = ob.y;
 				}
 				if (fx != t->scene_tree->node.x || fy != t->scene_tree->node.y) {
+					t->cross_output_anim = true;
 					t->anim_x = t->scene_tree->node.x;
 					t->anim_y = t->scene_tree->node.y;
 					t->vel_x = 0.0;
@@ -13088,6 +13098,70 @@ static double wm_overview_ws_scale_for_toplevel(
 	return sc;
 }
 
+static double wm_overview_output_ws_scale(
+	struct wm_server *server,
+	struct wm_output *out,
+	struct wm_toplevel *toplevel,
+	int full_w,
+	int full_h,
+	double cursor_y
+) {
+	int stride = out->ov_ws_h + out->ov_ws_gap;
+	int max_ws_idx = out->ov_ws_count;
+	if (max_ws_idx >= MAX_WORKSPACES) max_ws_idx = MAX_WORKSPACES - 1;
+	double ws_f = (stride > 0)
+		? ((cursor_y - (out->ov_start_y + out->ov_ws_h / 2.0)) / (double)stride)
+		: (double)toplevel->workspace;
+	if (ws_f < 0.0) ws_f = 0.0;
+	if (ws_f > (double)max_ws_idx) ws_f = (double)max_ws_idx;
+	int ws0 = (int)floor(ws_f);
+	int ws1 = (ws0 < max_ws_idx) ? (ws0 + 1) : ws0;
+	double frac = ws_f - (double)ws0;
+	double sc0 = wm_overview_ws_scale_for_toplevel(server, out, ws0, toplevel, full_w, full_h);
+	double sc1 = wm_overview_ws_scale_for_toplevel(server, out, ws1, toplevel, full_w, full_h);
+	return sc0 * (1.0 - frac) + sc1 * frac;
+}
+
+static double wm_overview_desired_scale_at_cursor(
+	struct wm_server *server,
+	struct wm_output *primary_out,
+	struct wm_toplevel *toplevel,
+	int full_w,
+	int full_h,
+	double cursor_x,
+	double cursor_y
+) {
+	double base_sc = wm_overview_output_ws_scale(server, primary_out, toplevel, full_w, full_h, cursor_y);
+	double blend_px = 180.0;
+	double best_dist = blend_px;
+	struct wm_output *neighbor = NULL;
+	struct wm_output *o;
+	wl_list_for_each(o, &server->outputs, link) {
+		if (o == primary_out || !o->wlr_output || o->ov_ws_h <= 0 || o->ov_ws_count <= 0) continue;
+		struct wlr_box ob = {0};
+		wlr_output_layout_get_box(server->output_layout, o->wlr_output, &ob);
+		if (ob.width <= 0 || ob.height <= 0) continue;
+		double dx = 0.0, dy = 0.0;
+		if (cursor_x < ob.x) dx = (double)ob.x - cursor_x;
+		else if (cursor_x > ob.x + ob.width) dx = cursor_x - (double)(ob.x + ob.width);
+		if (cursor_y < ob.y) dy = (double)ob.y - cursor_y;
+		else if (cursor_y > ob.y + ob.height) dy = cursor_y - (double)(ob.y + ob.height);
+		double dist = hypot(dx, dy);
+		if (dist < best_dist) {
+			best_dist = dist;
+			neighbor = o;
+		}
+	}
+	if (neighbor) {
+		double nb_sc = wm_overview_output_ws_scale(server, neighbor, toplevel, full_w, full_h, cursor_y);
+		double w = 0.5 * (1.0 - best_dist / blend_px);
+		if (w < 0.0) w = 0.0;
+		if (w > 0.5) w = 0.5;
+		return base_sc * (1.0 - w) + nb_sc * w;
+	}
+	return base_sc;
+}
+
 static void process_cursor_move(struct wm_server *server) {
 	struct wm_toplevel *toplevel = server->grabbed_toplevel;
 	int nx = (int)(server->cursor->x - server->grab_x);
@@ -13212,19 +13286,7 @@ static void process_cursor_move(struct wm_server *server) {
 				if (full_h > tile_ch) full_h = tile_ch;
 			}
 			int stride = ov_out->ov_ws_h + ov_out->ov_ws_gap;
-			int max_ws_idx = ov_out->ov_ws_count;
-			if (max_ws_idx >= MAX_WORKSPACES) max_ws_idx = MAX_WORKSPACES - 1;
-			double ws_f = (stride > 0)
-				? ((server->cursor->y - (ov_out->ov_start_y + ov_out->ov_ws_h / 2.0)) / (double)stride)
-				: (double)toplevel->workspace;
-			if (ws_f < 0.0) ws_f = 0.0;
-			if (ws_f > (double)max_ws_idx) ws_f = (double)max_ws_idx;
-			int ws0 = (int)floor(ws_f);
-			int ws1 = (ws0 < max_ws_idx) ? (ws0 + 1) : ws0;
-			double frac = ws_f - (double)ws0;
-			double sc0 = wm_overview_ws_scale_for_toplevel(server, ov_out, ws0, toplevel, full_w, full_h);
-			double sc1 = wm_overview_ws_scale_for_toplevel(server, ov_out, ws1, toplevel, full_w, full_h);
-			double desired_sc = sc0 * (1.0 - frac) + sc1 * frac;
+			double desired_sc = wm_overview_desired_scale_at_cursor(server, ov_out, toplevel, full_w, full_h, server->cursor->x, server->cursor->y);
 			double cur_sc = (toplevel->ov_win_scale > 0.05) ? toplevel->ov_win_scale : ov_out->ov_scale;
 			if (toplevel->ov_win_scale <= 0.05 || fabs(desired_sc - cur_sc) > 0.002) {
 				double new_sc = (toplevel->ov_win_scale <= 0.05) ? desired_sc : (cur_sc + (desired_sc - cur_sc) * 0.35);
