@@ -545,7 +545,6 @@ struct wm_server {
 	double ov_scale;
 	int ov_start_x, ov_start_y, ov_ws_w, ov_ws_h, ov_ws_gap, ov_ws_count;
 	struct wm_output *ov_output;
-	bool ov_instant_layout;
 
 	struct wlr_scene_tree *launcher_tree;
 	struct wlr_scene_buffer *launcher_icon_nodes[LAUNCHER_MAX_VISIBLE];
@@ -12756,32 +12755,19 @@ static void layout_overview(struct wm_server *server) {
 
 				if (t != server->grabbed_toplevel || server->cursor_mode == CURSOR_PASSTHROUGH) {
 					t->hiding_after_anim = false;
-					if (server->ov_instant_layout) {
-						t->anim_x = tx;
-						t->anim_y = ty;
-						t->target_x = tx;
-						t->target_y = ty;
+					if (!t->animating_pos) {
+						t->anim_x = t->scene_tree->node.x;
+						t->anim_y = t->scene_tree->node.y;
 						t->vel_x = 0.0;
 						t->vel_y = 0.0;
-						t->animating_pos = false;
-						t->cross_output_anim = false;
-						t->ws_y_anim = false;
+					}
+					t->target_x = tx;
+					t->target_y = ty;
+					t->pos_anim_spec = t->cross_output_anim ? server->cfg.anims.window_movement : server->cfg.anims.overview_open_close;
+					if (abs(t->scene_tree->node.x - tx) > 1 || abs(t->scene_tree->node.y - ty) > 1) {
+						t->animating_pos = true;
+					} else if (!t->animating_pos && (t->scene_tree->node.x != tx || t->scene_tree->node.y != ty)) {
 						wlr_scene_node_set_position(&t->scene_tree->node, tx, ty);
-					} else {
-						if (!t->animating_pos) {
-							t->anim_x = t->scene_tree->node.x;
-							t->anim_y = t->scene_tree->node.y;
-							t->vel_x = 0.0;
-							t->vel_y = 0.0;
-						}
-						t->target_x = tx;
-						t->target_y = ty;
-						t->pos_anim_spec = server->cfg.anims.overview_open_close;
-						if (abs(t->scene_tree->node.x - tx) > 1 || abs(t->scene_tree->node.y - ty) > 1) {
-							t->animating_pos = true;
-						} else if (!t->animating_pos && (t->scene_tree->node.x != tx || t->scene_tree->node.y != ty)) {
-							wlr_scene_node_set_position(&t->scene_tree->node, tx, ty);
-						}
 					}
 				}
 				cur_x += sw + gap_s;
@@ -12819,7 +12805,7 @@ static void layout_overview(struct wm_server *server) {
 	wl_list_for_each(cur_wm_out, &server->outputs, link) {
 		if (cur_wm_out->wlr_output) wlr_output_schedule_frame(cur_wm_out->wlr_output);
 	}
-	if (!server->ov_instant_layout) start_anim_loop(server);
+	start_anim_loop(server);
 }
 
 static void rescale_grab_after_resize(struct wm_server *server, struct wm_toplevel *t, int old_fw, int old_fh) {
@@ -21607,16 +21593,14 @@ static void move_focused_to_monitor(struct wm_server *server, int dir) {
 			start_anim_loop(server);
 		}
 	} else if (toplevel_is_tiled(t)) {
-		if (!server->overview_mode) {
-			if (!t->animating_pos) {
-				t->anim_x = t->scene_tree->node.x;
-				t->anim_y = t->scene_tree->node.y;
-				t->vel_x = 0.0;
-				t->vel_y = 0.0;
-			}
-			t->cross_output_anim = true;
-			t->ws_y_anim = false;
+		if (!t->animating_pos) {
+			t->anim_x = t->scene_tree->node.x;
+			t->anim_y = t->scene_tree->node.y;
+			t->vel_x = 0.0;
+			t->vel_y = 0.0;
 		}
+		t->cross_output_anim = true;
+		t->ws_y_anim = false;
 		if (t->xdg_toplevel) {
 			wlr_xdg_toplevel_set_tiled(t->xdg_toplevel, WLR_EDGE_TOP | WLR_EDGE_BOTTOM | WLR_EDGE_LEFT | WLR_EDGE_RIGHT);
 			if (server->overview_mode) {
@@ -21647,10 +21631,13 @@ static void move_focused_to_monitor(struct wm_server *server, int dir) {
 	wlr_seat_pointer_notify_frame(server->seat);
 	wlr_cursor_warp(server->cursor, NULL, tb.x + tb.width / 2.0, tb.y + tb.height / 2.0);
 	if (server->overview_mode) {
-		t->animating_pos = false;
-		t->vel_x = 0.0;
-		t->vel_y = 0.0;
-		t->cross_output_anim = false;
+		if (!t->animating_pos) {
+			t->anim_x = t->scene_tree->node.x;
+			t->anim_y = t->scene_tree->node.y;
+			t->vel_x = 0.0;
+			t->vel_y = 0.0;
+		}
+		t->cross_output_anim = true;
 		t->ws_y_anim = false;
 		t->anim_alpha = 1.0;
 		t->target_alpha = 1.0;
@@ -21663,9 +21650,7 @@ static void move_focused_to_monitor(struct wm_server *server, int dir) {
 	focus_toplevel(t);
 	layout_tiling(server, t);
 	if (server->overview_mode) {
-		server->ov_instant_layout = true;
 		layout_overview(server);
-		server->ov_instant_layout = false;
 	}
 	if (!t->animating_pos) t->cross_output_anim = false;
 	process_cursor_motion(server, (uint32_t)monotonic_ms());
