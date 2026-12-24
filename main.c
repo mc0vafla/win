@@ -8082,14 +8082,14 @@ static struct wlr_buffer *create_show_desktop_star_buffer(int sz) {
 	if (!data) return NULL;
 	double cx = (sz - 1) * 0.5;
 	double cy = (sz - 1) * 0.5;
-	double r_out = sz * 0.44;
-	double r_in = sz * 0.19;
-	double vx[10], vy[10];
-	for (int i = 0; i < 10; i++) {
-		double ang = -M_PI * 0.5 + i * (M_PI / 5.0);
-		double r = (i % 2 == 0) ? r_out : r_in;
-		vx[i] = cx + cos(ang) * r;
-		vy[i] = cy + sin(ang) * r;
+	double half_len = sz * 0.36;
+	double half_w = sz * 0.088;
+	double cap_r = sz * 0.025;
+	const double angles[3] = { 0.0, M_PI / 3.0, -M_PI / 3.0 };
+	double ca[3], sa[3];
+	for (int k = 0; k < 3; k++) {
+		ca[k] = cos(angles[k]);
+		sa[k] = sin(angles[k]);
 	}
 	const int sub = 4;
 	const double inv_sub = 1.0 / (double)sub;
@@ -8103,30 +8103,41 @@ static struct wlr_buffer *create_show_desktop_star_buffer(int sz) {
 				double py = y + (sy + 0.5) * inv_sub;
 				for (int sx = 0; sx < sub; sx++) {
 					double ppx = x + (sx + 0.5) * inv_sub;
+					double dx = ppx - cx;
+					double dy = py - cy;
 					bool inside = false;
-					for (int i = 0, j = 9; i < 10; j = i++) {
-						if (((vy[i] > py) != (vy[j] > py)) &&
-						    (ppx < (vx[j] - vx[i]) * (py - vy[i]) / (vy[j] - vy[i]) + vx[i])) {
-							inside = !inside;
-						}
+					for (int k = 0; k < 3; k++) {
+						double lx = dx * ca[k] + dy * sa[k];
+						double ly = -dx * sa[k] + dy * ca[k];
+						double ax = fabs(lx) - (half_w - cap_r);
+						double ay = fabs(ly) - (half_len - cap_r);
+						double qx = ax > 0.0 ? ax : 0.0;
+						double qy = ay > 0.0 ? ay : 0.0;
+						double ox = ax > ay ? ax : ay;
+						double dist = sqrt(qx * qx + qy * qy) + (ox < 0.0 ? ox : 0.0) - cap_r;
+						if (dist <= 0.0) { inside = true; break; }
 					}
 					if (inside) hits++;
-					double spy = py - 1.0;
-					double spx = ppx;
+					double sdy = dy - 1.0;
 					bool sh_in = false;
-					for (int i = 0, j = 9; i < 10; j = i++) {
-						if (((vy[i] > spy) != (vy[j] > spy)) &&
-						    (spx < (vx[j] - vx[i]) * (spy - vy[i]) / (vy[j] - vy[i]) + vx[i])) {
-							sh_in = !sh_in;
-						}
+					for (int k = 0; k < 3; k++) {
+						double lx = dx * ca[k] + sdy * sa[k];
+						double ly = -dx * sa[k] + sdy * ca[k];
+						double ax = fabs(lx) - (half_w - cap_r);
+						double ay = fabs(ly) - (half_len - cap_r);
+						double qx = ax > 0.0 ? ax : 0.0;
+						double qy = ay > 0.0 ? ay : 0.0;
+						double ox = ax > ay ? ax : ay;
+						double dist = sqrt(qx * qx + qy * qy) + (ox < 0.0 ? ox : 0.0) - cap_r;
+						if (dist <= 0.0) { sh_in = true; break; }
 					}
 					if (sh_in) sh_hits++;
 				}
 			}
 			if (hits > 0 || sh_hits > 0) {
 				double fa = hits * inv_tot * 0.96;
-				double sa = sh_hits * inv_tot * 0.45;
-				double out_a = fa + sa * (1.0 - fa);
+				double sa_a = sh_hits * inv_tot * 0.45;
+				double out_a = fa + sa_a * (1.0 - fa);
 				if (out_a > 0.0) {
 					double pr = 255.0 * fa;
 					double pg = 216.0 * fa;
