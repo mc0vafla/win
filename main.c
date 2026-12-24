@@ -702,6 +702,9 @@ struct wm_server {
 	int wifi_count;
 	int wifi_scroll;
 	int notif_scroll;
+	int cc_scroll_drag;
+	int cc_scroll_drag_off;
+	int cc_hover_sb;
 	bool cc_dirty;
 	int64_t wifi_lock_ms;
 	int64_t power_lock_ms;
@@ -14420,33 +14423,56 @@ static void process_cursor_motion(struct wm_server *server, uint32_t time) {
 	if (server->cc_active && server->cc_tree) {
 		int mx = (int)llround(server->cursor->x);
 		int my = (int)llround(server->cursor->y);
+		if (server->cc_scroll_drag != 0) {
+			int ly = my - server->cc_y;
+			if (cc_update_scroll_from_y(server, server->cc_scroll_drag, ly)) {
+				render_control_center_ui(server);
+			}
+			wlr_cursor_set_xcursor(server->cursor, server->cursor_mgr, "default");
+			return;
+		}
 		int nh = -1;
+		int nh_sb = 0;
 		if (mx >= server->cc_x && mx < server->cc_x + server->cc_w &&
 		    my >= server->cc_y && my < server->cc_y + server->cc_h) {
 			int lx = mx - server->cc_x;
 			int ly = my - server->cc_y;
 			int half_w = (server->cc_w - 36) / 2;
 			int col2_x = 14 + half_w + 8;
-			if (ly >= 42 && ly < 80) {
+			pthread_mutex_lock(&server->cc_mutex);
+			int wc = server->wifi_count;
+			pthread_mutex_unlock(&server->cc_mutex);
+			if (wc > 4 && lx >= server->cc_w - 16 && ly >= 164 && ly < 320) {
+				nh_sb = 1;
+			} else if (server->notif_count > 3 && lx >= server->cc_w - 16 && ly >= 354 && ly < 520) {
+				nh_sb = 2;
+			} else if (ly >= 42 && ly < 80) {
 				if (lx >= 14 && lx < 14 + half_w) nh = 0;
 				else if (lx >= col2_x && lx < col2_x + half_w) nh = 1;
 			} else if (ly >= 88 && ly < 126) {
 				if (lx >= 14 && lx < 14 + half_w) nh = 2;
 				else if (lx >= col2_x && lx < col2_x + half_w) nh = 3;
-			} else if (ly >= 168 && ly < 320 && lx >= 14 && lx < server->cc_w - 14) {
+			} else if (ly >= 168 && ly < 320 && lx >= 14 && lx < server->cc_w - (wc > 4 ? 18 : 14)) {
 				int row = (ly - 168) / 38;
 				if (row >= 0 && row < 4) nh = 10 + row;
-			} else if (ly >= 358 && ly < 520 && lx >= 14 && lx < server->cc_w - 14) {
+			} else if (ly >= 358 && ly < 520 && lx >= 14 && lx < server->cc_w - (server->notif_count > 3 ? 18 : 14)) {
 				int row = (ly - 358) / 54;
 				if (row >= 0 && row < 3) nh = 30 + row;
 			}
 		}
 		int prev_hover = server->cc_hover_btn;
+		int prev_sb = server->cc_hover_sb;
+		bool need_redraw = false;
 		if (nh != prev_hover) {
 			server->cc_hover_btn = nh;
-			if (nh >= 10 || prev_hover >= 10) render_control_center_ui(server);
+			if (nh >= 10 || prev_hover >= 10) need_redraw = true;
 			start_anim_loop(server);
 		}
+		if (nh_sb != prev_sb) {
+			server->cc_hover_sb = nh_sb;
+			need_redraw = true;
+		}
+		if (need_redraw) render_control_center_ui(server);
 		wlr_cursor_set_xcursor(server->cursor, server->cursor_mgr, "default");
 		return;
 	}
@@ -15447,7 +15473,7 @@ static void render_notif_toasts(struct wm_server *server) {
 
 	server->notif_closing = false;
 	server->notif_tree = wlr_scene_tree_create(&server->scene->tree);
-	int nw = 400, gap = 8;
+	int nw = 410, gap = 10;
 	int cur_y = ob.y + ob.height - 14;
 	for (int k = 0; k < vc; k++) {
 		int ni = vis_idx[k];
@@ -15459,7 +15485,7 @@ static void render_notif_toasts(struct wm_server *server) {
 				btn_idx[btn_cnt++] = a;
 			}
 		}
-		int nh = (btn_cnt > 0) ? 92 : 64;
+		int nh = (btn_cnt > 0) ? 104 : 74;
 		cur_y -= nh;
 		int nx = ob.x + ob.width - nw - 14;
 		server->notif_hits[k].id = server->notifs[ni].id;
@@ -15473,100 +15499,34 @@ static void render_notif_toasts(struct wm_server *server) {
 		uint8_t *raw = calloc((size_t)nh, stride);
 		if (!raw) break;
 		uint32_t *px = (uint32_t *)raw;
-		int rad = server->cfg.corner_radius > 0 ? server->cfg.corner_radius : 8;
-		if (rad > 10) rad = 10;
-		float bg[4] = {server->cfg.canvas_color[0], server->cfg.canvas_color[1], server->cfg.canvas_color[2], 0.94f};
-		float bdr[4] = {server->cfg.accent_color[0], server->cfg.accent_color[1], server->cfg.accent_color[2], 0.78f};
-		for (int y = 0; y < nh; y++) {
-			for (int x = 0; x < nw; x++) {
-				double dx = 0.0, dy = 0.0;
-				if (x < rad) dx = (rad - 0.5) - x;
-				else if (x >= nw - rad) dx = x - (nw - rad - 0.5);
-				if (y < rad) dy = (rad - 0.5) - y;
-				else if (y >= nh - rad) dy = y - (nh - rad - 0.5);
-				double outer_cov = 1.0, bdr_cov = 0.0;
-				if (dx > 0.0 && dy > 0.0) {
-					double dist = sqrt(dx * dx + dy * dy);
-					outer_cov = (double)rad - dist + 0.5;
-					if (outer_cov < 0.0) outer_cov = 0.0;
-					if (outer_cov > 1.0) outer_cov = 1.0;
-					double inner_cov = dist - (double)(rad - 1) + 0.5;
-					if (inner_cov < 0.0) inner_cov = 0.0;
-					if (inner_cov > 1.0) inner_cov = 1.0;
-					bdr_cov = outer_cov < inner_cov ? outer_cov : inner_cov;
-				} else if (x == 0 || x == nw - 1 || y == 0 || y == nh - 1) bdr_cov = 1.0;
-				if (outer_cov > 0.001) {
-					double bg_cov = outer_cov - bdr_cov;
-					if (bg_cov < 0.0) bg_cov = 0.0;
-					uint8_t A = (uint8_t)llround(fmin(1.0, bg[3]*bg_cov + bdr[3]*bdr_cov) * 255.0);
-					uint8_t R = (uint8_t)llround(fmin(1.0, bg[0]*bg[3]*bg_cov + bdr[0]*bdr[3]*bdr_cov) * 255.0);
-					uint8_t G = (uint8_t)llround(fmin(1.0, bg[1]*bg[3]*bg_cov + bdr[1]*bdr[3]*bdr_cov) * 255.0);
-					uint8_t B = (uint8_t)llround(fmin(1.0, bg[2]*bg[3]*bg_cov + bdr[2]*bdr[3]*bdr_cov) * 255.0);
-					px[y * nw + x] = ((uint32_t)A << 24) | ((uint32_t)R << 16) | ((uint32_t)G << 8) | B;
-				}
-			}
+		draw_rounded_panel_bg(px, nw, nh, server->cfg.canvas_color, server->cfg.accent_color, server->cfg.corner_radius);
+		uint32_t btn_fill = ((uint32_t)0xF0u << 24) |
+			((uint32_t)llround((server->cfg.canvas_color[0]*0.55f + server->cfg.accent_color[0]*0.45f) * 240.0f) << 16) |
+			((uint32_t)llround((server->cfg.canvas_color[1]*0.55f + server->cfg.accent_color[1]*0.45f) * 240.0f) << 8) |
+			(uint32_t)llround((server->cfg.canvas_color[2]*0.55f + server->cfg.accent_color[2]*0.45f) * 240.0f);
+		if (btn_cnt > 0) {
+			ui_blend_hline(px, nw, nh, 14, 62, nw - 28, 0x16FFFFFF);
 		}
 #ifndef HAVE_PANGO
 		const char *stxt = server->notifs[ni].summary[0] ? server->notifs[ni].summary : server->notifs[ni].app;
 		const char *btxt = server->notifs[ni].body;
-		fb_draw_text(px, nw, nw, nh, 12, 12, 2, 0xFFF2F0EC, stxt);
-		if (btxt[0]) fb_draw_text(px, nw, nw, nh, 12, 34, 2, 0xFFB8B4AE, btxt);
-#else
-		cairo_surface_t *surf = cairo_image_surface_create_for_data(raw, CAIRO_FORMAT_ARGB32, nw, nh, (int)stride);
-		cairo_t *cr = cairo_create(surf);
-		PangoLayout *layout = pango_cairo_create_layout(cr);
-		PangoFontDescription *desc = wm_pango_font_px(16.5, true);
-		pango_layout_set_font_description(layout, desc);
-		pango_layout_set_width(layout, (nw - 24) * PANGO_SCALE);
-		pango_layout_set_ellipsize(layout, PANGO_ELLIPSIZE_END);
-		pango_layout_set_single_paragraph_mode(layout, TRUE);
-		cairo_set_source_rgba(cr, 0.95, 0.94, 0.92, 1.0);
-		pango_layout_set_text(layout, server->notifs[ni].summary[0] ? server->notifs[ni].summary : server->notifs[ni].app, -1);
-		cairo_move_to(cr, 12, 10);
-		pango_cairo_show_layout(cr, layout);
-		pango_font_description_free(desc);
-		if (server->notifs[ni].body[0]) {
-			PangoFontDescription *bdesc = wm_pango_font_px(15.0, false);
-			pango_layout_set_font_description(layout, bdesc);
-			cairo_set_source_rgba(cr, 0.74, 0.72, 0.70, 1.0);
-			pango_layout_set_text(layout, server->notifs[ni].body, -1);
-			cairo_move_to(cr, 12, 34);
-			pango_cairo_show_layout(cr, layout);
-			pango_font_description_free(bdesc);
+		if (btxt[0]) {
+			fb_draw_text(px, nw, nw - 16, nh, 16, 14, 2, 0xFFF2F0EC, stxt);
+			fb_draw_text(px, nw, nw - 16, nh, 16, 38, 2, 0xFFB8B4AE, btxt);
+		} else {
+			fb_draw_text(px, nw, nw - 16, nh, 16, (btn_cnt > 0) ? 24 : 29, 2, 0xFFF2F0EC, stxt);
 		}
 		if (btn_cnt > 0) {
-			PangoFontDescription *btn_desc = wm_pango_font_px(13.0, true);
-			pango_layout_set_font_description(layout, btn_desc);
-			pango_layout_set_width(layout, -1);
-			int bx = 12;
-			int by = 60;
-			int bh = 22;
+			int bx = 14, by = 70, bh = 24;
 			for (int b = 0; b < btn_cnt; b++) {
 				int ai = btn_idx[b];
-				pango_layout_set_text(layout, server->notifs[ni].actions[ai].label, -1);
-				int tw = 0, th = 0;
-				pango_layout_get_pixel_size(layout, &tw, &th);
-				int bw = tw + 18;
+				int bw = (int)strlen(server->notifs[ni].actions[ai].label) * 9 + 20;
+				if (bw < 60) bw = 60;
 				if (bw > 150) bw = 150;
-				if (bx + bw > nw - 12) break;
-				cairo_set_source_rgba(cr,
-					server->cfg.accent_color[0],
-					server->cfg.accent_color[1],
-					server->cfg.accent_color[2],
-					0.25);
-				cairo_rectangle(cr, bx, by, bw, bh);
-				cairo_fill(cr);
-				cairo_set_source_rgba(cr,
-					server->cfg.accent_color[0],
-					server->cfg.accent_color[1],
-					server->cfg.accent_color[2],
-					0.70);
-				cairo_set_line_width(cr, 1.0);
-				cairo_rectangle(cr, bx + 0.5, by + 0.5, bw - 1.0, bh - 1.0);
-				cairo_stroke(cr);
-				cairo_set_source_rgba(cr, 0.96, 0.96, 0.96, 1.0);
-				cairo_move_to(cr, bx + 9, by + (bh - th) / 2.0);
-				pango_cairo_show_layout(cr, layout);
+				if (bx + bw > nw - 14) break;
+				ui_fill_rounded_rect(px, nw, nh, bx, by, bw, bh, 6, btn_fill);
+				ui_stroke_rounded_rect(px, nw, nh, bx, by, bw, bh, 6, 0x44FFFFFF);
+				fb_draw_text(px, nw, bx + bw - 6, nh, bx + 10, by + 5, 2, 0xFFF2F0EC, server->notifs[ni].actions[ai].label);
 				int bslot = server->notif_hits[k].btn_count++;
 				server->notif_hits[k].btns[bslot].x = nx + bx;
 				server->notif_hits[k].btns[bslot].y = cur_y + by;
@@ -15576,6 +15536,73 @@ static void render_notif_toasts(struct wm_server *server) {
 					server->notifs[ni].actions[ai].key,
 					sizeof(server->notif_hits[k].btns[bslot].key));
 				bx += bw + 8;
+			}
+		}
+#else
+		int btn_x_arr[4], btn_w_arr[4], btn_ai_arr[4];
+		int draw_btns = 0;
+		cairo_surface_t *surf = cairo_image_surface_create_for_data(raw, CAIRO_FORMAT_ARGB32, nw, nh, (int)stride);
+		cairo_t *cr = cairo_create(surf);
+		PangoLayout *layout = pango_cairo_create_layout(cr);
+		PangoFontDescription *desc = wm_pango_font_px(16.5, true);
+		pango_layout_set_font_description(layout, desc);
+		pango_layout_set_width(layout, (nw - 32) * PANGO_SCALE);
+		pango_layout_set_ellipsize(layout, PANGO_ELLIPSIZE_END);
+		pango_layout_set_single_paragraph_mode(layout, TRUE);
+		cairo_set_source_rgba(cr, 0.95, 0.94, 0.92, 1.0);
+		pango_layout_set_text(layout, server->notifs[ni].summary[0] ? server->notifs[ni].summary : server->notifs[ni].app, -1);
+		cairo_move_to(cr, 16, server->notifs[ni].body[0] ? 13 : ((btn_cnt > 0) ? 22 : 26));
+		pango_cairo_show_layout(cr, layout);
+		pango_font_description_free(desc);
+		if (server->notifs[ni].body[0]) {
+			PangoFontDescription *bdesc = wm_pango_font_px(14.5, false);
+			pango_layout_set_font_description(layout, bdesc);
+			cairo_set_source_rgba(cr, 0.74, 0.72, 0.70, 1.0);
+			pango_layout_set_text(layout, server->notifs[ni].body, -1);
+			cairo_move_to(cr, 16, 37);
+			pango_cairo_show_layout(cr, layout);
+			pango_font_description_free(bdesc);
+		}
+		if (btn_cnt > 0) {
+			PangoFontDescription *btn_desc = wm_pango_font_px(13.0, true);
+			pango_layout_set_font_description(layout, btn_desc);
+			pango_layout_set_width(layout, -1);
+			int bx = 14, by = 70, bh = 24;
+			for (int b = 0; b < btn_cnt; b++) {
+				int ai = btn_idx[b];
+				pango_layout_set_text(layout, server->notifs[ni].actions[ai].label, -1);
+				int tw = 0, th = 0;
+				pango_layout_get_pixel_size(layout, &tw, &th);
+				int bw = tw + 20;
+				if (bw > 156) bw = 156;
+				if (bx + bw > nw - 14) break;
+				btn_x_arr[draw_btns] = bx;
+				btn_w_arr[draw_btns] = bw;
+				btn_ai_arr[draw_btns] = ai;
+				draw_btns++;
+				bx += bw + 8;
+			}
+			for (int b = 0; b < draw_btns; b++) {
+				ui_fill_rounded_rect(px, nw, nh, btn_x_arr[b], by, btn_w_arr[b], bh, 6, btn_fill);
+				ui_stroke_rounded_rect(px, nw, nh, btn_x_arr[b], by, btn_w_arr[b], bh, 6, 0x44FFFFFF);
+			}
+			cairo_surface_mark_dirty(surf);
+			for (int b = 0; b < draw_btns; b++) {
+				int ai = btn_ai_arr[b];
+				pango_layout_set_text(layout, server->notifs[ni].actions[ai].label, -1);
+				int tw = 0, th = 0;
+				pango_layout_get_pixel_size(layout, &tw, &th);
+				cairo_set_source_rgba(cr, 0.96, 0.95, 0.93, 1.0);
+				cairo_move_to(cr, btn_x_arr[b] + 10, by + (bh - th) / 2.0);
+				pango_cairo_show_layout(cr, layout);
+				int bslot = server->notif_hits[k].btn_count++;
+				server->notif_hits[k].btns[bslot].x = nx + btn_x_arr[b];
+				server->notif_hits[k].btns[bslot].y = cur_y + by;
+				server->notif_hits[k].btns[bslot].w = btn_w_arr[b];
+				server->notif_hits[k].btns[bslot].h = bh;
+				memcpy(server->notif_hits[k].btns[bslot].key,
+					server->notifs[ni].actions[ai].key,
+					sizeof(server->notif_hits[k].btns[bslot].key));
 			}
 			pango_font_description_free(btn_desc);
 		}
@@ -15937,10 +15964,58 @@ static void activate_notification(struct wm_server *server, uint32_t nid, const 
 	dismiss_notification(server, nid, from_cc);
 }
 
+static bool cc_update_scroll_from_y(struct wm_server *server, int which, int ly) {
+	if (which == 1) {
+		pthread_mutex_lock(&server->cc_mutex);
+		int wc = server->wifi_count;
+		pthread_mutex_unlock(&server->cc_mutex);
+		if (wc <= 4) return false;
+		int track_y = 168, track_h = 146;
+		int thumb_h = (track_h * 4) / wc;
+		if (thumb_h < 16) thumb_h = 16;
+		int travel = track_h - thumb_h;
+		int max_s = wc - 4;
+		int ty = ly - server->cc_scroll_drag_off;
+		if (ty < track_y) ty = track_y;
+		if (ty > track_y + travel) ty = track_y + travel;
+		int ns = travel > 0 ? ((ty - track_y) * max_s + travel / 2) / travel : 0;
+		if (ns < 0) ns = 0;
+		if (ns > max_s) ns = max_s;
+		if (ns != server->wifi_scroll) {
+			server->wifi_scroll = ns;
+			return true;
+		}
+		return false;
+	}
+	if (which == 2) {
+		int nc = server->notif_count;
+		if (nc <= 3) return false;
+		int track_y = 358, track_h = 156;
+		int thumb_h = (track_h * 3) / nc;
+		if (thumb_h < 18) thumb_h = 18;
+		int travel = track_h - thumb_h;
+		int max_s = nc - 3;
+		int ty = ly - server->cc_scroll_drag_off;
+		if (ty < track_y) ty = track_y;
+		if (ty > track_y + travel) ty = track_y + travel;
+		int ns = travel > 0 ? ((ty - track_y) * max_s + travel / 2) / travel : 0;
+		if (ns < 0) ns = 0;
+		if (ns > max_s) ns = max_s;
+		if (ns != server->notif_scroll) {
+			server->notif_scroll = ns;
+			return true;
+		}
+		return false;
+	}
+	return false;
+}
+
 static void hide_control_center(struct wm_server *server) {
 	if (!server->cc_active && !server->cc_closing) return;
 	server->cc_active = false;
 	server->cc_hover_btn = -1;
+	server->cc_scroll_drag = 0;
+	server->cc_hover_sb = 0;
 	if (server->cc_tree && !server->cc_closing) {
 		server->cc_closing = true;
 		server->cc_target_y = server->cc_anim_y - 14.0;
@@ -16070,6 +16145,7 @@ static void render_control_center_ui(struct wm_server *server) {
 
 	ui_blend_hline(px, w, h, 14, 136, w - 28, 0x18FFFFFF);
 
+	int wf_card_w = (wc > 4) ? (w - 32) : (w - 28);
 	for (int i = 0; i < wf_vis; i++) {
 		int wi = server->wifi_scroll + i;
 		int ry = 168 + i * 38;
@@ -16078,16 +16154,17 @@ static void render_control_center_ui(struct wm_server *server) {
 			int r0 = ((rc >> 16) & 0xFF) + 18, g0 = ((rc >> 8) & 0xFF) + 18, b0 = (rc & 0xFF) + 18;
 			rc = (0xF5u << 24) | ((uint32_t)(r0 > 255 ? 255 : r0) << 16) | ((uint32_t)(g0 > 255 ? 255 : g0) << 8) | (uint32_t)(b0 > 255 ? 255 : b0);
 		}
-		ui_fill_rounded_rect(px, w, h, 14, ry, w - 28, 32, 7, rc);
-		ui_stroke_rounded_rect(px, w, h, 14, ry, w - 28, 32, 7, w_acts[wi] ? 0x44FFFFFF : 0x12FFFFFF);
+		ui_fill_rounded_rect(px, w, h, 14, ry, wf_card_w, 32, 7, rc);
+		ui_stroke_rounded_rect(px, w, h, 14, ry, wf_card_w, 32, 7, w_acts[wi] ? 0x44FFFFFF : 0x12FFFFFF);
 	}
 	if (wc > 4) {
 		int track_h = 146;
 		int thumb_h = (track_h * 4) / wc;
 		if (thumb_h < 16) thumb_h = 16;
 		int thumb_y = 168 + ((track_h - thumb_h) * server->wifi_scroll) / max_wf_scroll;
-		ui_fill_rounded_rect(px, w, h, w - 10, 168, 4, track_h, 2, 0x24FFFFFF);
-		ui_fill_rounded_rect(px, w, h, w - 10, thumb_y, 4, thumb_h, 2, 0x88FFFFFF);
+		uint32_t tc = (server->cc_scroll_drag == 1) ? 0xE6FFFFFF : (server->cc_hover_sb == 1 ? 0xC8FFFFFF : 0x88FFFFFF);
+		ui_fill_rounded_rect(px, w, h, w - 11, 168, 5, track_h, 2, 0x24FFFFFF);
+		ui_fill_rounded_rect(px, w, h, w - 11, thumb_y, 5, thumb_h, 2, tc);
 	}
 
 	ui_blend_hline(px, w, h, 14, 326, w - 28, 0x18FFFFFF);
@@ -16098,19 +16175,21 @@ static void render_control_center_ui(struct wm_server *server) {
 	int n_show = server->notif_count - server->notif_scroll;
 	if (n_show > 3) n_show = 3;
 	if (n_show < 0) n_show = 0;
+	int n_card_w = (server->notif_count > 3) ? (w - 32) : (w - 28);
 	for (int i = 0; i < n_show; i++) {
 		int ry = 358 + i * 54;
 		uint32_t rc = (server->cc_hover_btn == 30 + i) ? 0xFF36322E : card_off;
-		ui_fill_rounded_rect(px, w, h, 14, ry, w - 28, 48, 8, rc);
-		ui_stroke_rounded_rect(px, w, h, 14, ry, w - 28, 48, 8, 0x14FFFFFF);
+		ui_fill_rounded_rect(px, w, h, 14, ry, n_card_w, 48, 8, rc);
+		ui_stroke_rounded_rect(px, w, h, 14, ry, n_card_w, 48, 8, 0x14FFFFFF);
 	}
 	if (server->notif_count > 3) {
 		int track_h = 156;
 		int thumb_h = (track_h * 3) / server->notif_count;
 		if (thumb_h < 18) thumb_h = 18;
 		int thumb_y = 358 + ((track_h - thumb_h) * server->notif_scroll) / max_n_scroll;
-		ui_fill_rounded_rect(px, w, h, w - 10, 358, 4, track_h, 2, 0x24FFFFFF);
-		ui_fill_rounded_rect(px, w, h, w - 10, thumb_y, 4, thumb_h, 2, 0x88FFFFFF);
+		uint32_t tc = (server->cc_scroll_drag == 2) ? 0xE6FFFFFF : (server->cc_hover_sb == 2 ? 0xC8FFFFFF : 0x88FFFFFF);
+		ui_fill_rounded_rect(px, w, h, w - 11, 358, 5, track_h, 2, 0x24FFFFFF);
+		ui_fill_rounded_rect(px, w, h, w - 11, thumb_y, 5, thumb_h, 2, tc);
 	}
 
 	const char *pm_short = "Bal";
@@ -16248,6 +16327,8 @@ static void render_control_center_ui(struct wm_server *server) {
 	}
 	if (first_open) {
 		server->cc_hover_btn = -1;
+		server->cc_scroll_drag = 0;
+		server->cc_hover_sb = 0;
 		for (int bi = 0; bi < 4; bi++) {
 			server->cc_btn_anim[bi] = 0.0;
 			server->cc_btn_vel[bi] = 0.0;
@@ -20695,6 +20776,11 @@ static void server_cursor_button(struct wl_listener *listener, void *data) {
 		server->vol_drag_row = -1;
 		return;
 	}
+	if (server->cc_scroll_drag != 0 && event->state == WL_POINTER_BUTTON_STATE_RELEASED) {
+		server->cc_scroll_drag = 0;
+		if (server->cc_active) render_control_center_ui(server);
+		return;
+	}
 	if (server->vol_active && event->state == WL_POINTER_BUTTON_STATE_PRESSED) {
 		int mx = (int)llround(server->cursor->x);
 		int my = (int)llround(server->cursor->y);
@@ -20852,7 +20938,27 @@ static void server_cursor_button(struct wl_listener *listener, void *data) {
 					render_notif_toasts(server);
 					render_control_center_ui(server);
 				}
-			} else if (ly >= 168 && ly < 320) {
+			} else if (ly >= 164 && ly < 320) {
+				pthread_mutex_lock(&server->cc_mutex);
+				int wc_sb = server->wifi_count;
+				pthread_mutex_unlock(&server->cc_mutex);
+				if (wc_sb > 4 && lx >= server->cc_w - 16) {
+					int track_y = 168, track_h = 146;
+					int thumb_h = (track_h * 4) / wc_sb;
+					if (thumb_h < 16) thumb_h = 16;
+					int max_ws = wc_sb - 4;
+					int thumb_y = track_y + ((track_h - thumb_h) * server->wifi_scroll) / max_ws;
+					server->cc_scroll_drag = 1;
+					if (ly >= thumb_y - 2 && ly <= thumb_y + thumb_h + 2) {
+						server->cc_scroll_drag_off = ly - thumb_y;
+					} else {
+						server->cc_scroll_drag_off = thumb_h / 2;
+						cc_update_scroll_from_y(server, 1, ly);
+					}
+					render_control_center_ui(server);
+					return;
+				}
+				if (ly < 168) return;
 				int row = (ly - 168) / 38;
 				int wi = server->wifi_scroll + row;
 				pthread_mutex_lock(&server->cc_mutex);
@@ -20891,7 +20997,24 @@ static void server_cursor_button(struct wl_listener *listener, void *data) {
 				server->notif_count = 0;
 				render_notif_toasts(server);
 				render_control_center_ui(server);
-			} else if (ly >= 358 && ly < 520) {
+			} else if (ly >= 354 && ly < 520) {
+				if (server->notif_count > 3 && lx >= server->cc_w - 16) {
+					int track_y = 358, track_h = 156;
+					int thumb_h = (track_h * 3) / server->notif_count;
+					if (thumb_h < 18) thumb_h = 18;
+					int max_ns = server->notif_count - 3;
+					int thumb_y = track_y + ((track_h - thumb_h) * server->notif_scroll) / max_ns;
+					server->cc_scroll_drag = 2;
+					if (ly >= thumb_y - 2 && ly <= thumb_y + thumb_h + 2) {
+						server->cc_scroll_drag_off = ly - thumb_y;
+					} else {
+						server->cc_scroll_drag_off = thumb_h / 2;
+						cc_update_scroll_from_y(server, 2, ly);
+					}
+					render_control_center_ui(server);
+					return;
+				}
+				if (ly < 358) return;
 				int row = (ly - 358) / 54;
 				int ni = server->notif_count - 1 - (server->notif_scroll + row);
 				if (ni >= 0 && ni < server->notif_count) {
