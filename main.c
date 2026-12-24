@@ -496,7 +496,8 @@ struct wm_server {
 	int64_t desktop_last_click_ms;
 	struct wl_event_source *desktop_poll_timer;
 	time_t desktop_dir_mtime;
-	char desktop_clip_paths[256][768];
+	char (*desktop_clip_paths)[768];
+	int desktop_clip_cap;
 	int desktop_clip_count;
 	bool desktop_clip_cut;
 	bool desktop_menu_active;
@@ -542,6 +543,7 @@ struct wm_server {
 	double ov_scale;
 	int ov_start_x, ov_start_y, ov_ws_w, ov_ws_h, ov_ws_gap, ov_ws_count;
 	struct wm_output *ov_output;
+	bool ov_instant_layout;
 
 	struct wlr_scene_tree *launcher_tree;
 	bool launcher_active;
@@ -931,9 +933,6 @@ struct wm_toplevel {
 	} tile_slots[16];
 	int tile_slot_count;
 	double ov_win_scale;
-	bool ov_move_pending;
-	bool ov_move_fading;
-	struct wm_output *ov_move_target;
 	int workspace;
 	bool active;
 	bool minimized;
@@ -1706,7 +1705,9 @@ typedef struct {
 	uint64_t stamp;
 } WinAppIconCacheEntry;
 
+#define WIN_APP_ICON_CACHE_MAX_BYTES (16u * 1024u * 1024u)
 static WinAppIconCacheEntry win_app_icon_cache[128];
+static size_t win_app_icon_cache_bytes = 0;
 static uint64_t win_app_icon_stamp = 1;
 static pthread_mutex_t win_app_icon_cache_mu = PTHREAD_MUTEX_INITIALIZER;
 
@@ -1740,14 +1741,42 @@ static struct wlr_buffer *win_app_icon_cache_store(const char *key, struct wlr_b
 	int slot = -1;
 	uint64_t oldest = UINT64_MAX;
 	int oldest_idx = 0;
+	size_t new_bytes = (sp && h > 0) ? (stride * (size_t)h) : 0;
+	if (new_bytes > WIN_APP_ICON_CACHE_MAX_BYTES) {
+		win_shared_pixels_unref(sp);
+		pthread_mutex_unlock(&win_app_icon_cache_mu);
+		return b;
+	}
 	for (int i = 0; i < 128; i++) {
 		if (win_app_icon_cache[i].used && strcmp(win_app_icon_cache[i].key, key) == 0) {
+			size_t old_bytes = (win_app_icon_cache[i].sp && win_app_icon_cache[i].height > 0)
+				? (win_app_icon_cache[i].stride * (size_t)win_app_icon_cache[i].height) : 0;
+			if (win_app_icon_cache_bytes >= old_bytes) win_app_icon_cache_bytes -= old_bytes;
+			else win_app_icon_cache_bytes = 0;
 			if (win_app_icon_cache[i].sp) win_shared_pixels_unref(win_app_icon_cache[i].sp);
 			win_app_icon_cache[i].sp = sp;
 			win_app_icon_cache[i].width = w;
 			win_app_icon_cache[i].height = h;
 			win_app_icon_cache[i].stride = stride;
 			win_app_icon_cache[i].stamp = ++win_app_icon_stamp;
+			win_app_icon_cache_bytes += new_bytes;
+			while (win_app_icon_cache_bytes > WIN_APP_ICON_CACHE_MAX_BYTES) {
+				int ev = -1;
+				uint64_t ev_stamp = UINT64_MAX;
+				for (int j = 0; j < 128; j++) {
+					if (j != i && win_app_icon_cache[j].used && win_app_icon_cache[j].sp && win_app_icon_cache[j].stamp < ev_stamp) {
+						ev_stamp = win_app_icon_cache[j].stamp;
+						ev = j;
+					}
+				}
+				if (ev < 0) break;
+				size_t eb = (win_app_icon_cache[ev].height > 0)
+					? (win_app_icon_cache[ev].stride * (size_t)win_app_icon_cache[ev].height) : 0;
+				if (win_app_icon_cache_bytes >= eb) win_app_icon_cache_bytes -= eb;
+				else win_app_icon_cache_bytes = 0;
+				win_shared_pixels_unref(win_app_icon_cache[ev].sp);
+				memset(&win_app_icon_cache[ev], 0, sizeof(win_app_icon_cache[ev]));
+			}
 			pthread_mutex_unlock(&win_app_icon_cache_mu);
 			return b;
 		}
@@ -1759,7 +1788,28 @@ static struct wlr_buffer *win_app_icon_cache_store(const char *key, struct wlr_b
 	}
 	if (slot < 0) {
 		slot = oldest_idx;
+		size_t old_bytes = (win_app_icon_cache[slot].sp && win_app_icon_cache[slot].height > 0)
+			? (win_app_icon_cache[slot].stride * (size_t)win_app_icon_cache[slot].height) : 0;
+		if (win_app_icon_cache_bytes >= old_bytes) win_app_icon_cache_bytes -= old_bytes;
+		else win_app_icon_cache_bytes = 0;
 		if (win_app_icon_cache[slot].sp) win_shared_pixels_unref(win_app_icon_cache[slot].sp);
+	}
+	while (win_app_icon_cache_bytes + new_bytes > WIN_APP_ICON_CACHE_MAX_BYTES) {
+		int ev = -1;
+		uint64_t ev_stamp = UINT64_MAX;
+		for (int j = 0; j < 128; j++) {
+			if (j != slot && win_app_icon_cache[j].used && win_app_icon_cache[j].sp && win_app_icon_cache[j].stamp < ev_stamp) {
+				ev_stamp = win_app_icon_cache[j].stamp;
+				ev = j;
+			}
+		}
+		if (ev < 0) break;
+		size_t eb = (win_app_icon_cache[ev].height > 0)
+			? (win_app_icon_cache[ev].stride * (size_t)win_app_icon_cache[ev].height) : 0;
+		if (win_app_icon_cache_bytes >= eb) win_app_icon_cache_bytes -= eb;
+		else win_app_icon_cache_bytes = 0;
+		win_shared_pixels_unref(win_app_icon_cache[ev].sp);
+		memset(&win_app_icon_cache[ev], 0, sizeof(win_app_icon_cache[ev]));
 	}
 	win_app_icon_cache[slot].used = true;
 	snprintf(win_app_icon_cache[slot].key, sizeof(win_app_icon_cache[slot].key), "%s", key);
@@ -1768,6 +1818,7 @@ static struct wlr_buffer *win_app_icon_cache_store(const char *key, struct wlr_b
 	win_app_icon_cache[slot].height = h;
 	win_app_icon_cache[slot].stride = stride;
 	win_app_icon_cache[slot].stamp = ++win_app_icon_stamp;
+	win_app_icon_cache_bytes += new_bytes;
 	pthread_mutex_unlock(&win_app_icon_cache_mu);
 	return b;
 }
@@ -5477,9 +5528,7 @@ static int anim_timer_cb(void *data) {
 	struct wm_toplevel *t;
 	wl_list_for_each(t, &server->toplevels, link) {
 		if (t->animating_alpha) {
-			struct wm_anim_spec fade_spec = t->ov_move_fading
-				? (struct wm_anim_spec){ .stiffness = 6080.0, .damping_ratio = 0.92, .epsilon = 0.005 }
-				: (struct wm_anim_spec){ .stiffness = 1520.0, .damping_ratio = 0.92, .epsilon = 0.001 };
+			struct wm_anim_spec fade_spec = { .stiffness = 1520.0, .damping_ratio = 0.92, .epsilon = 0.001 };
 			t->animating_alpha = step_spring(&t->anim_alpha, t->target_alpha, &t->vel_alpha, &fade_spec, dt);
 			apply_toplevel_opacity(t);
 			if (t->animating_alpha) {
@@ -5490,106 +5539,6 @@ static int anim_timer_cb(void *data) {
 				t->anim_alpha = 0.0;
 				if (t->scene_tree) wlr_scene_node_set_enabled(&t->scene_tree->node, false);
 				if (t->xdg_toplevel) wlr_xdg_toplevel_send_close(t->xdg_toplevel);
-			} else if (t->ov_move_pending && t->target_alpha <= 0.001) {
-				struct wm_output *mv_target = t->ov_move_target;
-				t->ov_move_pending = false;
-				t->ov_move_target = NULL;
-				if (mv_target && mv_target->wlr_output && !t->closing && !t->minimized) {
-					struct wm_output *mv_cur = output_for_toplevel(t);
-					struct wlr_box mv_tb, mv_ob;
-					wlr_output_layout_get_box(server->output_layout, mv_target->wlr_output, &mv_tb);
-					effective_output_box(server, mv_target, &mv_ob);
-					if (toplevel_is_tiled(t) && mv_cur) {
-						wm_save_tile_slot(server, t, mv_cur, t->workspace);
-						int saved_idx = wm_find_tile_slot(t, mv_target, mv_target->active_ws);
-						t->output = mv_target;
-						t->workspace = mv_target->active_ws;
-						wm_place_tile_at_slot(server, t, mv_target, mv_target->active_ws, saved_idx);
-					} else {
-						t->output = mv_target;
-						t->workspace = mv_target->active_ws;
-					}
-					struct wlr_box mv_geo = (t->xdg_toplevel && t->xdg_toplevel->base) ? t->xdg_toplevel->base->geometry : (struct wlr_box){0};
-					if (t->is_fullscreen) {
-						if (t->xdg_toplevel && (mv_geo.width != mv_tb.width || mv_geo.height != mv_tb.height)) {
-							t->last_cfg_w = mv_tb.width;
-							t->last_cfg_h = mv_tb.height;
-							wlr_xdg_toplevel_set_size(t->xdg_toplevel, mv_tb.width, mv_tb.height);
-						}
-					} else if (t->maximized) {
-						if (t->xdg_toplevel && (mv_geo.width != mv_ob.width || mv_geo.height != mv_ob.height)) {
-							t->last_cfg_w = mv_ob.width;
-							t->last_cfg_h = mv_ob.height;
-							wlr_xdg_toplevel_set_size(t->xdg_toplevel, mv_ob.width, mv_ob.height);
-						}
-					} else if (toplevel_is_tiled(t)) {
-						if (t->xdg_toplevel) {
-							wlr_xdg_toplevel_set_tiled(t->xdg_toplevel, WLR_EDGE_TOP | WLR_EDGE_BOTTOM | WLR_EDGE_LEFT | WLR_EDGE_RIGHT);
-							if (server->overview_mode) {
-								int tcw, tch;
-								get_tile_content_size(t, mv_target, &tcw, &tch);
-								if (mv_geo.width != tcw || mv_geo.height != tch) {
-									t->last_cfg_w = tcw;
-									t->last_cfg_h = tch;
-									wlr_xdg_toplevel_set_size(t->xdg_toplevel, tcw, tch);
-								}
-							}
-						}
-					} else {
-						if (t->xdg_toplevel) wlr_xdg_toplevel_set_tiled(t->xdg_toplevel, WLR_EDGE_NONE);
-						int bpx, tbh;
-						effective_deco_insets(server, t, &bpx, &tbh);
-						struct wlr_box geo = t->xdg_toplevel->base->geometry;
-						int cw = geo.width > 0 ? geo.width : 640;
-						int ch = geo.height > 0 ? geo.height : 400;
-						int fx = mv_ob.x + (mv_ob.width - (cw + 2 * bpx)) / 2;
-						int fy = mv_ob.y + (mv_ob.height - (ch + tbh + bpx)) / 2;
-						if (fx < mv_ob.x) fx = mv_ob.x;
-						if (fy < mv_ob.y) fy = mv_ob.y;
-						t->pre_tile_geo.x = fx;
-						t->pre_tile_geo.y = fy;
-					}
-					wlr_seat_pointer_notify_clear_focus(server->seat);
-					wlr_seat_pointer_notify_frame(server->seat);
-					wlr_cursor_warp(server->cursor, NULL, mv_tb.x + mv_tb.width / 2.0, mv_tb.y + mv_tb.height / 2.0);
-					wlr_scene_node_set_enabled(&t->scene_tree->node, true);
-					wlr_scene_node_set_enabled(&t->content_tree->node, true);
-					focus_toplevel(t);
-					t->cross_output_anim = false;
-					t->ws_y_anim = false;
-					t->animating_pos = false;
-					if (server->overview_mode) layout_overview(server);
-					else layout_tiling(server, t);
-					double dst_x = t->animating_pos ? t->target_x : (double)t->scene_tree->node.x;
-					double dst_y = t->animating_pos ? t->target_y : (double)t->scene_tree->node.y;
-					t->anim_x = dst_x;
-					t->anim_y = dst_y - 14.0;
-					t->vel_x = 0.0;
-					t->vel_y = 0.0;
-					t->target_x = dst_x;
-					t->target_y = dst_y;
-					t->pos_anim_spec = (struct wm_anim_spec){
-						.kind = ANIM_SPRING, .damping_ratio = 0.92, .stiffness = 6080.0, .epsilon = 0.005
-					};
-					t->cross_output_anim = false;
-					t->ws_y_anim = false;
-					t->ov_move_fading = true;
-					t->animating_pos = true;
-					wlr_scene_node_set_position(&t->scene_tree->node, (int)llround(t->anim_x), (int)llround(t->anim_y));
-					t->anim_alpha = 0.0;
-					t->target_alpha = 1.0;
-					t->vel_alpha = 0.0;
-					t->animating_alpha = true;
-					apply_toplevel_opacity(t);
-					process_cursor_motion(server, (uint32_t)monotonic_ms());
-					wlr_seat_pointer_notify_frame(server->seat);
-					wl_display_flush_clients(server->wl_display);
-					any_active = true;
-				} else {
-					t->ov_move_fading = false;
-				}
-			} else if (t->ov_move_fading && t->target_alpha >= 0.999) {
-				t->ov_move_fading = false;
 			}
 		}
 		if (t->animating_pos) {
@@ -8859,10 +8808,22 @@ static const struct wlr_data_source_impl desktop_clip_source_impl = {
 static void desktop_copy_selected(struct wm_server *server, bool is_cut) {
 	server->desktop_clip_count = 0;
 	server->desktop_clip_cut = is_cut;
-	for (int i = 0; i < server->desktop_item_count && server->desktop_clip_count < 256; i++) {
-		if (server->desktop_items[i].selected) {
-			snprintf(server->desktop_clip_paths[server->desktop_clip_count++], 768,
-				"%s", server->desktop_items[i].full_path);
+	int sel_count = 0;
+	for (int i = 0; i < server->desktop_item_count && sel_count < 256; i++) {
+		if (server->desktop_items[i].selected) sel_count++;
+	}
+	if (sel_count > 0) {
+		if (sel_count > server->desktop_clip_cap) {
+			char (*nb)[768] = realloc(server->desktop_clip_paths, (size_t)sel_count * sizeof(*nb));
+			if (!nb) return;
+			server->desktop_clip_paths = nb;
+			server->desktop_clip_cap = sel_count;
+		}
+		for (int i = 0; i < server->desktop_item_count && server->desktop_clip_count < sel_count; i++) {
+			if (server->desktop_items[i].selected) {
+				snprintf(server->desktop_clip_paths[server->desktop_clip_count++], 768,
+					"%s", server->desktop_items[i].full_path);
+			}
 		}
 	}
 	if (server->desktop_clip_count > 0 && server->seat && server->wl_display) {
@@ -9018,6 +8979,9 @@ static void desktop_paste(struct wm_server *server) {
 		desktop_save_moved_positions_ws(target_ws, out_name, paste_names, paste_xs, paste_ys, paste_cnt);
 	}
 	if (server->desktop_clip_cut) {
+		free(server->desktop_clip_paths);
+		server->desktop_clip_paths = NULL;
+		server->desktop_clip_cap = 0;
 		server->desktop_clip_count = 0;
 		server->desktop_clip_cut = false;
 	}
@@ -12643,19 +12607,32 @@ static void layout_overview(struct wm_server *server) {
 
 				if (t != server->grabbed_toplevel || server->cursor_mode == CURSOR_PASSTHROUGH) {
 					t->hiding_after_anim = false;
-					if (!t->animating_pos) {
-						t->anim_x = t->scene_tree->node.x;
-						t->anim_y = t->scene_tree->node.y;
+					if (server->ov_instant_layout) {
+						t->anim_x = tx;
+						t->anim_y = ty;
+						t->target_x = tx;
+						t->target_y = ty;
 						t->vel_x = 0.0;
 						t->vel_y = 0.0;
-					}
-					t->target_x = tx;
-					t->target_y = ty;
-					t->pos_anim_spec = server->cfg.anims.overview_open_close;
-					if (abs(t->scene_tree->node.x - tx) > 1 || abs(t->scene_tree->node.y - ty) > 1) {
-						t->animating_pos = true;
-					} else if (!t->animating_pos && (t->scene_tree->node.x != tx || t->scene_tree->node.y != ty)) {
+						t->animating_pos = false;
+						t->cross_output_anim = false;
+						t->ws_y_anim = false;
 						wlr_scene_node_set_position(&t->scene_tree->node, tx, ty);
+					} else {
+						if (!t->animating_pos) {
+							t->anim_x = t->scene_tree->node.x;
+							t->anim_y = t->scene_tree->node.y;
+							t->vel_x = 0.0;
+							t->vel_y = 0.0;
+						}
+						t->target_x = tx;
+						t->target_y = ty;
+						t->pos_anim_spec = server->cfg.anims.overview_open_close;
+						if (abs(t->scene_tree->node.x - tx) > 1 || abs(t->scene_tree->node.y - ty) > 1) {
+							t->animating_pos = true;
+						} else if (!t->animating_pos && (t->scene_tree->node.x != tx || t->scene_tree->node.y != ty)) {
+							wlr_scene_node_set_position(&t->scene_tree->node, tx, ty);
+						}
 					}
 				}
 				cur_x += sw + gap_s;
@@ -12693,7 +12670,7 @@ static void layout_overview(struct wm_server *server) {
 	wl_list_for_each(cur_wm_out, &server->outputs, link) {
 		if (cur_wm_out->wlr_output) wlr_output_schedule_frame(cur_wm_out->wlr_output);
 	}
-	start_anim_loop(server);
+	if (!server->ov_instant_layout) start_anim_loop(server);
 }
 
 static void rescale_grab_after_resize(struct wm_server *server, struct wm_toplevel *t, int old_fw, int old_fh) {
@@ -12926,7 +12903,7 @@ static void toggle_overview(struct wm_server *server) {
 		desktop_sync_visibility(server);
 		wl_display_flush_clients(server->wl_display);
 		start_anim_loop(server);
-		malloc_trim(0);
+		schedule_malloc_trim(server);
 		return;
 	}
 
@@ -21409,30 +21386,6 @@ static void move_focused_to_monitor(struct wm_server *server, int dir) {
 	struct wm_output *target = find_adjacent_output(server, cur, dir);
 	if (!target) return;
 	server->user_pointer_active = true;
-	if (server->overview_mode && t->scene_tree && t->scene_tree->node.enabled) {
-		struct wm_anim_spec ui_spec = { .kind = ANIM_SPRING, .damping_ratio = 0.92, .stiffness = 6080.0, .epsilon = 0.005 };
-		t->ov_move_pending = true;
-		t->ov_move_fading = true;
-		t->ov_move_target = target;
-		if (!t->animating_pos) {
-			t->anim_x = t->scene_tree->node.x;
-			t->anim_y = t->scene_tree->node.y;
-			t->vel_x = 0.0;
-			t->vel_y = 0.0;
-		}
-		t->target_x = t->anim_x;
-		t->target_y = t->anim_y - 14.0;
-		t->pos_anim_spec = ui_spec;
-		t->ws_y_anim = false;
-		t->cross_output_anim = false;
-		t->animating_pos = true;
-		t->anim_alpha = 1.0;
-		t->target_alpha = 0.0;
-		t->vel_alpha = 0.0;
-		t->animating_alpha = true;
-		start_anim_loop(server);
-		return;
-	}
 	struct wlr_box tb, ob;
 	wlr_output_layout_get_box(server->output_layout, target->wlr_output, &tb);
 	effective_output_box(server, target, &ob);
@@ -21505,14 +21458,16 @@ static void move_focused_to_monitor(struct wm_server *server, int dir) {
 			start_anim_loop(server);
 		}
 	} else if (toplevel_is_tiled(t)) {
-		if (!t->animating_pos) {
-			t->anim_x = t->scene_tree->node.x;
-			t->anim_y = t->scene_tree->node.y;
-			t->vel_x = 0.0;
-			t->vel_y = 0.0;
+		if (!server->overview_mode) {
+			if (!t->animating_pos) {
+				t->anim_x = t->scene_tree->node.x;
+				t->anim_y = t->scene_tree->node.y;
+				t->vel_x = 0.0;
+				t->vel_y = 0.0;
+			}
+			t->cross_output_anim = true;
+			t->ws_y_anim = false;
 		}
-		t->cross_output_anim = true;
-		t->ws_y_anim = false;
 		if (t->xdg_toplevel) {
 			wlr_xdg_toplevel_set_tiled(t->xdg_toplevel, WLR_EDGE_TOP | WLR_EDGE_BOTTOM | WLR_EDGE_LEFT | WLR_EDGE_RIGHT);
 			if (server->overview_mode) {
@@ -21543,20 +21498,26 @@ static void move_focused_to_monitor(struct wm_server *server, int dir) {
 	wlr_seat_pointer_notify_frame(server->seat);
 	wlr_cursor_warp(server->cursor, NULL, tb.x + tb.width / 2.0, tb.y + tb.height / 2.0);
 	if (server->overview_mode) {
-		if (!t->animating_pos) {
-			t->anim_x = t->scene_tree->node.x;
-			t->anim_y = t->scene_tree->node.y;
-			t->vel_x = 0.0;
-			t->vel_y = 0.0;
-		}
-		t->cross_output_anim = true;
+		t->animating_pos = false;
+		t->vel_x = 0.0;
+		t->vel_y = 0.0;
+		t->cross_output_anim = false;
 		t->ws_y_anim = false;
+		t->anim_alpha = 1.0;
+		t->target_alpha = 1.0;
+		t->vel_alpha = 0.0;
+		t->animating_alpha = false;
+		apply_toplevel_opacity(t);
 	}
 	wlr_scene_node_set_enabled(&t->scene_tree->node, true);
 	wlr_scene_node_set_enabled(&t->content_tree->node, true);
 	focus_toplevel(t);
 	layout_tiling(server, t);
-	if (server->overview_mode) layout_overview(server);
+	if (server->overview_mode) {
+		server->ov_instant_layout = true;
+		layout_overview(server);
+		server->ov_instant_layout = false;
+	}
 	if (!t->animating_pos) t->cross_output_anim = false;
 	process_cursor_motion(server, (uint32_t)monotonic_ms());
 	wlr_seat_pointer_notify_frame(server->seat);
@@ -24273,7 +24234,7 @@ static void xdg_toplevel_commit(struct wl_listener *listener, void *data) {
 		wlr_scene_subsurface_tree_set_clip(&toplevel->content_tree->node, NULL);
 		apply_overview_scale(toplevel, sc);
 		apply_toplevel_opacity(toplevel);
-		if (size_changed && !toplevel->ov_move_fading && !toplevel->ov_move_pending && !(toplevel == server->grabbed_toplevel && server->cursor_mode == CURSOR_RESIZE)) layout_overview(server);
+		if (size_changed && !(toplevel == server->grabbed_toplevel && server->cursor_mode == CURSOR_RESIZE)) layout_overview(server);
 		return;
 	}
 
@@ -25449,12 +25410,14 @@ int main(int argc, char *argv[]) {
 	wlr_backend_destroy(server->backend);
 	destroy_worker_pool(server);
 	wl_display_destroy(server->wl_display);
+	free(server->desktop_clip_paths);
 	free(server);
 	pthread_mutex_lock(&win_app_icon_cache_mu);
 	for (int i = 0; i < 128; i++) {
 		if (win_app_icon_cache[i].sp) win_shared_pixels_unref(win_app_icon_cache[i].sp);
 		memset(&win_app_icon_cache[i], 0, sizeof(win_app_icon_cache[i]));
 	}
+	win_app_icon_cache_bytes = 0;
 	pthread_mutex_unlock(&win_app_icon_cache_mu);
 	pthread_mutex_lock(&win_ph_cache_mu);
 	for (int i = 0; i < 8; i++) {
