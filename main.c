@@ -12249,6 +12249,81 @@ static void rescale_grab_after_resize(struct wm_server *server, struct wm_toplev
 	if (server->grab_y < 0) server->grab_y = 0;
 }
 
+static double wm_overview_ws_scale_for_toplevel(
+	struct wm_server *server,
+	struct wm_output *out,
+	int ws,
+	struct wm_toplevel *dragged,
+	int drag_full_w,
+	int drag_full_h
+);
+
+static void apply_overview_window_geometry(
+	struct wm_server *server,
+	struct wm_toplevel *t,
+	double sc,
+	int full_w,
+	int full_h,
+	bool active_border
+) {
+	if (!server || !t || !t->content_tree || !t->scene_tree) return;
+	if (sc < 0.05) sc = 0.05;
+	int sw = (int)llround(full_w * sc);
+	int sh = (int)llround(full_h * sc);
+	if (sw < 16) sw = 16;
+	if (sh < 16) sh = 16;
+	t->ov_win_scale = sc;
+	wlr_scene_subsurface_tree_set_clip(&t->content_tree->node, NULL);
+	int sn_x = 0, sn_y = 0;
+	if (!wl_list_empty(&t->content_tree->children)) {
+		struct wlr_scene_node *sn = wl_container_of(t->content_tree->children.next, sn, link);
+		sn_x = sn->x;
+		sn_y = sn->y;
+		wlr_scene_subsurface_tree_set_clip(sn, NULL);
+	}
+	wlr_scene_node_set_position(&t->content_tree->node, -sn_x, -sn_y);
+	apply_overview_scale(t, sc);
+	const float *obcol = active_border ? server->cfg.accent_color : server->cfg.inactive_border_color;
+	int bth = active_border ? 2 : 1;
+	if (t->border_top) {
+		set_rect_color_premul(t->border_top, obcol);
+		wlr_scene_node_set_enabled(&t->border_top->node, true);
+		wlr_scene_node_set_position(&t->border_top->node, 0, 0);
+		wlr_scene_rect_set_size(t->border_top, sw, bth);
+	}
+	if (t->border_bottom) {
+		set_rect_color_premul(t->border_bottom, obcol);
+		wlr_scene_node_set_enabled(&t->border_bottom->node, true);
+		wlr_scene_node_set_position(&t->border_bottom->node, 0, sh > bth ? sh - bth : 0);
+		wlr_scene_rect_set_size(t->border_bottom, sw, bth);
+	}
+	if (t->border_left) {
+		set_rect_color_premul(t->border_left, obcol);
+		wlr_scene_node_set_enabled(&t->border_left->node, true);
+		wlr_scene_node_set_position(&t->border_left->node, 0, 0);
+		wlr_scene_rect_set_size(t->border_left, bth, sh);
+	}
+	if (t->border_right) {
+		set_rect_color_premul(t->border_right, obcol);
+		wlr_scene_node_set_enabled(&t->border_right->node, true);
+		wlr_scene_node_set_position(&t->border_right->node, sw > bth ? sw - bth : 0, 0);
+		wlr_scene_rect_set_size(t->border_right, bth, sh);
+	}
+	for (int i = 0; i < 4; i++) {
+		if (t->border_corners[i]) wlr_scene_node_set_enabled(&t->border_corners[i]->node, false);
+	}
+	if (t->titlebar_bg) wlr_scene_node_set_enabled(&t->titlebar_bg->node, false);
+	if (t->btn_min_bar) wlr_scene_node_set_enabled(&t->btn_min_bar->node, false);
+	for (int i = 0; i < 4; i++) {
+		if (t->btn_max_edges[i]) wlr_scene_node_set_enabled(&t->btn_max_edges[i]->node, false);
+	}
+	for (int i = 0; i < 10; i++) {
+		if (t->btn_close_dots[i]) wlr_scene_node_set_enabled(&t->btn_close_dots[i]->node, false);
+	}
+	t->frame_w = sw;
+	t->frame_h = sh;
+}
+
 static void toggle_overview(struct wm_server *server) {
 	struct wm_toplevel *grabbed = (server->cursor_mode == CURSOR_MOVE) ? server->grabbed_toplevel : NULL;
 	if (server->cursor_mode != CURSOR_PASSTHROUGH && !grabbed) reset_cursor_mode(server);
@@ -12353,6 +12428,12 @@ static void toggle_overview(struct wm_server *server) {
 			int gnx = (int)(server->cursor->x - server->grab_x);
 			int gny = (int)(server->cursor->y - server->grab_y);
 			grabbed->animating_pos = false;
+			grabbed->vel_x = 0.0;
+			grabbed->vel_y = 0.0;
+			grabbed->target_x = gnx;
+			grabbed->target_y = gny;
+			grabbed->anim_x = gnx;
+			grabbed->anim_y = gny;
 			wlr_scene_node_set_enabled(&grabbed->scene_tree->node, true);
 			wlr_scene_node_set_enabled(&grabbed->content_tree->node, true);
 			wlr_scene_node_set_position(&grabbed->scene_tree->node, gnx, gny);
@@ -12439,10 +12520,37 @@ static void toggle_overview(struct wm_server *server) {
 		}
 	}
 	if (grabbed) {
+		struct wm_output *gov_out = output_for_toplevel(grabbed);
+		if (grabbed->xdg_toplevel && grabbed->xdg_toplevel->base) {
+			struct wlr_box geo = grabbed->xdg_toplevel->base->geometry;
+			struct wlr_surface *surf = grabbed->xdg_toplevel->base->surface;
+			int surf_w = surf ? surf->current.width : 0;
+			int surf_h = surf ? surf->current.height : 0;
+			int full_w = geo.width > 0 ? geo.width : (surf_w > 0 ? surf_w : 640);
+			int full_h = geo.height > 0 ? geo.height : (surf_h > 0 ? surf_h : 400);
+			if (surf_w > 0 && geo.x >= 0 && geo.x < surf_w && full_w > surf_w - geo.x) full_w = surf_w - geo.x;
+			if (surf_h > 0 && geo.y >= 0 && geo.y < surf_h && full_h > surf_h - geo.y) full_h = surf_h - geo.y;
+			if (gov_out && gov_out->tiling_mode && !grabbed->force_floating && !grabbed->is_fullscreen && !grabbed->maximized) {
+				int tile_cw, tile_ch;
+				get_tile_content_size(grabbed, gov_out, &tile_cw, &tile_ch);
+				if (full_w > tile_cw) full_w = tile_cw;
+				if (full_h > tile_ch) full_h = tile_ch;
+			}
+			double desired_sc = gov_out
+				? wm_overview_ws_scale_for_toplevel(server, gov_out, grabbed->workspace, grabbed, full_w, full_h)
+				: 0.44;
+			apply_overview_window_geometry(server, grabbed, desired_sc, full_w, full_h, true);
+		}
 		rescale_grab_after_resize(server, grabbed, old_grab_fw, old_grab_fh);
 		int gnx = (int)(server->cursor->x - server->grab_x);
 		int gny = (int)(server->cursor->y - server->grab_y);
 		grabbed->animating_pos = false;
+		grabbed->vel_x = 0.0;
+		grabbed->vel_y = 0.0;
+		grabbed->target_x = gnx;
+		grabbed->target_y = gny;
+		grabbed->anim_x = gnx;
+		grabbed->anim_y = gny;
 		wlr_scene_node_set_enabled(&grabbed->scene_tree->node, true);
 		wlr_scene_node_set_enabled(&grabbed->content_tree->node, true);
 		wlr_scene_node_set_position(&grabbed->scene_tree->node, gnx, gny);
@@ -13118,30 +13226,11 @@ static void process_cursor_move(struct wm_server *server) {
 			double sc1 = wm_overview_ws_scale_for_toplevel(server, ov_out, ws1, toplevel, full_w, full_h);
 			double desired_sc = sc0 * (1.0 - frac) + sc1 * frac;
 			double cur_sc = (toplevel->ov_win_scale > 0.05) ? toplevel->ov_win_scale : ov_out->ov_scale;
-			if (fabs(desired_sc - cur_sc) > 0.002) {
-				double new_sc = cur_sc + (desired_sc - cur_sc) * 0.35;
+			if (toplevel->ov_win_scale <= 0.05 || fabs(desired_sc - cur_sc) > 0.002) {
+				double new_sc = (toplevel->ov_win_scale <= 0.05) ? desired_sc : (cur_sc + (desired_sc - cur_sc) * 0.35);
 				int old_fw = toplevel->frame_w;
 				int old_fh = toplevel->frame_h;
-				int new_sw = (int)llround(full_w * new_sc);
-				int new_sh = (int)llround(full_h * new_sc);
-				if (new_sw < 16) new_sw = 16;
-				if (new_sh < 16) new_sh = 16;
-				toplevel->ov_win_scale = new_sc;
-				apply_overview_scale(toplevel, new_sc);
-				set_rect_color_premul(toplevel->border_top, server->cfg.accent_color);
-				set_rect_color_premul(toplevel->border_bottom, server->cfg.accent_color);
-				set_rect_color_premul(toplevel->border_left, server->cfg.accent_color);
-				set_rect_color_premul(toplevel->border_right, server->cfg.accent_color);
-				wlr_scene_node_set_position(&toplevel->border_top->node, 0, 0);
-				wlr_scene_rect_set_size(toplevel->border_top, new_sw, 2);
-				wlr_scene_node_set_position(&toplevel->border_bottom->node, 0, new_sh > 2 ? new_sh - 2 : 0);
-				wlr_scene_rect_set_size(toplevel->border_bottom, new_sw, 2);
-				wlr_scene_node_set_position(&toplevel->border_left->node, 0, 0);
-				wlr_scene_rect_set_size(toplevel->border_left, 2, new_sh);
-				wlr_scene_node_set_position(&toplevel->border_right->node, new_sw > 2 ? new_sw - 2 : 0, 0);
-				wlr_scene_rect_set_size(toplevel->border_right, 2, new_sh);
-				toplevel->frame_w = new_sw;
-				toplevel->frame_h = new_sh;
+				apply_overview_window_geometry(server, toplevel, new_sc, full_w, full_h, true);
 				rescale_grab_after_resize(server, toplevel, old_fw, old_fh);
 				nx = (int)(server->cursor->x - server->grab_x);
 				ny = (int)(server->cursor->y - server->grab_y);
