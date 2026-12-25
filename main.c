@@ -6495,7 +6495,7 @@ static void scan_desktop_apps(struct wm_server *server) {
 	}
 	qsort(server->apps, (size_t)server->app_count, sizeof(server->apps[0]), cmp_app_entry);
 	wlr_log(WLR_INFO, "Launcher indexed %d .desktop applications", server->app_count);
-	if (!any_output_fullscreen(server)) schedule_malloc_trim(server);
+	schedule_malloc_trim(server);
 }
 
 struct launcher_match {
@@ -17179,7 +17179,7 @@ static bool output_has_fullscreen(struct wm_server *server, struct wm_output *ou
 }
 
 static bool any_output_fullscreen(struct wm_server *server) {
-	if (!server) return false;
+	if (!server || !server->outputs.next || !server->outputs.prev) return false;
 	struct wm_output *out;
 	wl_list_for_each(out, &server->outputs, link) {
 		if (output_has_fullscreen(server, out)) return true;
