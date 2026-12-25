@@ -16588,8 +16588,9 @@ static void render_control_center_ui(struct wm_server *server) {
 		int inset = (int)llround(pr * 2.0);
 		int bx0 = btn_x[bi] + inset, by0 = btn_y[bi] + inset;
 		int bw0 = half_w - inset * 2, bh0 = 38 - inset * 2;
+		uint32_t bbdr = btn_on[bi] ? 0x55FFFFFF : (server->cc_hover_btn == bi ? 0x36FFFFFF : 0x18FFFFFF);
 		ui_fill_rounded_rect(px, w, h, bx0, by0, bw0, bh0, 8, bc);
-		ui_stroke_rounded_rect(px, w, h, bx0, by0, bw0, bh0, 8, btn_on[bi] ? 0x55FFFFFF : 0x18FFFFFF);
+		ui_stroke_rounded_rect(px, w, h, bx0, by0, bw0, bh0, 8, bbdr);
 	}
 
 	ui_blend_hline(px, w, h, 14, 136, w - 28, 0x18FFFFFF);
@@ -16599,12 +16600,14 @@ static void render_control_center_ui(struct wm_server *server) {
 		int wi = server->wifi_scroll + i;
 		int ry = 168 + i * 38;
 		uint32_t rc = w_acts[wi] ? card_on : card_off;
+		uint32_t wbdr = w_acts[wi] ? 0x44FFFFFF : 0x12FFFFFF;
 		if (server->cc_hover_btn == 10 + i) {
-			int r0 = ((rc >> 16) & 0xFF) + 18, g0 = ((rc >> 8) & 0xFF) + 18, b0 = (rc & 0xFF) + 18;
+			int r0 = ((rc >> 16) & 0xFF) + 20, g0 = ((rc >> 8) & 0xFF) + 20, b0 = (rc & 0xFF) + 20;
 			rc = (0xF5u << 24) | ((uint32_t)(r0 > 255 ? 255 : r0) << 16) | ((uint32_t)(g0 > 255 ? 255 : g0) << 8) | (uint32_t)(b0 > 255 ? 255 : b0);
+			wbdr = w_acts[wi] ? 0x66FFFFFF : 0x36FFFFFF;
 		}
 		ui_fill_rounded_rect(px, w, h, 14, ry, wf_card_w, 32, 7, rc);
-		ui_stroke_rounded_rect(px, w, h, 14, ry, wf_card_w, 32, 7, w_acts[wi] ? 0x44FFFFFF : 0x12FFFFFF);
+		ui_stroke_rounded_rect(px, w, h, 14, ry, wf_card_w, 32, 7, wbdr);
 	}
 	if (wc > 4) {
 		int track_h = 146;
@@ -16627,9 +16630,15 @@ static void render_control_center_ui(struct wm_server *server) {
 	int n_card_w = (server->notif_count > 3) ? (w - 32) : (w - 28);
 	for (int i = 0; i < n_show; i++) {
 		int ry = 358 + i * 54;
-		uint32_t rc = (server->cc_hover_btn == 30 + i) ? 0xFF36322E : card_off;
+		uint32_t rc = card_off;
+		uint32_t nbdr = 0x14FFFFFF;
+		if (server->cc_hover_btn == 30 + i) {
+			int r0 = ((rc >> 16) & 0xFF) + 20, g0 = ((rc >> 8) & 0xFF) + 20, b0 = (rc & 0xFF) + 20;
+			rc = (0xF5u << 24) | ((uint32_t)(r0 > 255 ? 255 : r0) << 16) | ((uint32_t)(g0 > 255 ? 255 : g0) << 8) | (uint32_t)(b0 > 255 ? 255 : b0);
+			nbdr = 0x36FFFFFF;
+		}
 		ui_fill_rounded_rect(px, w, h, 14, ry, n_card_w, 48, 8, rc);
-		ui_stroke_rounded_rect(px, w, h, 14, ry, n_card_w, 48, 8, 0x14FFFFFF);
+		ui_stroke_rounded_rect(px, w, h, 14, ry, n_card_w, 48, 8, nbdr);
 	}
 	if (server->notif_count > 3) {
 		int track_h = 156;
@@ -23697,14 +23706,21 @@ static void keyboard_handle_key(struct wl_listener *listener, void *data) {
 				render_minimized_menu_ui(server);
 			}
 			goto swallow_key;
-		} else if (sym == XKB_KEY_Return || sym == XKB_KEY_KP_Enter || sym == XKB_KEY_space) {
+		} else if ((modifiers & WLR_MODIFIER_CTRL) && (sym == XKB_KEY_h || sym == XKB_KEY_H)) {
+			if (server->min_sel != -1) {
+				server->min_sel = -1;
+				render_minimized_menu_ui(server);
+			}
+			goto swallow_key;
+		} else if (((modifiers & WLR_MODIFIER_CTRL) && (sym == XKB_KEY_l || sym == XKB_KEY_L)) ||
+		           sym == XKB_KEY_Return || sym == XKB_KEY_KP_Enter || sym == XKB_KEY_space) {
 			if (show_cnt > 0 && server->min_sel >= 0 && server->min_sel < show_cnt) {
 				struct wm_toplevel *target = items[server->min_sel];
 				hide_minimized_menu(server);
 				struct wm_output *tout = output_for_toplevel(target);
 				if (tout && target->workspace != tout->active_ws) switch_workspace(server, tout, target->workspace);
 				focus_toplevel(target);
-			} else {
+			} else if (!((modifiers & WLR_MODIFIER_CTRL) && (sym == XKB_KEY_l || sym == XKB_KEY_L))) {
 				hide_minimized_menu(server);
 			}
 			goto swallow_key;
