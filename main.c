@@ -4638,6 +4638,13 @@ static void get_tile_content_size(struct wm_toplevel *t, struct wm_output *out, 
 
 static void effective_deco_insets(struct wm_server *server, struct wm_toplevel *toplevel, int *bpx_out, int *tbh_out);
 
+static const struct wm_anim_spec FS_ANIM_SPEC = {
+	.kind = ANIM_SPRING,
+	.damping_ratio = 1.0,
+	.stiffness = 780.0,
+	.epsilon = 0.001,
+};
+
 static void apply_fs_anim_clip(struct wm_toplevel *t) {
 	if (!t || !t->content_tree || !t->scene_tree) return;
 	int cw = (int)llround(t->anim_fs_w);
@@ -5045,7 +5052,7 @@ static void layout_tiling(struct wm_server *server, struct wm_toplevel *focused_
 			double use_tx = t->cross_output_anim ? final_tx : tx;
 			t->target_x = use_tx;
 			t->target_y = ty;
-			t->pos_anim_spec = server->cfg.anims.window_movement;
+			t->pos_anim_spec = t->animating_fs_size ? FS_ANIM_SPEC : server->cfg.anims.window_movement;
 			if (!t->animating_pos) {
 				t->anim_x = t->scene_tree->node.x;
 				t->anim_y = t->scene_tree->node.y;
@@ -5081,7 +5088,9 @@ static void layout_tiling(struct wm_server *server, struct wm_toplevel *focused_
 			if (in_view && (t->animating_alpha || t->anim_alpha < 0.999)) apply_toplevel_opacity(t);
 
 			wlr_xdg_toplevel_set_tiled(t->xdg_toplevel, WLR_EDGE_TOP | WLR_EDGE_BOTTOM | WLR_EDGE_LEFT | WLR_EDGE_RIGHT);
-			wlr_xdg_toplevel_set_size(t->xdg_toplevel, w, col_h);
+			if (!t->animating_fs_size) {
+				wlr_xdg_toplevel_set_size(t->xdg_toplevel, w, col_h);
+			}
 			cur_x += fw + TILING_GAP;
 		}
 	}
@@ -5864,8 +5873,8 @@ static int anim_timer_cb(void *data) {
 			}
 		}
 		if (t->animating_fs_size) {
-			bool aw = step_spring(&t->anim_fs_w, t->target_fs_w, &t->vel_fs_w, &t->pos_anim_spec, dt);
-			bool ah = step_spring(&t->anim_fs_h, t->target_fs_h, &t->vel_fs_h, &t->pos_anim_spec, dt);
+			bool aw = step_spring(&t->anim_fs_w, t->target_fs_w, &t->vel_fs_w, &FS_ANIM_SPEC, dt);
+			bool ah = step_spring(&t->anim_fs_h, t->target_fs_h, &t->vel_fs_h, &FS_ANIM_SPEC, dt);
 			t->animating_fs_size = aw || ah;
 			if (t->animating_fs_size) {
 				apply_fs_anim_clip(t);
@@ -5878,10 +5887,20 @@ static int anim_timer_cb(void *data) {
 					update_toplevel_decorations(t);
 					if (tout) {
 						if (toplevel_is_tiled(t)) {
+							int tile_cw = 0, tile_ch = 0;
+							get_tile_content_size(t, tout, &tile_cw, &tile_ch);
+							if (t->xdg_toplevel && tile_cw > 0 && tile_ch > 0) {
+								wlr_xdg_toplevel_set_size(t->xdg_toplevel, tile_cw, tile_ch);
+							}
 							struct wlr_box ob;
 							effective_output_box(server, tout, &ob);
 							clip_toplevel_to_output(t, tout, &ob);
 						} else {
+							int fw_end = (int)llround(t->target_fs_w);
+							int fh_end = (int)llround(t->target_fs_h);
+							if (t->xdg_toplevel && fw_end > 0 && fh_end > 0) {
+								wlr_xdg_toplevel_set_size(t->xdg_toplevel, fw_end, fh_end);
+							}
 							wlr_scene_subsurface_tree_set_clip(&t->content_tree->node, NULL);
 							if (!wl_list_empty(&t->content_tree->children)) {
 								struct wlr_scene_node *sn = wl_container_of(t->content_tree->children.next, sn, link);
@@ -5889,6 +5908,7 @@ static int anim_timer_cb(void *data) {
 							}
 						}
 					}
+					wl_display_flush_clients(server->wl_display);
 				}
 			}
 		}
@@ -12353,9 +12373,11 @@ static void toggle_maximize_toplevel(struct wm_toplevel *toplevel) {
 		raise_overlays(server);
 		toplevel->anim_x = toplevel->scene_tree->node.x;
 		toplevel->anim_y = toplevel->scene_tree->node.y;
+		toplevel->vel_x = 0.0;
+		toplevel->vel_y = 0.0;
 		toplevel->target_x = out_box.x;
 		toplevel->target_y = out_box.y;
-		toplevel->pos_anim_spec = server->cfg.anims.window_movement;
+		toplevel->pos_anim_spec = FS_ANIM_SPEC;
 		toplevel->animating_pos = true;
 		toplevel->anim_fs_w = (geo.width > 0) ? geo.width : (toplevel->frame_w > 0 ? toplevel->frame_w : 640);
 		toplevel->anim_fs_h = (geo.height > 0) ? geo.height : (toplevel->frame_h > 0 ? toplevel->frame_h : 400);
@@ -12383,6 +12405,10 @@ static void toggle_maximize_toplevel(struct wm_toplevel *toplevel) {
 		toplevel->anim_y = toplevel->scene_tree->node.y;
 		int exit_end_w = toplevel->saved_geo.width > 0 ? toplevel->saved_geo.width : 640;
 		int exit_end_h = toplevel->saved_geo.height > 0 ? toplevel->saved_geo.height : 400;
+		toplevel->vel_x = 0.0;
+		toplevel->vel_y = 0.0;
+		wlr_scene_node_raise_to_top(&toplevel->scene_tree->node);
+		raise_overlays(server);
 		if (wm_out->tiling_mode && !toplevel->force_floating) {
 			toplevel->tile_width = toplevel->saved_geo.width;
 			get_tile_content_size(toplevel, wm_out, &exit_end_w, &exit_end_h);
@@ -12392,7 +12418,7 @@ static void toggle_maximize_toplevel(struct wm_toplevel *toplevel) {
 			toplevel->target_fs_h = exit_end_h;
 			toplevel->vel_fs_w = 0.0;
 			toplevel->vel_fs_h = 0.0;
-			toplevel->pos_anim_spec = server->cfg.anims.window_movement;
+			toplevel->pos_anim_spec = FS_ANIM_SPEC;
 			toplevel->animating_fs_size = true;
 			update_toplevel_decorations(toplevel);
 			apply_fs_anim_clip(toplevel);
@@ -12401,7 +12427,7 @@ static void toggle_maximize_toplevel(struct wm_toplevel *toplevel) {
 		} else {
 			toplevel->target_x = toplevel->saved_geo.x;
 			toplevel->target_y = toplevel->saved_geo.y;
-			toplevel->pos_anim_spec = server->cfg.anims.window_movement;
+			toplevel->pos_anim_spec = FS_ANIM_SPEC;
 			toplevel->animating_pos = true;
 			toplevel->anim_fs_w = out_box.width;
 			toplevel->anim_fs_h = out_box.height;
@@ -12410,11 +12436,6 @@ static void toggle_maximize_toplevel(struct wm_toplevel *toplevel) {
 			toplevel->vel_fs_w = 0.0;
 			toplevel->vel_fs_h = 0.0;
 			toplevel->animating_fs_size = true;
-			wlr_xdg_toplevel_set_size(
-				toplevel->xdg_toplevel,
-				exit_end_w,
-				exit_end_h
-			);
 			update_toplevel_decorations(toplevel);
 			apply_fs_anim_clip(toplevel);
 			apply_toplevel_opacity(toplevel);
@@ -25811,9 +25832,11 @@ static void xdg_toplevel_request_fullscreen(
 		raise_overlays(server);
 		toplevel->anim_x = toplevel->scene_tree->node.x;
 		toplevel->anim_y = toplevel->scene_tree->node.y;
+		toplevel->vel_x = 0.0;
+		toplevel->vel_y = 0.0;
 		toplevel->target_x = out_box.x;
 		toplevel->target_y = out_box.y;
-		toplevel->pos_anim_spec = server->cfg.anims.window_movement;
+		toplevel->pos_anim_spec = FS_ANIM_SPEC;
 		toplevel->animating_pos = true;
 		toplevel->anim_fs_w = (toplevel->saved_geo.width > 0) ? toplevel->saved_geo.width : (toplevel->frame_w > 0 ? toplevel->frame_w : 640);
 		toplevel->anim_fs_h = (toplevel->saved_geo.height > 0) ? toplevel->saved_geo.height : (toplevel->frame_h > 0 ? toplevel->frame_h : 400);
@@ -25850,13 +25873,17 @@ static void xdg_toplevel_request_fullscreen(
 				int exit_end_w = toplevel->saved_geo.width > 0 ? toplevel->saved_geo.width : 640;
 				int exit_end_h = toplevel->saved_geo.height > 0 ? toplevel->saved_geo.height : 400;
 				get_tile_content_size(toplevel, out, &exit_end_w, &exit_end_h);
+				toplevel->vel_x = 0.0;
+				toplevel->vel_y = 0.0;
+				wlr_scene_node_raise_to_top(&toplevel->scene_tree->node);
+				raise_overlays(server);
 				toplevel->anim_fs_w = start_fw;
 				toplevel->anim_fs_h = start_fh;
 				toplevel->target_fs_w = exit_end_w;
 				toplevel->target_fs_h = exit_end_h;
 				toplevel->vel_fs_w = 0.0;
 				toplevel->vel_fs_h = 0.0;
-				toplevel->pos_anim_spec = server->cfg.anims.window_movement;
+				toplevel->pos_anim_spec = FS_ANIM_SPEC;
 				toplevel->animating_fs_size = true;
 				apply_fs_anim_clip(toplevel);
 				layout_tiling(server, toplevel);
@@ -25877,9 +25904,13 @@ static void xdg_toplevel_request_fullscreen(
 				}
 				toplevel->anim_x = toplevel->scene_tree->node.x;
 				toplevel->anim_y = toplevel->scene_tree->node.y;
+				toplevel->vel_x = 0.0;
+				toplevel->vel_y = 0.0;
+				wlr_scene_node_raise_to_top(&toplevel->scene_tree->node);
+				raise_overlays(server);
 				toplevel->target_x = sx;
 				toplevel->target_y = sy;
-				toplevel->pos_anim_spec = server->cfg.anims.window_movement;
+				toplevel->pos_anim_spec = FS_ANIM_SPEC;
 				toplevel->animating_pos = true;
 				toplevel->anim_fs_w = start_fw;
 				toplevel->anim_fs_h = start_fh;
@@ -25889,7 +25920,6 @@ static void xdg_toplevel_request_fullscreen(
 				toplevel->vel_fs_h = 0.0;
 				toplevel->animating_fs_size = true;
 				apply_fs_anim_clip(toplevel);
-				wlr_xdg_toplevel_set_size(toplevel->xdg_toplevel, sw, sh);
 				start_anim_loop(server);
 			}
 			update_toplevel_decorations(toplevel);
