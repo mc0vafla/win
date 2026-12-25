@@ -6495,7 +6495,7 @@ static void scan_desktop_apps(struct wm_server *server) {
 	}
 	qsort(server->apps, (size_t)server->app_count, sizeof(server->apps[0]), cmp_app_entry);
 	wlr_log(WLR_INFO, "Launcher indexed %d .desktop applications", server->app_count);
-	malloc_trim(0);
+	if (!any_output_fullscreen(server)) schedule_malloc_trim(server);
 }
 
 struct launcher_match {
@@ -7835,7 +7835,6 @@ static struct wlr_buffer *load_wallpaper_buffer(const char *raw_path, bool blur)
 		}
 		free(tmp);
 	}
-	malloc_trim(0);
 	return buf;
 }
 
@@ -11927,7 +11926,8 @@ static void sync_pointer_to_focused(struct wm_server *server, struct wm_toplevel
 static void focus_toplevel_ex(struct wm_toplevel *toplevel, bool scroll_tiling) {
 	if (toplevel == NULL) return;
 	struct wm_server *server = toplevel->server;
-	if (toplevel->minimized) {
+	bool was_minimized = toplevel->minimized;
+	if (was_minimized) {
 		toplevel->minimized = false;
 		toplevel->hiding_after_anim = false;
 		toplevel->anim_alpha = 0.0;
@@ -11954,7 +11954,7 @@ static void focus_toplevel_ex(struct wm_toplevel *toplevel, bool scroll_tiling) 
 		tray_redraw_bars(server);
 	}
 
-	if (!toplevel->closing && !toplevel->minimized && toplevel->scene_tree) {
+	if (!was_minimized && !toplevel->closing && !toplevel->minimized && toplevel->scene_tree) {
 		toplevel->hiding_after_anim = false;
 		toplevel->animating_alpha = false;
 		toplevel->anim_alpha = 1.0;
@@ -12115,7 +12115,6 @@ static void sync_pointer_to_focused(struct wm_server *server, struct wm_toplevel
 			wlr_seat_pointer_notify_enter(server->seat, hit_surf, hsx, hsy);
 			wlr_seat_pointer_notify_motion(server->seat, (uint32_t)monotonic_ms(), hsx, hsy);
 			wlr_seat_pointer_notify_frame(server->seat);
-			wl_display_flush_clients(server->wl_display);
 		}
 	} else if (server->seat->pointer_state.focused_surface != NULL) {
 		server->client_cursor_hidden = false;
@@ -12124,7 +12123,6 @@ static void sync_pointer_to_focused(struct wm_server *server, struct wm_toplevel
 			wlr_cursor_set_xcursor(server->cursor, server->cursor_mgr, "default");
 		}
 		wlr_seat_pointer_notify_frame(server->seat);
-		wl_display_flush_clients(server->wl_display);
 	}
 	server->last_hover_toplevel = hit_tl;
 }
@@ -17234,10 +17232,10 @@ static void sync_fullscreen_bar_nodes(struct wm_server *server) {
 	wl_list_for_each(out, &server->outputs, link) {
 		bool has_fs = output_has_fullscreen(server, out);
 		if (has_fs || (server->lock_active && !server->lock_closing)) {
-			if (out->bar_node) wlr_scene_node_set_enabled(&out->bar_node->node, false);
+			if (out->bar_node && out->bar_node->node.enabled) wlr_scene_node_set_enabled(&out->bar_node->node, false);
 		} else if (out->bar_enabled) {
 			if (out->bar_node) {
-				wlr_scene_node_set_enabled(&out->bar_node->node, true);
+				if (!out->bar_node->node.enabled) wlr_scene_node_set_enabled(&out->bar_node->node, true);
 				wlr_scene_node_place_above(&out->bar_node->node, &server->bg_tree->node);
 				if (server->overview_tree) wlr_scene_node_place_above(&out->bar_node->node, &server->overview_tree->node);
 				if (server->lock_closing && server->lock_tree) {
@@ -17269,17 +17267,17 @@ static void sync_fullscreen_bar_nodes(struct wm_server *server) {
 			bool is_focused_on_out = (has_fs && t->active && !t->minimized && !t->closing && t->workspace == out->active_ws);
 			if (is_active_fs) {
 				fs_boost_priority(t);
-				if (t->scene_tree) wlr_scene_node_set_enabled(&t->scene_tree->node, true);
-				if (t->content_tree) wlr_scene_node_set_enabled(&t->content_tree->node, true);
+				if (t->scene_tree && !t->scene_tree->node.enabled) wlr_scene_node_set_enabled(&t->scene_tree->node, true);
+				if (t->content_tree && !t->content_tree->node.enabled) wlr_scene_node_set_enabled(&t->content_tree->node, true);
 			} else {
-				fs_restore_priority(t);
+				if (!t->is_fullscreen) fs_restore_priority(t);
 				if (has_fs && !server->overview_mode && t->scene_tree &&
 				    !is_fs_child && !is_fs_pending && !is_focused_on_out &&
 				    !(t == server->grabbed_toplevel && server->cursor_mode == CURSOR_MOVE)) {
-					wlr_scene_node_set_enabled(&t->scene_tree->node, false);
+					if (t->scene_tree->node.enabled) wlr_scene_node_set_enabled(&t->scene_tree->node, false);
 				} else if ((is_fs_child || is_fs_pending || is_focused_on_out) && !server->overview_mode && t->scene_tree) {
-					wlr_scene_node_set_enabled(&t->scene_tree->node, true);
-					if (t->content_tree) wlr_scene_node_set_enabled(&t->content_tree->node, true);
+					if (!t->scene_tree->node.enabled) wlr_scene_node_set_enabled(&t->scene_tree->node, true);
+					if (t->content_tree && !t->content_tree->node.enabled) wlr_scene_node_set_enabled(&t->content_tree->node, true);
 				} else if (!has_fs && !server->overview_mode && t->scene_tree &&
 				           !t->minimized && !t->closing && !t->hidden_by_show_desktop &&
 				           !server->show_desktop_active && t->workspace == out->active_ws) {
