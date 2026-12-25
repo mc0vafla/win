@@ -4843,7 +4843,9 @@ static void clip_toplevel_to_output(struct wm_toplevel *t, struct wm_output *out
 	} else {
 		bool was_disabled = !t->content_tree->node.enabled;
 		wlr_scene_node_set_enabled(&t->content_tree->node, true);
-		if (surf_w > 0 && surf_h > 0 && (c_l > 0 || c_r < cw || c_t > 0 || c_b < ch)) {
+		int gx0 = geo.x > 0 ? geo.x : 0;
+		int gy0 = geo.y > 0 ? geo.y : 0;
+		if (surf_w > 0 && surf_h > 0 && (c_l > 0 || c_r < surf_w - gx0 || c_t > 0 || c_b < surf_h - gy0)) {
 			struct wlr_box clip = { .x = c_l, .y = c_t, .width = c_r - c_l, .height = c_b - c_t };
 			wlr_scene_subsurface_tree_set_clip(&t->content_tree->node, &clip);
 			if (sub_node) {
