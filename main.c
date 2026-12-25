@@ -405,6 +405,7 @@ struct wm_server {
 	enum cursor_mode cursor_mode;
 	struct wm_toplevel *grabbed_toplevel;
 	struct wm_toplevel *last_hover_toplevel;
+	struct wm_toplevel *kbd_focus_toplevel;
 	double grab_x, grab_y;
 	struct wlr_box grab_geobox;
 	uint32_t resize_edges;
@@ -12028,6 +12029,7 @@ static void sync_pointer_to_focused(struct wm_server *server, struct wm_toplevel
 static void focus_toplevel_ex(struct wm_toplevel *toplevel, bool scroll_tiling) {
 	if (toplevel == NULL) return;
 	struct wm_server *server = toplevel->server;
+	server->kbd_focus_toplevel = toplevel;
 	bool was_minimized = toplevel->minimized;
 	if (was_minimized) {
 		toplevel->minimized = false;
@@ -12958,7 +12960,8 @@ static void move_focused_to_workspace(struct wm_server *server, int delta) {
 
 static void focus_tile_direction(struct wm_server *server, int dir) {
 	struct wm_output *co = current_cursor_output(server);
-	struct wm_toplevel *cur = focused_wm_toplevel(server);
+	struct wm_toplevel *cur = server->kbd_focus_toplevel;
+	if (!cur || cur->minimized || cur->closing) cur = focused_wm_toplevel(server);
 	struct wm_toplevel *dragged = (server->cursor_mode == CURSOR_MOVE) ? server->grabbed_toplevel : NULL;
 	if (!cur || (co && (output_for_toplevel(cur) != co || cur->workspace != co->active_ws))) {
 		if (!co) return;
@@ -15150,7 +15153,9 @@ static void process_cursor_motion(struct wm_server *server, uint32_t time) {
 	    !server->seat->drag &&
 	    toplevel != NULL && toplevel != server->last_hover_toplevel &&
 	    toplevel_is_tiled(toplevel) && !toplevel->active && !toplevel->minimized) {
+		struct wm_toplevel *prev_kbd = server->kbd_focus_toplevel;
 		focus_toplevel_ex(toplevel, false);
+		server->kbd_focus_toplevel = prev_kbd;
 	}
 	server->last_hover_toplevel = toplevel;
 
@@ -25338,6 +25343,7 @@ static void xdg_toplevel_unmap(struct wl_listener *listener, void *data) {
 	if (toplevel->scene_tree) wlr_scene_node_set_enabled(&toplevel->scene_tree->node, false);
 	if (toplevel == server->grabbed_toplevel) reset_cursor_mode(server);
 	if (toplevel == server->last_hover_toplevel) server->last_hover_toplevel = NULL;
+	if (toplevel == server->kbd_focus_toplevel) server->kbd_focus_toplevel = NULL;
 	if (toplevel == server->post_resize_toplevel) server->post_resize_toplevel = NULL;
 	if (toplevel == server->lock_prev_focus) server->lock_prev_focus = NULL;
 	if (toplevel == server->ss_prev_focus) server->ss_prev_focus = NULL;
@@ -25672,6 +25678,7 @@ static void xdg_toplevel_destroy(struct wl_listener *listener, void *data) {
 
 	if (toplevel == server->grabbed_toplevel) reset_cursor_mode(server);
 	if (toplevel == server->last_hover_toplevel) server->last_hover_toplevel = NULL;
+	if (toplevel == server->kbd_focus_toplevel) server->kbd_focus_toplevel = NULL;
 	if (toplevel == server->post_resize_toplevel) server->post_resize_toplevel = NULL;
 	if (toplevel == server->lock_prev_focus) server->lock_prev_focus = NULL;
 	if (toplevel == server->ss_prev_focus) server->ss_prev_focus = NULL;
