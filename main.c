@@ -986,6 +986,7 @@ struct wm_toplevel {
 	double target_fs_w, target_fs_h;
 	double vel_fs_w, vel_fs_h;
 	bool animating_fs_size;
+	int fs_wait_frames;
 	bool cross_output_anim;
 
 	int frame_w;
@@ -5827,6 +5828,17 @@ static int anim_timer_cb(void *data) {
 				if (t->scene_tree) wlr_scene_node_set_enabled(&t->scene_tree->node, false);
 				if (t->xdg_toplevel) wlr_xdg_toplevel_send_close(t->xdg_toplevel);
 			}
+		}
+		if (t->animating_fs_size && t->is_fullscreen && t->fs_wait_frames < 6) {
+			struct wlr_surface *fs_surf = (t->xdg_toplevel && t->xdg_toplevel->base) ? t->xdg_toplevel->base->surface : NULL;
+			int sw = fs_surf ? fs_surf->current.width : 0;
+			int sh = fs_surf ? fs_surf->current.height : 0;
+			if (sw > 0 && sh > 0 && (sw < (int)llround(t->target_fs_w) || sh < (int)llround(t->target_fs_h))) {
+				t->fs_wait_frames++;
+				any_active = true;
+				continue;
+			}
+			t->fs_wait_frames = 6;
 		}
 		if (t->animating_pos) {
 			bool ax = false;
@@ -12391,6 +12403,7 @@ static void toggle_maximize_toplevel(struct wm_toplevel *toplevel) {
 		toplevel->target_fs_h = out_box.height;
 		toplevel->vel_fs_w = 0.0;
 		toplevel->vel_fs_h = 0.0;
+		toplevel->fs_wait_frames = 0;
 		toplevel->animating_fs_size = true;
 		apply_fs_anim_clip(toplevel);
 		wlr_xdg_toplevel_set_size(toplevel->xdg_toplevel, out_box.width, out_box.height);
@@ -25849,6 +25862,7 @@ static void xdg_toplevel_request_fullscreen(
 		toplevel->target_fs_h = out_box.height;
 		toplevel->vel_fs_w = 0.0;
 		toplevel->vel_fs_h = 0.0;
+		toplevel->fs_wait_frames = 0;
 		toplevel->animating_fs_size = true;
 		apply_fs_anim_clip(toplevel);
 		wlr_xdg_toplevel_set_size(toplevel->xdg_toplevel, out_box.width, out_box.height);
