@@ -5087,8 +5087,8 @@ static void layout_tiling(struct wm_server *server, struct wm_toplevel *focused_
 			}
 			if (in_view && (t->animating_alpha || t->anim_alpha < 0.999)) apply_toplevel_opacity(t);
 
-			wlr_xdg_toplevel_set_tiled(t->xdg_toplevel, WLR_EDGE_TOP | WLR_EDGE_BOTTOM | WLR_EDGE_LEFT | WLR_EDGE_RIGHT);
 			if (!t->animating_fs_size) {
+				wlr_xdg_toplevel_set_tiled(t->xdg_toplevel, WLR_EDGE_TOP | WLR_EDGE_BOTTOM | WLR_EDGE_LEFT | WLR_EDGE_RIGHT);
 				wlr_xdg_toplevel_set_size(t->xdg_toplevel, w, col_h);
 			}
 			cur_x += fw + TILING_GAP;
@@ -5884,12 +5884,17 @@ static int anim_timer_cb(void *data) {
 				if (t->is_fullscreen) {
 					if (tout) clip_fullscreen_toplevel_to_output(t, tout);
 				} else {
+					if (t->xdg_toplevel) {
+						wlr_xdg_toplevel_set_fullscreen(t->xdg_toplevel, false);
+						wlr_xdg_toplevel_set_maximized(t->xdg_toplevel, false);
+					}
 					update_toplevel_decorations(t);
 					if (tout) {
 						if (toplevel_is_tiled(t)) {
 							int tile_cw = 0, tile_ch = 0;
 							get_tile_content_size(t, tout, &tile_cw, &tile_ch);
 							if (t->xdg_toplevel && tile_cw > 0 && tile_ch > 0) {
+								wlr_xdg_toplevel_set_tiled(t->xdg_toplevel, WLR_EDGE_TOP | WLR_EDGE_BOTTOM | WLR_EDGE_LEFT | WLR_EDGE_RIGHT);
 								wlr_xdg_toplevel_set_size(t->xdg_toplevel, tile_cw, tile_ch);
 							}
 							struct wlr_box ob;
@@ -5899,6 +5904,7 @@ static int anim_timer_cb(void *data) {
 							int fw_end = (int)llround(t->target_fs_w);
 							int fh_end = (int)llround(t->target_fs_h);
 							if (t->xdg_toplevel && fw_end > 0 && fh_end > 0) {
+								wlr_xdg_toplevel_set_tiled(t->xdg_toplevel, 0);
 								wlr_xdg_toplevel_set_size(t->xdg_toplevel, fw_end, fh_end);
 							}
 							wlr_scene_subsurface_tree_set_clip(&t->content_tree->node, NULL);
@@ -12399,8 +12405,6 @@ static void toggle_maximize_toplevel(struct wm_toplevel *toplevel) {
 		toplevel->last_cfg_w = 0;
 		toplevel->last_cfg_h = 0;
 		toplevel->maximized = false;
-		wlr_xdg_toplevel_set_fullscreen(toplevel->xdg_toplevel, false);
-		wlr_xdg_toplevel_set_maximized(toplevel->xdg_toplevel, false);
 		toplevel->anim_x = toplevel->scene_tree->node.x;
 		toplevel->anim_y = toplevel->scene_tree->node.y;
 		int exit_end_w = toplevel->saved_geo.width > 0 ? toplevel->saved_geo.width : 640;
@@ -25634,6 +25638,7 @@ static void xdg_toplevel_commit(struct wl_listener *listener, void *data) {
 
 	struct wlr_box geo = toplevel->xdg_toplevel->base->geometry;
 	if (toplevel_is_tiled(toplevel) && !toplevel->is_fullscreen && !toplevel->maximized &&
+	    !toplevel->animating_fs_size &&
 	    !(toplevel == server->grabbed_toplevel && server->cursor_mode == CURSOR_RESIZE)) {
 		struct wm_output *tout = output_for_toplevel(toplevel);
 		if (tout) {
@@ -25859,7 +25864,9 @@ static void xdg_toplevel_request_fullscreen(
 		toplevel->is_fullscreen = false;
 		toplevel->last_cfg_w = 0;
 		toplevel->last_cfg_h = 0;
-		wlr_xdg_toplevel_set_fullscreen(toplevel->xdg_toplevel, false);
+		if (!toplevel->maximized) {
+			wlr_xdg_toplevel_set_fullscreen(toplevel->xdg_toplevel, false);
+		}
 		sync_fullscreen_bar_nodes(server);
 		if (toplevel->maximized) {
 			toplevel->maximized = false;
@@ -25868,7 +25875,6 @@ static void xdg_toplevel_request_fullscreen(
 			int start_fw = cur_ob.width > 0 ? cur_ob.width : (toplevel->frame_w > 0 ? toplevel->frame_w : 640);
 			int start_fh = cur_ob.height > 0 ? cur_ob.height : (toplevel->frame_h > 0 ? toplevel->frame_h : 400);
 			if (out && out->tiling_mode && !toplevel->force_floating) {
-				wlr_xdg_toplevel_set_tiled(toplevel->xdg_toplevel, WLR_EDGE_TOP | WLR_EDGE_BOTTOM | WLR_EDGE_LEFT | WLR_EDGE_RIGHT);
 				toplevel->tile_width = toplevel->saved_geo.width;
 				int exit_end_w = toplevel->saved_geo.width > 0 ? toplevel->saved_geo.width : 640;
 				int exit_end_h = toplevel->saved_geo.height > 0 ? toplevel->saved_geo.height : 400;
@@ -25889,7 +25895,6 @@ static void xdg_toplevel_request_fullscreen(
 				layout_tiling(server, toplevel);
 				start_anim_loop(server);
 			} else {
-				wlr_xdg_toplevel_set_tiled(toplevel->xdg_toplevel, 0);
 				int sw = toplevel->saved_geo.width > 0 ? toplevel->saved_geo.width : 640;
 				int sh = toplevel->saved_geo.height > 0 ? toplevel->saved_geo.height : 400;
 				int sx = toplevel->saved_geo.x;
