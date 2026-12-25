@@ -4988,7 +4988,6 @@ static void layout_tiling(struct wm_server *server, struct wm_toplevel *focused_
 			if (!t->hiding_after_anim) {
 				wlr_scene_node_set_enabled(&t->scene_tree->node, in_view && !t->hidden_by_show_desktop);
 			}
-			if (in_view && (t->animating_alpha || t->anim_alpha < 0.999)) apply_toplevel_opacity(t);
 			bool dx_far = fabs(t->anim_x - use_tx) > 0.5;
 			bool dy_far = fabs(t->anim_y - ty) > 0.5;
 			if (out->scroll_animating && !t->ws_y_anim && !t->animating_pos && !t->cross_output_anim) {
@@ -5010,6 +5009,7 @@ static void layout_tiling(struct wm_server *server, struct wm_toplevel *focused_
 				wlr_scene_node_set_position(&t->scene_tree->node, (int)llround(use_tx), (int)llround(ty));
 				clip_toplevel_to_output(t, out, &out_box);
 			}
+			if (in_view && (t->animating_alpha || t->anim_alpha < 0.999)) apply_toplevel_opacity(t);
 
 			wlr_xdg_toplevel_set_tiled(t->xdg_toplevel, WLR_EDGE_TOP | WLR_EDGE_BOTTOM | WLR_EDGE_LEFT | WLR_EDGE_RIGHT);
 			wlr_xdg_toplevel_set_size(t->xdg_toplevel, w, col_h);
@@ -11939,12 +11939,20 @@ static void focus_toplevel_ex(struct wm_toplevel *toplevel, bool scroll_tiling) 
 		toplevel->target_alpha = 1.0;
 		toplevel->vel_alpha = 0.0;
 		toplevel->animating_alpha = true;
+		if (toplevel->content_tree) wlr_scene_node_set_enabled(&toplevel->content_tree->node, true);
 		apply_toplevel_opacity(toplevel);
 		if (toplevel_is_tiled(toplevel) && !server->overview_mode) {
+			toplevel->animating_pos = false;
+			toplevel->vel_x = 0.0;
+			toplevel->vel_y = 0.0;
 			layout_tiling(server, scroll_tiling ? toplevel : NULL);
 		} else if (toplevel->scene_tree) {
 			double dst_x = (double)toplevel->scene_tree->node.x;
 			double dst_y = (double)toplevel->scene_tree->node.y;
+			if (toplevel->has_pre_tile_geo && !toplevel->is_fullscreen && !toplevel->maximized) {
+				dst_x = (double)toplevel->pre_tile_geo.x;
+				dst_y = (double)toplevel->pre_tile_geo.y;
+			}
 			toplevel->anim_x = dst_x;
 			toplevel->target_x = dst_x;
 			toplevel->vel_x = 0.0;
@@ -11989,7 +11997,7 @@ static void focus_toplevel_ex(struct wm_toplevel *toplevel, bool scroll_tiling) 
 			wlr_scene_node_raise_to_top(&server->grabbed_toplevel->scene_tree->node);
 			raise_overlays(server);
 		}
-		if (scroll_tiling && toplevel_is_tiled(toplevel)) layout_tiling(server, toplevel);
+		if (!was_minimized && scroll_tiling && toplevel_is_tiled(toplevel)) layout_tiling(server, toplevel);
 		sync_pointer_to_focused(server, toplevel);
 		update_pointer_constraint(server);
 		return;
@@ -12053,7 +12061,7 @@ static void focus_toplevel_ex(struct wm_toplevel *toplevel, bool scroll_tiling) 
 	wlr_xdg_toplevel_set_activated(toplevel->xdg_toplevel, true);
 	set_toplevel_deco_active(toplevel, true);
 
-	if (scroll_tiling && toplevel_is_tiled(toplevel)) layout_tiling(server, toplevel);
+	if (!was_minimized && scroll_tiling && toplevel_is_tiled(toplevel)) layout_tiling(server, toplevel);
 
 	struct wm_output *fout = output_for_toplevel(toplevel);
 	if (fout && (toplevel->is_fullscreen || output_has_fullscreen(server, fout))) {
