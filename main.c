@@ -964,6 +964,11 @@ struct wm_toplevel {
 	struct wlr_buffer *icon_buf;
 	char cached_app_id[128];
 	bool icon_searched;
+	struct wlr_buffer *last_buf;
+	int last_buf_w, last_buf_h, last_buf_ox, last_buf_oy;
+	struct wlr_fbox last_buf_src;
+	enum wl_output_transform last_buf_tr;
+	bool last_buf_scaled;
 
 	double anim_x, anim_y;
 	double target_x, target_y;
@@ -25070,40 +25075,98 @@ static void xdg_toplevel_map(struct wl_listener *listener, void *data) {
 struct wm_ghost_ctx {
 	struct wlr_scene_tree *ghost;
 	int base_x, base_y;
+	bool has_clip;
+	struct wlr_box clip;
 	int count;
 };
+
+static bool ghost_add_clipped_buf(struct wm_ghost_ctx *ctx, struct wlr_buffer *buf, int wx, int wy, int dw, int dh, struct wlr_fbox src, enum wl_output_transform tr, float op) {
+	if (!buf || dw <= 0 || dh <= 0) return false;
+	int cx0 = wx, cy0 = wy, cx1 = wx + dw, cy1 = wy + dh;
+	double ssx = (src.width > 0.0) ? src.x : 0.0;
+	double ssy = (src.height > 0.0) ? src.y : 0.0;
+	double ssw = (src.width > 0.0) ? src.width : (double)buf->width;
+	double ssh = (src.height > 0.0) ? src.height : (double)buf->height;
+	if (ctx->has_clip) {
+		if (cx0 < ctx->clip.x) cx0 = ctx->clip.x;
+		if (cy0 < ctx->clip.y) cy0 = ctx->clip.y;
+		if (cx1 > ctx->clip.x + ctx->clip.width) cx1 = ctx->clip.x + ctx->clip.width;
+		if (cy1 > ctx->clip.y + ctx->clip.height) cy1 = ctx->clip.y + ctx->clip.height;
+		if (cx1 <= cx0 || cy1 <= cy0) return false;
+	}
+	struct wlr_scene_buffer *nb = wlr_scene_buffer_create(ctx->ghost, buf);
+	if (!nb) return false;
+	wlr_scene_node_set_position(&nb->node, cx0 - ctx->base_x, cy0 - ctx->base_y);
+	if (ctx->has_clip && (cx0 != wx || cy0 != wy || cx1 != wx + dw || cy1 != wy + dh)) {
+		double scx = ssw / (double)dw;
+		double scy = ssh / (double)dh;
+		struct wlr_fbox fbox = { ssx + (double)(cx0 - wx) * scx, ssy + (double)(cy0 - wy) * scy, (double)(cx1 - cx0) * scx, (double)(cy1 - cy0) * scy };
+		wlr_scene_buffer_set_source_box(nb, &fbox);
+		wlr_scene_buffer_set_dest_size(nb, cx1 - cx0, cy1 - cy0);
+	} else {
+		if (src.width > 0.0 && src.height > 0.0) wlr_scene_buffer_set_source_box(nb, &src);
+		wlr_scene_buffer_set_dest_size(nb, dw, dh);
+	}
+	wlr_scene_buffer_set_transform(nb, tr);
+	wlr_scene_buffer_set_opacity(nb, op);
+	ctx->count++;
+	return true;
+}
 
 static void ghost_clone_buffer_iter(struct wlr_scene_buffer *sb, int sx, int sy, void *data) {
 	struct wm_ghost_ctx *ctx = data;
 	if (!sb || !sb->buffer) return;
-	struct wlr_scene_buffer *nb = wlr_scene_buffer_create(ctx->ghost, sb->buffer);
-	if (!nb) return;
-	wlr_scene_node_set_position(&nb->node, sx - ctx->base_x, sy - ctx->base_y);
-	if (sb->src_box.width > 0.0 && sb->src_box.height > 0.0) {
-		wlr_scene_buffer_set_source_box(nb, &sb->src_box);
-	}
-	if (sb->dst_width > 0 && sb->dst_height > 0) {
-		wlr_scene_buffer_set_dest_size(nb, sb->dst_width, sb->dst_height);
-	}
-	wlr_scene_buffer_set_transform(nb, sb->transform);
-	wlr_scene_buffer_set_opacity(nb, sb->opacity);
-	ctx->count++;
+	struct wlr_scene_surface *ss = wlr_scene_surface_try_from_buffer(sb);
+	int dw = sb->dst_width;
+	int dh = sb->dst_height;
+	if (dw <= 0) dw = (ss && ss->surface && ss->surface->current.width > 0) ? ss->surface->current.width : sb->buffer->width;
+	if (dh <= 0) dh = (ss && ss->surface && ss->surface->current.height > 0) ? ss->surface->current.height : sb->buffer->height;
+	ghost_add_clipped_buf(ctx, sb->buffer, sx, sy, dw, dh, sb->src_box, sb->transform, sb->opacity);
 }
 
 static void spawn_close_ghost(struct wm_server *server, struct wm_toplevel *toplevel) {
 	if (!server || !toplevel || !toplevel->scene_tree || !toplevel->scene_tree->node.enabled) return;
 	if (toplevel->minimized || toplevel->hidden_by_show_desktop) return;
-	if (toplevel->closing && !toplevel->animating_alpha && toplevel->anim_alpha <= 0.05) return;
+	if (toplevel->closing && toplevel->anim_alpha <= 0.15) return;
 	int bx = 0, by = 0;
 	wlr_scene_node_coords(&toplevel->scene_tree->node, &bx, &by);
 	double start_a = toplevel->anim_alpha;
 	if (start_a <= 0.05) start_a = 1.0;
 	if (start_a > 1.0) start_a = 1.0;
+	struct wlr_box clip = {0};
+	bool has_clip = false;
+	struct wm_output *tout = output_for_toplevel(toplevel);
+	if (tout && tout->wlr_output) {
+		struct wlr_box ob = {0};
+		wlr_output_layout_get_box(server->output_layout, tout->wlr_output, &ob);
+		if (ob.width > 0 && ob.height > 0) {
+			clip = ob;
+			has_clip = true;
+		}
+	}
 	struct wlr_scene_tree *ghost = wlr_scene_tree_create(&server->scene->tree);
 	if (!ghost) return;
 	wlr_scene_node_set_position(&ghost->node, bx, by);
-	struct wm_ghost_ctx ctx = { .ghost = ghost, .base_x = bx, .base_y = by, .count = 0 };
+	struct wm_ghost_ctx ctx = { .ghost = ghost, .base_x = bx, .base_y = by, .has_clip = has_clip, .clip = clip, .count = 0 };
 	wlr_scene_node_for_each_buffer(&toplevel->scene_tree->node, ghost_clone_buffer_iter, &ctx);
+	if (ctx.count == 0 && toplevel->last_buf) {
+		int dw = (toplevel->last_buf_w > 0) ? toplevel->last_buf_w : toplevel->last_buf->width;
+		int dh = (toplevel->last_buf_h > 0) ? toplevel->last_buf_h : toplevel->last_buf->height;
+		int ox = toplevel->last_buf_ox;
+		int oy = toplevel->last_buf_oy;
+		if (server->overview_mode && !toplevel->last_buf_scaled && toplevel->ov_win_scale > 0.05 && toplevel->ov_win_scale < 0.99) {
+			dw = (int)llround(dw * toplevel->ov_win_scale);
+			dh = (int)llround(dh * toplevel->ov_win_scale);
+			ox = (int)llround(ox * toplevel->ov_win_scale);
+			oy = (int)llround(oy * toplevel->ov_win_scale);
+		}
+		struct wlr_fbox fsrc = (toplevel->last_buf_src.width > 0.0 && toplevel->last_buf_src.height > 0.0) ? toplevel->last_buf_src : (struct wlr_fbox){0};
+		ghost_add_clipped_buf(&ctx, toplevel->last_buf, bx + ox, by + oy, dw, dh, fsrc, toplevel->last_buf_tr, (float)start_a);
+	}
+	if (toplevel->last_buf) {
+		wlr_buffer_unlock(toplevel->last_buf);
+		toplevel->last_buf = NULL;
+	}
 	if (ctx.count == 0) {
 		wlr_scene_node_destroy(&ghost->node);
 		return;
@@ -25174,6 +25237,57 @@ static void xdg_toplevel_unmap(struct wl_listener *listener, void *data) {
 	sync_pointer_to_focused(server, next_f);
 }
 
+struct wm_rec_buf_ctx {
+	struct wm_toplevel *t;
+	struct wlr_buffer *target;
+	int base_x, base_y;
+	bool found;
+};
+
+static void record_main_buf_iter(struct wlr_scene_buffer *sb, int sx, int sy, void *data) {
+	struct wm_rec_buf_ctx *rc = data;
+	if (rc->found || !sb || sb->buffer != rc->target) return;
+	struct wlr_scene_surface *ss = wlr_scene_surface_try_from_buffer(sb);
+	int dw = sb->dst_width;
+	int dh = sb->dst_height;
+	if (dw <= 0) dw = (ss && ss->surface && ss->surface->current.width > 0) ? ss->surface->current.width : sb->buffer->width;
+	if (dh <= 0) dh = (ss && ss->surface && ss->surface->current.height > 0) ? ss->surface->current.height : sb->buffer->height;
+	rc->t->last_buf_ox = sx - rc->base_x;
+	rc->t->last_buf_oy = sy - rc->base_y;
+	rc->t->last_buf_w = dw;
+	rc->t->last_buf_h = dh;
+	rc->t->last_buf_src = sb->src_box;
+	rc->t->last_buf_tr = sb->transform;
+	rc->t->last_buf_scaled = (rc->t->server && rc->t->server->overview_mode && (sb->dst_width > 0 || sb->dst_height > 0));
+	rc->found = true;
+}
+
+static void record_toplevel_last_buf(struct wm_toplevel *toplevel) {
+	if (!toplevel || !toplevel->xdg_toplevel || !toplevel->xdg_toplevel->base ||
+	    !toplevel->xdg_toplevel->base->surface || !toplevel->scene_tree || !toplevel->content_tree) {
+		return;
+	}
+	if (!toplevel->xdg_toplevel->base->surface->buffer) return;
+	struct wlr_buffer *cbuf = &toplevel->xdg_toplevel->base->surface->buffer->base;
+	if (cbuf != toplevel->last_buf) {
+		if (toplevel->last_buf) wlr_buffer_unlock(toplevel->last_buf);
+		toplevel->last_buf = wlr_buffer_lock(cbuf);
+	}
+	int bx = 0, by = 0;
+	wlr_scene_node_coords(&toplevel->scene_tree->node, &bx, &by);
+	struct wm_rec_buf_ctx rc = { .t = toplevel, .target = cbuf, .base_x = bx, .base_y = by, .found = false };
+	wlr_scene_node_for_each_buffer(&toplevel->scene_tree->node, record_main_buf_iter, &rc);
+	if (!rc.found) {
+		toplevel->last_buf_w = toplevel->xdg_toplevel->base->surface->current.width;
+		toplevel->last_buf_h = toplevel->xdg_toplevel->base->surface->current.height;
+		toplevel->last_buf_ox = toplevel->content_tree->node.x;
+		toplevel->last_buf_oy = toplevel->content_tree->node.y;
+		toplevel->last_buf_src = (struct wlr_fbox){0};
+		toplevel->last_buf_tr = WL_OUTPUT_TRANSFORM_NORMAL;
+		toplevel->last_buf_scaled = false;
+	}
+}
+
 static void xdg_toplevel_commit(struct wl_listener *listener, void *data) {
 	(void)data;
 	struct wm_toplevel *toplevel = wl_container_of(listener, toplevel, commit);
@@ -25182,6 +25296,30 @@ static void xdg_toplevel_commit(struct wl_listener *listener, void *data) {
 
 	if (toplevel->closing) {
 		if (toplevel->scene_tree && toplevel->scene_tree->node.enabled) {
+			if (server->overview_mode) {
+				struct wm_output *tout = output_for_toplevel(toplevel);
+				double sc = (toplevel->ov_win_scale > 0.05) ? toplevel->ov_win_scale : ((tout && tout->ov_scale > 0.05) ? tout->ov_scale : 0.44);
+				int sn_x = 0, sn_y = 0;
+				if (!wl_list_empty(&toplevel->content_tree->children)) {
+					struct wlr_scene_node *sn = wl_container_of(toplevel->content_tree->children.next, sn, link);
+					sn_x = sn->x;
+					sn_y = sn->y;
+					wlr_scene_subsurface_tree_set_clip(sn, NULL);
+				}
+				wlr_scene_node_set_position(&toplevel->content_tree->node, -sn_x, -sn_y);
+				wlr_scene_subsurface_tree_set_clip(&toplevel->content_tree->node, NULL);
+				apply_overview_scale(toplevel, sc);
+			} else if (toplevel->is_fullscreen) {
+				struct wm_output *fout = output_for_toplevel(toplevel);
+				if (fout) clip_fullscreen_toplevel_to_output(toplevel, fout);
+			} else if (toplevel_is_tiled(toplevel)) {
+				struct wm_output *tout = output_for_toplevel(toplevel);
+				if (tout) {
+					struct wlr_box ob;
+					effective_output_box(server, tout, &ob);
+					clip_toplevel_to_output(toplevel, tout, &ob);
+				}
+			}
 			apply_toplevel_opacity(toplevel);
 		}
 		return;
@@ -25218,6 +25356,7 @@ static void xdg_toplevel_commit(struct wl_listener *listener, void *data) {
 	if (!toplevel->xdg_toplevel->base->surface || !toplevel->xdg_toplevel->base->surface->mapped) {
 		return;
 	}
+
 	if (server->overview_mode) {
 		struct wm_output *tout = output_for_toplevel(toplevel);
 		double sc = (toplevel->ov_win_scale > 0.05) ? toplevel->ov_win_scale : ((tout && tout->ov_scale > 0.05) ? tout->ov_scale : 0.44);
@@ -25299,6 +25438,7 @@ static void xdg_toplevel_commit(struct wl_listener *listener, void *data) {
 		apply_overview_scale(toplevel, sc);
 		apply_toplevel_opacity(toplevel);
 		if (size_changed && !(toplevel == server->grabbed_toplevel && server->cursor_mode == CURSOR_RESIZE)) layout_overview(server);
+		record_toplevel_last_buf(toplevel);
 		return;
 	}
 
@@ -25326,6 +25466,7 @@ static void xdg_toplevel_commit(struct wl_listener *listener, void *data) {
 			struct wlr_box fob = {0};
 			wlr_output_layout_get_box(server->output_layout, fout->wlr_output, &fob);
 			if (fob.width > 0 && fob.height > 0 && toplevel->frame_w == fob.width && toplevel->frame_h == fob.height) {
+				record_toplevel_last_buf(toplevel);
 				return;
 			}
 		}
@@ -25388,6 +25529,7 @@ static void xdg_toplevel_commit(struct wl_listener *listener, void *data) {
 	} else if (toplevel->animating_alpha || toplevel->anim_alpha < 0.999) {
 		apply_toplevel_opacity(toplevel);
 	}
+	record_toplevel_last_buf(toplevel);
 }
 
 static void xdg_toplevel_destroy(struct wl_listener *listener, void *data) {
@@ -25412,6 +25554,10 @@ static void xdg_toplevel_destroy(struct wl_listener *listener, void *data) {
 	wl_list_remove(&toplevel->request_maximize.link);
 	wl_list_remove(&toplevel->request_fullscreen.link);
 
+	if (toplevel->last_buf) {
+		wlr_buffer_unlock(toplevel->last_buf);
+		toplevel->last_buf = NULL;
+	}
 	if (toplevel->icon_buf) {
 		wlr_buffer_drop(toplevel->icon_buf);
 		toplevel->icon_buf = NULL;
