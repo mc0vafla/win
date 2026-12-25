@@ -12034,10 +12034,10 @@ static void focus_toplevel_ex(struct wm_toplevel *toplevel, bool scroll_tiling) 
 	if (was_minimized) {
 		toplevel->minimized = false;
 		toplevel->hiding_after_anim = false;
-		toplevel->anim_alpha = 0.0;
+		toplevel->anim_alpha = 1.0;
 		toplevel->target_alpha = 1.0;
 		toplevel->vel_alpha = 0.0;
-		toplevel->animating_alpha = true;
+		toplevel->animating_alpha = false;
 		if (toplevel->content_tree) wlr_scene_node_set_enabled(&toplevel->content_tree->node, true);
 		apply_toplevel_opacity(toplevel);
 		if (toplevel_is_tiled(toplevel) && !server->overview_mode) {
