@@ -21128,6 +21128,9 @@ static int win_portal_fc_cb(int fd, uint32_t mask, void *data) {
 			eof = true;
 			break;
 		} else {
+			if (errno == EINTR) continue;
+			if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+			eof = true;
 			break;
 		}
 	}
@@ -21137,8 +21140,15 @@ static int win_portal_fc_cb(int fd, uint32_t mask, void *data) {
 	int st = 0;
 	bool ok = false;
 	if (req->pid > 0) {
-		pid_t w = waitpid(req->pid, &st, 0);
-		if (w > 0 && WIFEXITED(st) && WEXITSTATUS(st) == 0) ok = true;
+		pid_t w = waitpid(req->pid, &st, WNOHANG);
+		if (w > 0) {
+			ok = (WIFEXITED(st) && WEXITSTATUS(st) == 0);
+		} else if (w < 0 && errno == ECHILD) {
+			/* win sets SIGCHLD=SIG_IGN|SA_NOCLDWAIT, so fm is auto-reaped. */
+			ok = (req->buf_len > 0);
+		} else {
+			ok = (req->buf_len > 0);
+		}
 		req->pid = 0;
 	}
 	struct wm_server *server = req->server;
