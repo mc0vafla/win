@@ -27145,6 +27145,7 @@ int main(int argc, char *argv[]) {
 	setenv("XDG_CURRENT_DESKTOP", "win:wlroots", 1);
 	setenv("MOZ_ENABLE_WAYLAND", "1", 0);
 	setenv("MOZ_DBUS_REMOTE", "1", 0);
+	setenv("GTK_USE_PORTAL", "1", 0);
 	{
 		const char *cur_dbus = getenv("DBUS_SESSION_BUS_ADDRESS");
 		if (!cur_dbus || !cur_dbus[0] || strcmp(cur_dbus, "disabled:") == 0) {
@@ -27227,13 +27228,13 @@ int main(int argc, char *argv[]) {
 			sigaction(SIGCHLD, &dfl, NULL);
 			if (test_mode) {
 				execl("/bin/sh", "sh", "-c",
-					"dbus-update-activation-environment --systemd WAYLAND_DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE DISPLAY XCURSOR_THEME XCURSOR_SIZE DBUS_SESSION_BUS_ADDRESS 2>/dev/null || "
-					"dbus-update-activation-environment WAYLAND_DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE DISPLAY XCURSOR_THEME XCURSOR_SIZE DBUS_SESSION_BUS_ADDRESS 2>/dev/null",
+					"dbus-update-activation-environment --systemd WAYLAND_DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE DISPLAY XCURSOR_THEME XCURSOR_SIZE DBUS_SESSION_BUS_ADDRESS GTK_USE_PORTAL 2>/dev/null || "
+					"dbus-update-activation-environment WAYLAND_DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE DISPLAY XCURSOR_THEME XCURSOR_SIZE DBUS_SESSION_BUS_ADDRESS GTK_USE_PORTAL 2>/dev/null",
 					(char *)NULL);
 			} else {
 				execl("/bin/sh", "sh", "-c",
-					"(dbus-update-activation-environment --systemd WAYLAND_DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE DISPLAY XCURSOR_THEME XCURSOR_SIZE DBUS_SESSION_BUS_ADDRESS 2>/dev/null || "
-					"dbus-update-activation-environment WAYLAND_DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE DISPLAY XCURSOR_THEME XCURSOR_SIZE DBUS_SESSION_BUS_ADDRESS 2>/dev/null); "
+					"(dbus-update-activation-environment --systemd WAYLAND_DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE DISPLAY XCURSOR_THEME XCURSOR_SIZE DBUS_SESSION_BUS_ADDRESS GTK_USE_PORTAL 2>/dev/null || "
+					"dbus-update-activation-environment WAYLAND_DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE DISPLAY XCURSOR_THEME XCURSOR_SIZE DBUS_SESSION_BUS_ADDRESS GTK_USE_PORTAL 2>/dev/null); "
 					"pkill -f '/xdg-desktop-portal' 2>/dev/null || true",
 					(char *)NULL);
 			}
