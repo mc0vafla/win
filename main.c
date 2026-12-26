@@ -141,6 +141,7 @@ enum bind_action {
 	ACT_TOGGLE_MINIMIZED_MENU,
 	ACT_FOCUS_COL_LEFT,
 	ACT_FOCUS_COL_RIGHT,
+	ACT_SWITCH_FOCUS_MODE,
 	ACT_MOVE_COL_LEFT,
 	ACT_MOVE_COL_RIGHT,
 	ACT_COL_WIDTH_DEC,
@@ -2463,6 +2464,7 @@ static void add_default_binds(struct wm_config *cfg) {
 		{0, true, XKB_KEY_b, ACT_TOGGLE_CC, ""},
 		{0, true, XKB_KEY_a, ACT_FOCUS_COL_LEFT, ""},
 		{0, true, XKB_KEY_d, ACT_FOCUS_COL_RIGHT, ""},
+		{0, true, XKB_KEY_g, ACT_SWITCH_FOCUS_MODE, ""},
 		{WLR_MODIFIER_CTRL, true, XKB_KEY_a, ACT_MOVE_COL_LEFT, ""},
 		{WLR_MODIFIER_CTRL, true, XKB_KEY_d, ACT_MOVE_COL_RIGHT, ""},
 		{0, true, XKB_KEY_v, ACT_TOGGLE_LAUNCHER, ""},
@@ -2617,6 +2619,7 @@ static void write_default_config(const char *path) {
 		"b = toggle_control_center\n"
 		"a = focus_column_left\n"
 		"d = focus_column_right\n"
+		"g = switch_focus_mode\n"
 		"Mod+Ctrl+a = move_column_left\n"
 		"Mod+Ctrl+d = move_column_right\n"
 		"v = toggle_launcher\n"
@@ -2752,12 +2755,13 @@ static void ensure_config_defaults(const char *path) {
 	bool need_desk_newf = (strstr(content, "desktop_new_folder") == NULL);
 	bool need_show_desk = (strstr(content, "show_desktop") == NULL);
 	bool need_desk_newfile = (strstr(content, "desktop_new_file") == NULL);
+	bool need_switch_focus_mode = (strstr(content, "switch_focus_mode") == NULL);
 	if (!need_ss_full && !need_cp && !need_cc && !need_desk_sec &&
 	    !need_desk_folder && !need_desk_size && !need_desk_grid &&
 	    !need_desk_toggle && !need_desk_inc && !need_desk_dec &&
 	    !need_desk_copy && !need_desk_cut && !need_desk_paste &&
 	    !need_desk_del && !need_desk_ren && !need_desk_newf &&
-	    !need_show_desk && !need_desk_newfile) {
+	    !need_show_desk && !need_desk_newfile && !need_switch_focus_mode) {
 		free(content);
 		return;
 	}
@@ -2776,6 +2780,7 @@ static void ensure_config_defaults(const char *path) {
 	if (need_desk_newf) strcat(binds_add, "Mod+Shift+n = desktop_new_folder\n");
 	if (need_show_desk) strcat(binds_add, "Mod+Shift+d = show_desktop\n");
 	if (need_desk_newfile) strcat(binds_add, "Mod+Alt+n = desktop_new_file\n");
+	if (need_switch_focus_mode) strcat(binds_add, "g = switch_focus_mode\n");
 
 	FILE *wf = fopen(path, "w");
 	if (!wf) { free(content); return; }
@@ -3116,6 +3121,7 @@ static void load_config(struct wm_server *server) {
 			else if (strcasecmp(val, "move_monitor_right") == 0) parsed_act = ACT_MOVE_MONITOR_RIGHT;
 			else if (strcasecmp(val, "focus_column_left") == 0) parsed_act = ACT_FOCUS_COL_LEFT;
 			else if (strcasecmp(val, "focus_column_right") == 0) parsed_act = ACT_FOCUS_COL_RIGHT;
+			else if (strcasecmp(val, "switch_focus_mode") == 0 || strcasecmp(val, "toggle_focus_mode") == 0) parsed_act = ACT_SWITCH_FOCUS_MODE;
 			else if (strcasecmp(val, "move_column_left") == 0) parsed_act = ACT_MOVE_COL_LEFT;
 			else if (strcasecmp(val, "move_column_right") == 0) parsed_act = ACT_MOVE_COL_RIGHT;
 			else if (strcasecmp(val, "toggle_control_center") == 0 || strcasecmp(val, "control_center") == 0) parsed_act = ACT_TOGGLE_CC;
@@ -11642,8 +11648,13 @@ static void hide_switcher(struct wm_server *server) {
 	}
 }
 
-static void raise_overlays(struct wm_server *server) {
-	if (server->cfg.floating_always_on_top && !server->overview_mode) {
+static void raise_floating_stack(struct wm_server *server) {
+	if (!server || server->overview_mode) return;
+	struct wm_toplevel *focused = server->kbd_focus_toplevel;
+	if (!focused || focused->minimized || focused->closing) {
+		focused = focused_wm_toplevel(server);
+	}
+	if (server->cfg.floating_always_on_top) {
 		struct wm_toplevel *ft;
 		wl_list_for_each_reverse(ft, &server->toplevels, link) {
 			if (!ft || !ft->scene_tree || !ft->scene_tree->node.enabled) continue;
@@ -11654,7 +11665,20 @@ static void raise_overlays(struct wm_server *server) {
 			if (fout && output_has_fullscreen(server, fout)) continue;
 			wlr_scene_node_raise_to_top(&ft->scene_tree->node);
 		}
+	} else if (focused && focused->scene_tree && focused->scene_tree->node.enabled &&
+	           !focused->closing && !focused->minimized &&
+	           !focused->is_fullscreen && !focused->maximized &&
+	           !toplevel_is_tiled(focused) &&
+	           !(server->cursor_mode == CURSOR_MOVE && focused == server->grabbed_toplevel)) {
+		struct wm_output *fout = output_for_toplevel(focused);
+		if (!fout || !output_has_fullscreen(server, fout)) {
+			wlr_scene_node_raise_to_top(&focused->scene_tree->node);
+		}
 	}
+}
+
+static void raise_overlays(struct wm_server *server) {
+	raise_floating_stack(server);
 	if (!server->lock_active || server->lock_closing) {
 		struct wm_output *bo;
 		wl_list_for_each(bo, &server->outputs, link) {
@@ -12294,6 +12318,8 @@ static void focus_toplevel_ex(struct wm_toplevel *toplevel, bool scroll_tiling) 
 				}
 			}
 		}
+		wl_list_remove(&toplevel->link);
+		wl_list_insert(&server->toplevels, &toplevel->link);
 		wlr_scene_node_raise_to_top(&toplevel->scene_tree->node);
 		if (server->grabbed_toplevel && server->cursor_mode == CURSOR_MOVE && server->grabbed_toplevel->scene_tree) {
 			wlr_scene_node_raise_to_top(&server->grabbed_toplevel->scene_tree->node);
@@ -12331,6 +12357,8 @@ static void focus_toplevel_ex(struct wm_toplevel *toplevel, bool scroll_tiling) 
 		}
 	}
 
+	wl_list_remove(&toplevel->link);
+	wl_list_insert(&server->toplevels, &toplevel->link);
 	wlr_scene_node_raise_to_top(&toplevel->scene_tree->node);
 	if (server->grabbed_toplevel && server->cursor_mode == CURSOR_MOVE && server->grabbed_toplevel->scene_tree) {
 		wlr_scene_node_raise_to_top(&server->grabbed_toplevel->scene_tree->node);
@@ -12358,8 +12386,6 @@ static void focus_toplevel_ex(struct wm_toplevel *toplevel, bool scroll_tiling) 
 		}
 	}
 
-	wl_list_remove(&toplevel->link);
-	wl_list_insert(&server->toplevels, &toplevel->link);
 	wlr_xdg_toplevel_set_activated(toplevel->xdg_toplevel, true);
 	set_toplevel_deco_active(toplevel, true);
 
@@ -13168,6 +13194,67 @@ static void move_focused_to_workspace(struct wm_server *server, int delta) {
 	switch_workspace_ex(server, out, new_ws, t);
 }
 
+static void toplevel_spatial_center(struct wm_toplevel *t, double *out_cx, double *out_cy) {
+	double x = t->animating_pos ? t->target_x : (double)t->scene_tree->node.x;
+	double y = t->animating_pos ? t->target_y : (double)t->scene_tree->node.y;
+	double w = (double)t->frame_w;
+	double h = (double)t->frame_h;
+	if ((w <= 0.0 || h <= 0.0) && t->xdg_toplevel && t->xdg_toplevel->base) {
+		struct wlr_box g = t->xdg_toplevel->base->geometry;
+		if (w <= 0.0) w = (double)g.width;
+		if (h <= 0.0) h = (double)g.height;
+	}
+	if (w < 0.0) w = 0.0;
+	if (h < 0.0) h = 0.0;
+	*out_cx = x + w * 0.5;
+	*out_cy = y + h * 0.5;
+}
+
+static void switch_focus_mode(struct wm_server *server) {
+	struct wm_output *co = current_cursor_output(server);
+	struct wm_toplevel *cur = server->kbd_focus_toplevel;
+	if (!cur || cur->minimized || cur->closing) cur = focused_wm_toplevel(server);
+	struct wm_toplevel *dragged = (server->cursor_mode == CURSOR_MOVE) ? server->grabbed_toplevel : NULL;
+
+	struct wm_output *target_out = co;
+	int target_ws = co ? co->active_ws : 0;
+	bool have_cur_on_out = (cur && !cur->minimized && !cur->closing &&
+		(!co || (output_for_toplevel(cur) == co && cur->workspace == co->active_ws)));
+	if (have_cur_on_out && !target_out) {
+		target_out = output_for_toplevel(cur);
+		target_ws = cur->workspace;
+	}
+	if (!target_out) return;
+
+	bool want_tiled;
+	if (have_cur_on_out) {
+		want_tiled = !toplevel_is_tiled(cur);
+	} else {
+		want_tiled = target_out->tiling_mode;
+	}
+
+	/* Prefer the most recently focused window (server->toplevels head) in the opposite mode. */
+	struct wm_toplevel *cand;
+	wl_list_for_each(cand, &server->toplevels, link) {
+		if (cand == cur || cand == dragged || cand->minimized || cand->closing) continue;
+		if (output_for_toplevel(cand) != target_out || cand->workspace != target_ws) continue;
+		if (toplevel_is_tiled(cand) == want_tiled) {
+			focus_toplevel(cand);
+			if (server->overview_mode) layout_overview(server);
+			return;
+		}
+	}
+	if (!have_cur_on_out) {
+		wl_list_for_each(cand, &server->toplevels, link) {
+			if (cand == dragged || cand->minimized || cand->closing) continue;
+			if (output_for_toplevel(cand) != target_out || cand->workspace != target_ws) continue;
+			focus_toplevel(cand);
+			if (server->overview_mode) layout_overview(server);
+			return;
+		}
+	}
+}
+
 static void focus_tile_direction(struct wm_server *server, int dir) {
 	struct wm_output *co = current_cursor_output(server);
 	struct wm_toplevel *cur = server->kbd_focus_toplevel;
@@ -13175,9 +13262,22 @@ static void focus_tile_direction(struct wm_server *server, int dir) {
 	struct wm_toplevel *dragged = (server->cursor_mode == CURSOR_MOVE) ? server->grabbed_toplevel : NULL;
 	if (!cur || (co && (output_for_toplevel(cur) != co || cur->workspace != co->active_ws))) {
 		if (!co) return;
+		bool prefer_tiled = co->tiling_mode;
 		struct wm_toplevel *it;
-		wl_list_for_each(it, &server->tile_order, tile_link) {
-			if (it != dragged && !it->minimized && !it->closing && output_for_toplevel(it) == co && it->workspace == co->active_ws) {
+		/* First pick a window matching the output's current mode (preferring MRU). */
+		wl_list_for_each(it, &server->toplevels, link) {
+			if (it != dragged && !it->minimized && !it->closing &&
+			    output_for_toplevel(it) == co && it->workspace == co->active_ws &&
+			    toplevel_is_tiled(it) == prefer_tiled) {
+				focus_toplevel(it);
+				if (server->overview_mode) layout_overview(server);
+				return;
+			}
+		}
+		/* Fallback to any visible window on the active workspace. */
+		wl_list_for_each(it, &server->toplevels, link) {
+			if (it != dragged && !it->minimized && !it->closing &&
+			    output_for_toplevel(it) == co && it->workspace == co->active_ws) {
 				focus_toplevel(it);
 				if (server->overview_mode) layout_overview(server);
 				return;
@@ -13186,15 +13286,48 @@ static void focus_tile_direction(struct wm_server *server, int dir) {
 		return;
 	}
 
-	struct wl_list *node = (dir < 0) ? cur->tile_link.prev : cur->tile_link.next;
-	while (node != &server->tile_order) {
-		struct wm_toplevel *cand = wl_container_of(node, cand, tile_link);
-		if (cand != dragged && !cand->minimized && !cand->closing && output_for_toplevel(cand) == output_for_toplevel(cur) && cand->workspace == cur->workspace) {
-			focus_toplevel(cand);
-			if (server->overview_mode) layout_overview(server);
-			return;
+	struct wm_output *cur_out = output_for_toplevel(cur);
+	if (toplevel_is_tiled(cur)) {
+		/* Tiling mode: follow strip order, skipping floating windows. */
+		struct wl_list *node = (dir < 0) ? cur->tile_link.prev : cur->tile_link.next;
+		while (node != &server->tile_order) {
+			struct wm_toplevel *cand = wl_container_of(node, cand, tile_link);
+			if (cand != dragged && !cand->minimized && !cand->closing &&
+			    toplevel_is_tiled(cand) &&
+			    output_for_toplevel(cand) == cur_out && cand->workspace == cur->workspace) {
+				focus_toplevel(cand);
+				if (server->overview_mode) layout_overview(server);
+				return;
+			}
+			node = (dir < 0) ? node->prev : node->next;
 		}
-		node = (dir < 0) ? node->prev : node->next;
+		return;
+	}
+
+	/* Floating mode: navigate among floating windows by spatial position. */
+	double cur_cx = 0.0, cur_cy = 0.0;
+	toplevel_spatial_center(cur, &cur_cx, &cur_cy);
+	struct wm_toplevel *best = NULL;
+	double best_score = 0.0;
+	struct wm_toplevel *cand;
+	wl_list_for_each(cand, &server->toplevels, link) {
+		if (cand == cur || cand == dragged || cand->minimized || cand->closing) continue;
+		if (toplevel_is_tiled(cand)) continue;
+		if (output_for_toplevel(cand) != cur_out || cand->workspace != cur->workspace) continue;
+		double cand_cx = 0.0, cand_cy = 0.0;
+		toplevel_spatial_center(cand, &cand_cx, &cand_cy);
+		double dx = cand_cx - cur_cx;
+		double dy = cand_cy - cur_cy;
+		if ((dir < 0 && dx >= -1.0) || (dir > 0 && dx <= 1.0)) continue;
+		double score = fabs(dx) + fabs(dy) * 0.5;
+		if (!best || score < best_score) {
+			best = cand;
+			best_score = score;
+		}
+	}
+	if (best) {
+		focus_toplevel(best);
+		if (server->overview_mode) layout_overview(server);
 	}
 }
 
@@ -23353,6 +23486,8 @@ static void toggle_window_floating(struct wm_server *server) {
 		t->target_y = fy;
 		t->pos_anim_spec = server->cfg.anims.window_movement;
 		t->animating_pos = true;
+		wl_list_remove(&t->link);
+		wl_list_insert(&server->toplevels, &t->link);
 		wlr_scene_node_set_enabled(&t->scene_tree->node, true);
 		wlr_scene_node_set_enabled(&t->content_tree->node, true);
 		wlr_scene_node_raise_to_top(&t->scene_tree->node);
@@ -23573,6 +23708,9 @@ static bool execute_wm_action(struct wm_server *server, enum bind_action action,
 	case ACT_FOCUS_COL_RIGHT:
 		focus_tile_direction(server, 1);
 		return true;
+	case ACT_SWITCH_FOCUS_MODE:
+		switch_focus_mode(server);
+		return true;
 	case ACT_MOVE_COL_LEFT:
 		move_tile_direction(server, -1);
 		return true;
@@ -23707,6 +23845,7 @@ static bool parse_ipc_command(const char *raw, enum bind_action *out_act, char *
 	if (strcasecmp(s, "col_width_inc") == 0 || strcasecmp(s, "col width inc") == 0) { *out_act = ACT_COL_WIDTH_INC; return true; }
 	if (strcasecmp(s, "focus_column_left") == 0 || strcasecmp(s, "focus window left") == 0 || strcasecmp(s, "focus column left") == 0) { *out_act = ACT_FOCUS_COL_LEFT; return true; }
 	if (strcasecmp(s, "focus_column_right") == 0 || strcasecmp(s, "focus window right") == 0 || strcasecmp(s, "focus column right") == 0) { *out_act = ACT_FOCUS_COL_RIGHT; return true; }
+	if (strcasecmp(s, "switch_focus_mode") == 0 || strcasecmp(s, "toggle_focus_mode") == 0 || strcasecmp(s, "switch focus mode") == 0) { *out_act = ACT_SWITCH_FOCUS_MODE; return true; }
 	if (strcasecmp(s, "move_column_left") == 0 || strcasecmp(s, "move window left") == 0 || strcasecmp(s, "move column left") == 0) { *out_act = ACT_MOVE_COL_LEFT; return true; }
 	if (strcasecmp(s, "move_column_right") == 0 || strcasecmp(s, "move window right") == 0 || strcasecmp(s, "move column right") == 0) { *out_act = ACT_MOVE_COL_RIGHT; return true; }
 	if (strcasecmp(s, "focus_workspace_up") == 0 || strcasecmp(s, "focus workspace up") == 0) { *out_act = ACT_WS_UP; return true; }
@@ -26849,6 +26988,7 @@ static void print_usage(const char *prog) {
 		"  col_width_full                 Toggle full column width (aliases: col width full, full width)\n"
 		"  focus_column_left              Focus left column (aliases: focus window left, focus column left)\n"
 		"  focus_column_right             Focus right column (aliases: focus window right, focus column right)\n"
+		"  switch_focus_mode              Switch focus between tiled and floating windows (aliases: toggle_focus_mode, switch focus mode)\n"
 		"  move_column_left               Move column left (aliases: move window left, move column left)\n"
 		"  move_column_right              Move column right (aliases: move window right, move column right)\n"
 		"  focus_workspace_up             Focus workspace up (alias: focus workspace up)\n"
