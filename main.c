@@ -14512,10 +14512,13 @@ static void begin_interactive(
 	uint32_t edges
 ) {
 	struct wm_server *server = toplevel->server;
-	if ((toplevel->is_fullscreen || toplevel->maximized) &&
+	if ((toplevel->is_fullscreen || toplevel->maximized || toplevel->animating_fs_size) &&
 	    (mode == CURSOR_MOVE || mode == CURSOR_RESIZE)) {
 		return;
 	}
+	struct wlr_box cur_geo = (toplevel->xdg_toplevel && toplevel->xdg_toplevel->base) ? toplevel->xdg_toplevel->base->geometry : (struct wlr_box){0};
+	bool waiting_fs_unclip = (!toplevel->is_fullscreen && toplevel->target_fs_w > 0.0 && toplevel->target_fs_h > 0.0 &&
+		(cur_geo.width > (int)llround(toplevel->target_fs_w) + 1 || cur_geo.height > (int)llround(toplevel->target_fs_h) + 1));
 	server->grabbed_toplevel = toplevel;
 	server->cursor_mode = mode;
 
@@ -14526,10 +14529,12 @@ static void begin_interactive(
 	if (mode == CURSOR_MOVE) {
 		server->grab_x = server->cursor->x - toplevel->scene_tree->node.x;
 		server->grab_y = server->cursor->y - toplevel->scene_tree->node.y;
-		wlr_scene_subsurface_tree_set_clip(&toplevel->content_tree->node, NULL);
-		if (!wl_list_empty(&toplevel->content_tree->children)) {
-			struct wlr_scene_node *sn = wl_container_of(toplevel->content_tree->children.next, sn, link);
-			wlr_scene_subsurface_tree_set_clip(sn, NULL);
+		if (!waiting_fs_unclip) {
+			wlr_scene_subsurface_tree_set_clip(&toplevel->content_tree->node, NULL);
+			if (!wl_list_empty(&toplevel->content_tree->children)) {
+				struct wlr_scene_node *sn = wl_container_of(toplevel->content_tree->children.next, sn, link);
+				wlr_scene_subsurface_tree_set_clip(sn, NULL);
+			}
 		}
 		wlr_scene_node_set_enabled(&toplevel->content_tree->node, true);
 		wlr_scene_node_raise_to_top(&toplevel->scene_tree->node);
@@ -14540,8 +14545,7 @@ static void begin_interactive(
 	} else {
 		bool tiled_resize = toplevel_is_tiled(toplevel);
 		if (tiled_resize) {
-			edges &= ~(WLR_EDGE_TOP | WLR_EDGE_BOTTOM);
-			if (!(edges & (WLR_EDGE_LEFT | WLR_EDGE_RIGHT))) edges |= WLR_EDGE_RIGHT;
+			edges = WLR_EDGE_RIGHT;
 		}
 		struct wlr_box geo_box = toplevel->xdg_toplevel->base->geometry;
 		struct wm_output *tout = output_for_toplevel(toplevel);
@@ -15003,13 +15007,30 @@ static void process_cursor_resize(struct wm_server *server) {
 	if (new_width < 64) new_width = 64;
 	if (new_height < 64) new_height = 64;
 
-	update_resize_outline(
-		server,
-		new_left - bpx,
-		new_top - tbh,
-		new_width + 2 * bpx,
-		new_height + tbh + bpx
-	);
+	int ox = new_left - bpx;
+	int oy = new_top - tbh;
+	int ow = new_width + 2 * bpx;
+	int oh = new_height + tbh + bpx;
+	if (rtout) {
+		struct wlr_box mob = {0};
+		wlr_output_layout_get_box(server->output_layout, rtout->wlr_output, &mob);
+		if (mob.width > 0 && mob.height > 0) {
+			if (ox < mob.x) {
+				ow -= (mob.x - ox);
+				ox = mob.x;
+			}
+			if (oy < mob.y) {
+				oh -= (mob.y - oy);
+				oy = mob.y;
+			}
+			if (ox + ow > mob.x + mob.width) ow = mob.x + mob.width - ox;
+			if (oy + oh > mob.y + mob.height) oh = mob.y + mob.height - oy;
+			if (ow < 2) ow = 2;
+			if (oh < 2) oh = 2;
+		}
+	}
+
+	update_resize_outline(server, ox, oy, ow, oh);
 
 	if (is_tiled && tiled_w_unscaled > 0) {
 		server->pending_resize_w = tiled_w_unscaled;
