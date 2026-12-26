@@ -21076,13 +21076,18 @@ typedef struct {
 	pid_t pid;
 	int fd;
 	struct wl_event_source *src;
+	bool has_filter;
+	char filter_name[256];
+	uint32_t filter_types[256];
+	char filter_pats[256][64];
+	int filter_count;
 	char buf[32768];
 	size_t buf_len;
 } WinPortalFileChooserReq;
 
 static WinPortalFileChooserReq win_portal_fc_reqs[8];
 
-static void win_portal_send_filechooser_reply(struct wm_server *server, void *m, uint32_t code, char **paths, int count) {
+static void win_portal_send_filechooser_reply_ex(struct wm_server *server, void *m, uint32_t code, char **paths, int count, const WinPortalFileChooserReq *req) {
 	void *reply = NULL;
 	if (!p_sd_bus_message_new_method_return || p_sd_bus_message_new_method_return(m, &reply) < 0 || !reply) return;
 	p_sd_bus_message_append_basic(reply, 'u', &code);
@@ -21101,12 +21106,36 @@ static void win_portal_send_filechooser_reply(struct wm_server *server, void *m,
 		p_sd_bus_message_close_container(reply);
 		p_sd_bus_message_close_container(reply);
 		p_sd_bus_message_close_container(reply);
+		if (req && req->has_filter) {
+			p_sd_bus_message_open_container(reply, 'e', "sv");
+			p_sd_bus_message_append_basic(reply, 's', "current_filter");
+			p_sd_bus_message_open_container(reply, 'v', "(sa(us))");
+			p_sd_bus_message_open_container(reply, 'r', "sa(us)");
+			p_sd_bus_message_append_basic(reply, 's', req->filter_name);
+			p_sd_bus_message_open_container(reply, 'a', "(us)");
+			for (int fi = 0; fi < req->filter_count; fi++) {
+				p_sd_bus_message_open_container(reply, 'r', "us");
+				uint32_t ft = req->filter_types[fi];
+				const char *fp = req->filter_pats[fi];
+				p_sd_bus_message_append_basic(reply, 'u', &ft);
+				p_sd_bus_message_append_basic(reply, 's', fp);
+				p_sd_bus_message_close_container(reply);
+			}
+			p_sd_bus_message_close_container(reply);
+			p_sd_bus_message_close_container(reply);
+			p_sd_bus_message_close_container(reply);
+			p_sd_bus_message_close_container(reply);
+		}
 	}
 	p_sd_bus_message_close_container(reply);
 	int sret = p_sd_bus_send(server->tray_bus, reply, NULL);
 	if (p_sd_bus_flush) p_sd_bus_flush(server->tray_bus);
 	wlr_log(WLR_INFO, "portal FileChooser reply code=%u count=%d send=%d", code, count, sret);
 	p_sd_bus_message_unref(reply);
+}
+
+static void win_portal_send_filechooser_reply(struct wm_server *server, void *m, uint32_t code, char **paths, int count) {
+	win_portal_send_filechooser_reply_ex(server, m, code, paths, count, NULL);
 }
 
 static int win_portal_fc_cb(int fd, uint32_t mask, void *data) {
@@ -21177,7 +21206,7 @@ static int win_portal_fc_cb(int fd, uint32_t mask, void *data) {
 				line = nl ? (nl + 1) : NULL;
 			}
 			if (npaths > 0) {
-				win_portal_send_filechooser_reply(server, msg, 0, paths, npaths);
+				win_portal_send_filechooser_reply_ex(server, msg, 0, paths, npaths, req);
 			} else {
 				win_portal_send_filechooser_reply(server, msg, 1, NULL, 0);
 			}
@@ -21196,7 +21225,8 @@ static void win_portal_launch_filechooser(struct wm_server *server, void *m,
                                           int mode, bool multiple,
                                           const char *title,
                                           const char *current_name,
-                                          const char *current_folder) {
+                                          const char *current_folder,
+                                          const WinPortalFileChooserReq *filter_in) {
 	WinPortalFileChooserReq *req = NULL;
 	for (int i = 0; i < 8; i++) {
 		if (!win_portal_fc_reqs[i].active) {
@@ -21259,6 +21289,15 @@ static void win_portal_launch_filechooser(struct wm_server *server, void *m,
 	int fl = fcntl(pfd[0], F_GETFL, 0);
 	if (fl >= 0) fcntl(pfd[0], F_SETFL, fl | O_NONBLOCK | O_CLOEXEC);
 	memset(req, 0, sizeof(*req));
+	if (filter_in && filter_in->has_filter) {
+		req->has_filter = true;
+		snprintf(req->filter_name, sizeof(req->filter_name), "%s", filter_in->filter_name);
+		req->filter_count = filter_in->filter_count;
+		for (int fi = 0; fi < filter_in->filter_count; fi++) {
+			req->filter_types[fi] = filter_in->filter_types[fi];
+			snprintf(req->filter_pats[fi], sizeof(req->filter_pats[0]), "%s", filter_in->filter_pats[fi]);
+		}
+	}
 	req->active = true;
 	req->server = server;
 	req->pending_msg = p_sd_bus_message_ref(m);
@@ -21287,9 +21326,40 @@ static void win_portal_launch_filechooser(struct wm_server *server, void *m,
 	}
 }
 
+static void win_portal_read_one_filter(void *m, WinPortalFileChooserReq *out) {
+	if (!out) {
+		if (p_sd_bus_message_skip) p_sd_bus_message_skip(m, "(sa(us))");
+		return;
+	}
+	if (p_sd_bus_message_enter_container(m, 'r', "sa(us)") < 0) return;
+	const char *fname = NULL;
+	p_sd_bus_message_read_basic(m, 's', &fname);
+	out->has_filter = true;
+	snprintf(out->filter_name, sizeof(out->filter_name), "%s", fname ? fname : "");
+	out->filter_count = 0;
+	if (p_sd_bus_message_enter_container(m, 'a', "(us)") >= 0) {
+		while (p_sd_bus_message_enter_container(m, 'r', "us") > 0) {
+			uint32_t ft = 0;
+			const char *fp = NULL;
+			p_sd_bus_message_read_basic(m, 'u', &ft);
+			p_sd_bus_message_read_basic(m, 's', &fp);
+			if (out->filter_count < 256 && fp) {
+				out->filter_types[out->filter_count] = ft;
+				snprintf(out->filter_pats[out->filter_count], sizeof(out->filter_pats[0]), "%s", fp);
+				out->filter_count++;
+			}
+			p_sd_bus_message_exit_container(m);
+		}
+		p_sd_bus_message_exit_container(m);
+	}
+	p_sd_bus_message_exit_container(m);
+}
+
 static void win_portal_parse_fc_options(void *m, bool *multiple, bool *directory,
                                         char *current_name, size_t name_sz,
-                                        char *current_folder, size_t folder_sz) {
+                                        char *current_folder, size_t folder_sz,
+                                        WinPortalFileChooserReq *filter_out) {
+	if (filter_out) memset(filter_out, 0, sizeof(*filter_out));
 	if (multiple) *multiple = false;
 	if (directory) *directory = false;
 	if (current_name && name_sz > 0) current_name[0] = '\0';
@@ -21329,6 +21399,45 @@ static void win_portal_parse_fc_options(void *m, bool *multiple, bool *directory
 					size_t copy = (nbytes < folder_sz - 1) ? nbytes : (folder_sz - 1);
 					memcpy(current_folder, bytes, copy);
 					current_folder[copy] = '\0';
+				}
+				p_sd_bus_message_exit_container(m);
+			} else if (p_sd_bus_message_skip) p_sd_bus_message_skip(m, "v");
+		} else if (key && strcmp(key, "current_filter") == 0 && filter_out) {
+			if (p_sd_bus_message_enter_container(m, 'v', "(sa(us))") >= 0) {
+				win_portal_read_one_filter(m, filter_out);
+				p_sd_bus_message_exit_container(m);
+			} else if (p_sd_bus_message_skip) p_sd_bus_message_skip(m, "v");
+		} else if (key && strcmp(key, "filters") == 0 && filter_out && !filter_out->has_filter) {
+			if (p_sd_bus_message_enter_container(m, 'v', "a(sa(us))") >= 0) {
+				if (p_sd_bus_message_enter_container(m, 'a', "(sa(us))") >= 0) {
+					bool got_first = false;
+					while (p_sd_bus_message_enter_container(m, 'r', "sa(us)") > 0) {
+						const char *fname = NULL;
+						p_sd_bus_message_read_basic(m, 's', &fname);
+						if (!got_first) {
+							filter_out->has_filter = true;
+							snprintf(filter_out->filter_name, sizeof(filter_out->filter_name), "%s", fname ? fname : "");
+							filter_out->filter_count = 0;
+						}
+						if (p_sd_bus_message_enter_container(m, 'a', "(us)") >= 0) {
+							while (p_sd_bus_message_enter_container(m, 'r', "us") > 0) {
+								uint32_t ft = 0;
+								const char *fp = NULL;
+								p_sd_bus_message_read_basic(m, 'u', &ft);
+								p_sd_bus_message_read_basic(m, 's', &fp);
+								if (!got_first && filter_out->filter_count < 256 && fp) {
+									filter_out->filter_types[filter_out->filter_count] = ft;
+									snprintf(filter_out->filter_pats[filter_out->filter_count], sizeof(filter_out->filter_pats[0]), "%s", fp);
+									filter_out->filter_count++;
+								}
+								p_sd_bus_message_exit_container(m);
+							}
+							p_sd_bus_message_exit_container(m);
+						}
+						got_first = true;
+						p_sd_bus_message_exit_container(m);
+					}
+					p_sd_bus_message_exit_container(m);
 				}
 				p_sd_bus_message_exit_container(m);
 			} else if (p_sd_bus_message_skip) p_sd_bus_message_skip(m, "v");
@@ -21394,8 +21503,9 @@ static int win_portal_screencast_cb(void *m, void *userdata, void *ret_error) {
 		p_sd_bus_message_read_basic(m, 's', &title);
 		bool multiple = false, directory = false;
 		char current_name[512], current_folder[1024];
-		win_portal_parse_fc_options(m, &multiple, &directory, current_name, sizeof(current_name), current_folder, sizeof(current_folder));
-		win_portal_launch_filechooser(server, m, directory ? 2 : 0, multiple, title, NULL, current_folder);
+		WinPortalFileChooserReq fin;
+		win_portal_parse_fc_options(m, &multiple, &directory, current_name, sizeof(current_name), current_folder, sizeof(current_folder), &fin);
+		win_portal_launch_filechooser(server, m, directory ? 2 : 0, multiple, title, NULL, current_folder, &fin);
 		return 1;
 	}
 	if (p_sd_bus_message_is_method_call(m, "org.freedesktop.impl.portal.FileChooser", "SaveFile")) {
@@ -21406,8 +21516,9 @@ static int win_portal_screencast_cb(void *m, void *userdata, void *ret_error) {
 		p_sd_bus_message_read_basic(m, 's', &title);
 		bool multiple = false, directory = false;
 		char current_name[512], current_folder[1024];
-		win_portal_parse_fc_options(m, &multiple, &directory, current_name, sizeof(current_name), current_folder, sizeof(current_folder));
-		win_portal_launch_filechooser(server, m, 1, false, title, current_name, current_folder);
+		WinPortalFileChooserReq fin;
+		win_portal_parse_fc_options(m, &multiple, &directory, current_name, sizeof(current_name), current_folder, sizeof(current_folder), &fin);
+		win_portal_launch_filechooser(server, m, 1, false, title, current_name, current_folder, &fin);
 		return 1;
 	}
 	if (p_sd_bus_message_is_method_call(m, "org.freedesktop.impl.portal.FileChooser", "SaveFiles")) {
@@ -21418,8 +21529,9 @@ static int win_portal_screencast_cb(void *m, void *userdata, void *ret_error) {
 		p_sd_bus_message_read_basic(m, 's', &title);
 		bool multiple = false, directory = false;
 		char current_name[512], current_folder[1024];
-		win_portal_parse_fc_options(m, &multiple, &directory, current_name, sizeof(current_name), current_folder, sizeof(current_folder));
-		win_portal_launch_filechooser(server, m, 2, false, title, NULL, current_folder);
+		WinPortalFileChooserReq fin;
+		win_portal_parse_fc_options(m, &multiple, &directory, current_name, sizeof(current_name), current_folder, sizeof(current_folder), &fin);
+		win_portal_launch_filechooser(server, m, 2, false, title, NULL, current_folder, &fin);
 		return 1;
 	}
 	if (p_sd_bus_message_is_method_call(m, "org.freedesktop.impl.portal.Screenshot", "Screenshot")) {
