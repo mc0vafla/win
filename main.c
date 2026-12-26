@@ -12297,8 +12297,8 @@ static void focus_toplevel_ex(struct wm_toplevel *toplevel, bool scroll_tiling) 
 		wlr_scene_node_raise_to_top(&toplevel->scene_tree->node);
 		if (server->grabbed_toplevel && server->cursor_mode == CURSOR_MOVE && server->grabbed_toplevel->scene_tree) {
 			wlr_scene_node_raise_to_top(&server->grabbed_toplevel->scene_tree->node);
-			raise_overlays(server);
 		}
+		raise_overlays(server);
 		if (!was_minimized && scroll_tiling && toplevel_is_tiled(toplevel)) layout_tiling(server, toplevel);
 		sync_pointer_to_focused(server, toplevel);
 		update_pointer_constraint(server);
@@ -21103,8 +21103,9 @@ static void win_portal_send_filechooser_reply(struct wm_server *server, void *m,
 		p_sd_bus_message_close_container(reply);
 	}
 	p_sd_bus_message_close_container(reply);
-	p_sd_bus_send(server->tray_bus, reply, NULL);
+	int sret = p_sd_bus_send(server->tray_bus, reply, NULL);
 	if (p_sd_bus_flush) p_sd_bus_flush(server->tray_bus);
+	wlr_log(WLR_INFO, "portal FileChooser reply code=%u count=%d send=%d", code, count, sret);
 	p_sd_bus_message_unref(reply);
 }
 
@@ -21269,6 +21270,8 @@ static void win_portal_launch_filechooser(struct wm_server *server, void *m,
 		WL_EVENT_READABLE | WL_EVENT_HANGUP | WL_EVENT_ERROR,
 		win_portal_fc_cb,
 		req);
+	wlr_log(WLR_INFO, "portal FileChooser launched fm pid=%d mode=%d folder='%s'",
+	        (int)pid, mode, current_folder ? current_folder : "");
 	if (!req->src) {
 		if (req->pending_msg) {
 			p_sd_bus_message_unref(req->pending_msg);
