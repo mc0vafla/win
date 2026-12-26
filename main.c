@@ -240,6 +240,7 @@ struct wm_config {
 	char renderer[32];
 	int border_px;
 	float default_proportion;
+	int max_windows_per_workspace;
 	int titlebar_h;
 	int corner_radius;
 	float accent_color[4];
@@ -2516,6 +2517,8 @@ static void write_default_config(const char *path) {
 		"renderer = auto\n"
 		"border_px = 2\n"
 		"default_proportion = 0.6\n"
+		"# Max tiled windows per workspace in tiling mode (0 = unlimited)\n"
+		"max_windows_per_workspace = 7\n"
 		"titlebar_h = 0\n"
 		"corner_radius = 7\n"
 		"accent_color = #db6d6d80\n"
@@ -2777,6 +2780,7 @@ static void load_config(struct wm_server *server) {
 	snprintf(cfg->renderer, sizeof(cfg->renderer), "auto");
 	cfg->border_px = DEFAULT_BORDER_PX;
 	cfg->default_proportion = 0.6f;
+	cfg->max_windows_per_workspace = 7;
 	cfg->titlebar_h = DEFAULT_TITLEBAR_H;
 	cfg->corner_radius = 7;
 	parse_hex_color("#db6d6d80", cfg->accent_color, 1.0f);
@@ -2866,6 +2870,9 @@ static void load_config(struct wm_server *server) {
 			} else if (strcasecmp(key, "default_proportion") == 0 || strcasecmp(key, "proportion") == 0) {
 				float p = strtof(val, NULL);
 				if (p >= 0.05f && p <= 1.0f) cfg->default_proportion = p;
+			} else if (strcasecmp(key, "max_windows_per_workspace") == 0) {
+				int mw = atoi(val);
+				if (mw >= 0 && mw <= 64) cfg->max_windows_per_workspace = mw;
 			} else if (strcasecmp(key, "titlebar_h") == 0) {
 				int v = atoi(val);
 				if (v >= 0 && v <= 48) cfg->titlebar_h = v;
@@ -4618,6 +4625,34 @@ static bool toplevel_is_tiled(struct wm_toplevel *t) {
 	if (!t || t->force_floating || t->is_fullscreen || t->maximized) return false;
 	struct wm_output *out = output_for_toplevel(t);
 	return out ? out->tiling_mode : t->server->tiling_mode;
+}
+
+static int count_tiled_windows_on_ws(struct wm_server *server, struct wm_output *out, int ws, struct wm_toplevel *exclude) {
+	if (!server || !out || ws < 0 || ws >= MAX_WORKSPACES) return 0;
+	int count = 0;
+	struct wm_toplevel *it;
+	wl_list_for_each(it, &server->toplevels, link) {
+		if (it == exclude || it->minimized || it->closing) continue;
+		if (it->force_floating || it->is_fullscreen || it->maximized) continue;
+		if (output_for_toplevel(it) == out && it->workspace == ws) count++;
+	}
+	return count;
+}
+
+static bool workspace_tiling_limit_reached(struct wm_server *server, struct wm_output *out, int ws, struct wm_toplevel *exclude) {
+	if (!server || !out || !out->tiling_mode) return false;
+	int limit = server->cfg.max_windows_per_workspace;
+	if (limit <= 0) return false;
+	return count_tiled_windows_on_ws(server, out, ws, exclude) >= limit;
+}
+
+static int find_free_tiling_workspace(struct wm_server *server, struct wm_output *out, int start_ws, struct wm_toplevel *exclude) {
+	if (!server || !out) return -1;
+	for (int i = 1; i < MAX_WORKSPACES; i++) {
+		int cand = (start_ws + i) % MAX_WORKSPACES;
+		if (!workspace_tiling_limit_reached(server, out, cand, exclude)) return cand;
+	}
+	return -1;
 }
 
 static void apply_toplevel_opacity(struct wm_toplevel *t);
@@ -12982,6 +13017,9 @@ static void move_focused_to_workspace(struct wm_server *server, int delta) {
 	int old_ws = t->workspace;
 	int new_ws = out->active_ws + delta;
 	if (new_ws < 0 || new_ws >= MAX_WORKSPACES) return;
+	if (toplevel_is_tiled(t) && workspace_tiling_limit_reached(server, out, new_ws, t)) {
+		return;
+	}
 	if (!toplevel_is_tiled(t) && !t->is_fullscreen && !t->maximized && !t->hiding_after_anim && !t->ws_y_anim) {
 		struct wlr_box g = t->xdg_toplevel->base->geometry;
 		t->pre_tile_geo.x = t->animating_pos ? (int)llround(t->target_x) : t->scene_tree->node.x;
@@ -13927,22 +13965,31 @@ static struct wm_toplevel *desktop_toplevel_at(
 static void reset_cursor_mode(struct wm_server *server) {
 	if (server->cursor_mode == CURSOR_MOVE && server->grabbed_toplevel != NULL && server->overview_mode) {
 		struct wm_toplevel *t = server->grabbed_toplevel;
+		struct wm_output *orig_out = output_for_toplevel(t);
+		int orig_ws = t->workspace;
 		struct wm_output *out = current_cursor_output(server);
-		if (!out) out = output_for_toplevel(t);
+		if (!out) out = orig_out;
 		struct wlr_box out_box = {0};
 		if (out) {
-			t->output = out;
 			wlr_output_layout_get_box(server->output_layout, out->wlr_output, &out_box);
 		}
 		int stride = out ? (out->ov_ws_h + out->ov_ws_gap) : 0;
-		int drop_ws = t->workspace;
+		int drop_ws = orig_ws;
 		if (out && stride > 0) {
 			int rel_y = (int)server->cursor->y - out->ov_start_y;
 			drop_ws = (rel_y < 0) ? 0 : (rel_y / stride);
 		}
 		if (drop_ws < 0) drop_ws = 0;
 		if (drop_ws >= MAX_WORKSPACES) drop_ws = MAX_WORKSPACES - 1;
-		int old_ws = out ? out->active_ws : t->workspace;
+		if (out && (out != orig_out || drop_ws != orig_ws) &&
+		    !t->force_floating && !t->is_fullscreen && !t->maximized &&
+		    workspace_tiling_limit_reached(server, out, drop_ws, t)) {
+			out = orig_out;
+			drop_ws = orig_ws;
+			if (out) wlr_output_layout_get_box(server->output_layout, out->wlr_output, &out_box);
+		}
+		if (out) t->output = out;
+		int old_ws = out ? out->active_ws : orig_ws;
 		t->workspace = drop_ws;
 		if (out) {
 			if (old_ws >= 0 && old_ws < MAX_WORKSPACES) out->ws_scroll_x[old_ws] = out->target_scroll_x;
@@ -14006,9 +14053,12 @@ static void reset_cursor_mode(struct wm_server *server) {
 			wl_list_for_each(do_it, &server->outputs, link) {
 				if (do_it->wlr_output == drop_wo) {
 					if (t->output != do_it) {
-						if (toplevel_is_tiled(t) && t->output) wm_save_tile_slot(server, t, t->output, t->workspace);
-						t->output = do_it;
-						t->workspace = do_it->active_ws;
+						if (toplevel_is_tiled(t) && workspace_tiling_limit_reached(server, do_it, do_it->active_ws, t)) {
+						} else {
+							if (toplevel_is_tiled(t) && t->output) wm_save_tile_slot(server, t, t->output, t->workspace);
+							t->output = do_it;
+							t->workspace = do_it->active_ws;
+						}
 					}
 					break;
 				}
@@ -22526,6 +22576,9 @@ static void move_focused_to_monitor(struct wm_server *server, int dir) {
 	struct wm_output *cur = output_for_toplevel(t);
 	struct wm_output *target = find_adjacent_output(server, cur, dir);
 	if (!target) return;
+	if (toplevel_is_tiled(t) && workspace_tiling_limit_reached(server, target, target->active_ws, t)) {
+		return;
+	}
 	server->user_pointer_active = true;
 	struct wlr_box tb, ob;
 	wlr_output_layout_get_box(server->output_layout, target->wlr_output, &tb);
@@ -22697,6 +22750,9 @@ static void toggle_window_floating(struct wm_server *server) {
 	struct wm_toplevel *t = focused_wm_toplevel(server);
 	if (!t || t->is_fullscreen) return;
 	struct wm_output *out = output_for_toplevel(t);
+	if (t->force_floating && out && workspace_tiling_limit_reached(server, out, t->workspace, t)) {
+		return;
+	}
 	if (t->maximized) {
 		t->maximized = false;
 	}
@@ -25052,6 +25108,21 @@ static void xdg_toplevel_map(struct wl_listener *listener, void *data) {
 			toplevel->auto_floated = true;
 		}
 	}
+	int auto_switch_ws = -1;
+	if (toplevel->output && toplevel_is_tiled(toplevel) &&
+	    workspace_tiling_limit_reached(server, toplevel->output, toplevel->workspace, toplevel)) {
+		int free_ws = find_free_tiling_workspace(server, toplevel->output, toplevel->workspace, toplevel);
+		if (free_ws >= 0) {
+			int orig_ws = toplevel->workspace;
+			toplevel->workspace = free_ws;
+			if (toplevel->output->active_ws == orig_ws) {
+				auto_switch_ws = free_ws;
+			}
+		} else {
+			toplevel->force_floating = true;
+			toplevel->auto_floated = true;
+		}
+	}
 	struct wlr_box init_geo = toplevel->xdg_toplevel->base->geometry;
 	int init_w = init_geo.width > 0 ? init_geo.width : 640;
 	int init_h = init_geo.height > 0 ? init_geo.height : 400;
@@ -25161,6 +25232,9 @@ static void xdg_toplevel_map(struct wl_listener *listener, void *data) {
 	if (!prev_out) prev_out = current_cursor_output(server);
 	struct wm_output *new_out = output_for_toplevel(toplevel);
 	bool keep_other_mon_focus = (prev_out && new_out && prev_out != new_out);
+	if (auto_switch_ws >= 0 && toplevel->output) {
+		switch_workspace_ex(server, toplevel->output, auto_switch_ws, toplevel);
+	}
 	bool on_active_ws = (!toplevel->output || toplevel->workspace == toplevel->output->active_ws);
 	if (on_active_ws) {
 		if (keep_other_mon_focus) {
