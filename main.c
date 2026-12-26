@@ -8669,14 +8669,13 @@ static void desktop_rebuild_drag_previews(struct wm_server *server) {
 			server->desktop_drag_previews[i] = wlr_scene_buffer_create(
 				server->drag_icon_tree, server->desktop_items[i].buf->buffer);
 			if (server->desktop_drag_previews[i]) {
-				struct wm_output *io = server->desktop_items[i].output;
-				int ws_off = io ? (io->active_ws * io->desktop_ws_stride - (int)llround(io->ws_scroll_y)) : 0;
 				wlr_scene_buffer_set_opacity(server->desktop_drag_previews[i], 0.90f);
 				wlr_scene_node_set_position(&server->desktop_drag_previews[i]->node,
-					server->desktop_items[i].x, server->desktop_items[i].y - ws_off);
+					server->desktop_items[i].x, server->desktop_items[i].y);
 			}
 		}
 	}
+	wlr_scene_node_set_enabled(&server->drag_icon_tree->node, true);
 	wlr_scene_node_raise_to_top(&server->drag_icon_tree->node);
 }
 
@@ -11637,6 +11636,7 @@ static void raise_overlays(struct wm_server *server) {
 		wlr_scene_node_raise_to_top(&server->grabbed_toplevel->scene_tree->node);
 	}
 	if (server->desktop_dragging && server->drag_icon_tree) {
+		wlr_scene_node_set_enabled(&server->drag_icon_tree->node, true);
 		wlr_scene_node_raise_to_top(&server->drag_icon_tree->node);
 	}
 	if (server->resize_outline && server->resize_outline->node.enabled) wlr_scene_node_raise_to_top(&server->resize_outline->node);
@@ -15244,10 +15244,6 @@ static void process_cursor_motion(struct wm_server *server, uint32_t time) {
 				    io->desktop_ws_trees[server->desktop_items[i].ws]) {
 					wlr_scene_node_raise_to_top(&io->desktop_ws_trees[server->desktop_items[i].ws]->node);
 				}
-				if (server->desktop_drag_previews[i]) {
-					wlr_scene_node_set_position(&server->desktop_drag_previews[i]->node,
-						server->desktop_items[i].x, server->desktop_items[i].y - ws_off);
-				}
 				raise_overlays(server);
 			}
 		}
@@ -15268,6 +15264,7 @@ static void process_cursor_motion(struct wm_server *server, uint32_t time) {
 		struct wlr_surface *dsurf = NULL;
 		struct wm_toplevel *dtl = desktop_toplevel_at(server, server->cursor->x, server->cursor->y, &dsurf, &dsx, &dsy);
 		if (server->drag_icon_tree) {
+			wlr_scene_node_set_enabled(&server->drag_icon_tree->node, true);
 			wlr_scene_node_set_position(&server->drag_icon_tree->node, 0, 0);
 			for (int i = 0; i < server->desktop_item_count; i++) {
 				if (server->desktop_drag_previews[i]) {
