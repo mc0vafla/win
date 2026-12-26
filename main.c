@@ -21046,6 +21046,264 @@ static void win_portal_launch_screenshot(struct wm_server *server, void *m) {
 	}
 }
 
+typedef struct {
+	bool active;
+	struct wm_server *server;
+	void *pending_msg;
+	pid_t pid;
+	int fd;
+	struct wl_event_source *src;
+	char buf[32768];
+	size_t buf_len;
+} WinPortalFileChooserReq;
+
+static WinPortalFileChooserReq win_portal_fc_reqs[8];
+
+static void win_portal_send_filechooser_reply(struct wm_server *server, void *m, uint32_t code, char **paths, int count) {
+	void *reply = NULL;
+	if (!p_sd_bus_message_new_method_return || p_sd_bus_message_new_method_return(m, &reply) < 0 || !reply) return;
+	p_sd_bus_message_append_basic(reply, 'u', &code);
+	p_sd_bus_message_open_container(reply, 'a', "{sv}");
+	if (code == 0 && paths && count > 0) {
+		p_sd_bus_message_open_container(reply, 'e', "sv");
+		p_sd_bus_message_append_basic(reply, 's', "uris");
+		p_sd_bus_message_open_container(reply, 'v', "as");
+		p_sd_bus_message_open_container(reply, 'a', "s");
+		for (int i = 0; i < count; i++) {
+			if (!paths[i] || !paths[i][0]) continue;
+			char uri[2048];
+			win_portal_path_to_file_uri(paths[i], uri, sizeof(uri));
+			p_sd_bus_message_append_basic(reply, 's', uri);
+		}
+		p_sd_bus_message_close_container(reply);
+		p_sd_bus_message_close_container(reply);
+		p_sd_bus_message_close_container(reply);
+	}
+	p_sd_bus_message_close_container(reply);
+	p_sd_bus_send(server->tray_bus, reply, NULL);
+	if (p_sd_bus_flush) p_sd_bus_flush(server->tray_bus);
+	p_sd_bus_message_unref(reply);
+}
+
+static int win_portal_fc_cb(int fd, uint32_t mask, void *data) {
+	WinPortalFileChooserReq *req = data;
+	bool eof = false;
+	for (;;) {
+		size_t avail = sizeof(req->buf) - 1 - req->buf_len;
+		if (avail == 0) {
+			char tmp[256];
+			ssize_t d = read(fd, tmp, sizeof(tmp));
+			if (d == 0) { eof = true; break; }
+			if (d < 0) break;
+			continue;
+		}
+		ssize_t n = read(fd, req->buf + req->buf_len, avail);
+		if (n > 0) {
+			req->buf_len += (size_t)n;
+			req->buf[req->buf_len] = '\0';
+		} else if (n == 0) {
+			eof = true;
+			break;
+		} else {
+			break;
+		}
+	}
+	if (!eof && (mask & (WL_EVENT_HANGUP | WL_EVENT_ERROR))) eof = true;
+	if (!eof) return 0;
+
+	int st = 0;
+	bool ok = false;
+	if (req->pid > 0) {
+		pid_t w = waitpid(req->pid, &st, 0);
+		if (w > 0 && WIFEXITED(st) && WEXITSTATUS(st) == 0) ok = true;
+		req->pid = 0;
+	}
+	struct wm_server *server = req->server;
+	void *msg = req->pending_msg;
+	req->pending_msg = NULL;
+	if (req->src) {
+		wl_event_source_remove(req->src);
+		req->src = NULL;
+	}
+	if (req->fd >= 0) {
+		close(req->fd);
+		req->fd = -1;
+	}
+	if (msg) {
+		if (ok && req->buf_len > 0) {
+			char *paths[256];
+			int npaths = 0;
+			char *line = req->buf;
+			while (line && *line && npaths < 256) {
+				char *nl = strchr(line, '\n');
+				if (nl) *nl = '\0';
+				size_t len = strlen(line);
+				while (len > 0 && line[len - 1] == '\r') line[--len] = '\0';
+				if (len > 0) paths[npaths++] = line;
+				line = nl ? (nl + 1) : NULL;
+			}
+			if (npaths > 0) {
+				win_portal_send_filechooser_reply(server, msg, 0, paths, npaths);
+			} else {
+				win_portal_send_filechooser_reply(server, msg, 1, NULL, 0);
+			}
+		} else {
+			win_portal_send_filechooser_reply(server, msg, 1, NULL, 0);
+		}
+		if (p_sd_bus_message_unref) p_sd_bus_message_unref(msg);
+	}
+	req->active = false;
+	req->buf_len = 0;
+	req->buf[0] = '\0';
+	return 0;
+}
+
+static void win_portal_launch_filechooser(struct wm_server *server, void *m,
+                                          int mode, bool multiple,
+                                          const char *title,
+                                          const char *current_name,
+                                          const char *current_folder) {
+	WinPortalFileChooserReq *req = NULL;
+	for (int i = 0; i < 8; i++) {
+		if (!win_portal_fc_reqs[i].active) {
+			req = &win_portal_fc_reqs[i];
+			break;
+		}
+	}
+	if (!req || !p_sd_bus_message_ref) {
+		win_portal_send_filechooser_reply(server, m, 2, NULL, 0);
+		return;
+	}
+	int pfd[2];
+	if (pipe(pfd) != 0) {
+		win_portal_send_filechooser_reply(server, m, 2, NULL, 0);
+		return;
+	}
+	pid_t pid = fork();
+	if (pid == 0) {
+		struct sigaction dfl = {0};
+		dfl.sa_handler = SIG_DFL;
+		sigaction(SIGCHLD, &dfl, NULL);
+		close(pfd[0]);
+		dup2(pfd[1], STDOUT_FILENO);
+		close(pfd[1]);
+		int devnull = open("/dev/null", O_RDWR);
+		if (devnull >= 0) {
+			dup2(devnull, STDIN_FILENO);
+			dup2(devnull, STDERR_FILENO);
+			if (devnull > 2) close(devnull);
+		}
+		const char *argv[16];
+		int argc = 0;
+		argv[argc++] = "fm";
+		if (mode == 1) argv[argc++] = "--chooser-save";
+		else if (mode == 2) argv[argc++] = "--chooser-dir";
+		else argv[argc++] = "--chooser-open";
+		if (multiple) argv[argc++] = "--multiple";
+		if (title && title[0]) {
+			argv[argc++] = "--title";
+			argv[argc++] = title;
+		}
+		if (current_name && current_name[0]) {
+			argv[argc++] = "--current-name";
+			argv[argc++] = current_name;
+		}
+		if (current_folder && current_folder[0]) {
+			argv[argc++] = "--current-folder";
+			argv[argc++] = current_folder;
+		}
+		argv[argc] = NULL;
+		execvp("fm", (char *const *)argv);
+		_exit(127);
+	}
+	close(pfd[1]);
+	if (pid < 0) {
+		close(pfd[0]);
+		win_portal_send_filechooser_reply(server, m, 2, NULL, 0);
+		return;
+	}
+	int fl = fcntl(pfd[0], F_GETFL, 0);
+	if (fl >= 0) fcntl(pfd[0], F_SETFL, fl | O_NONBLOCK | O_CLOEXEC);
+	memset(req, 0, sizeof(*req));
+	req->active = true;
+	req->server = server;
+	req->pending_msg = p_sd_bus_message_ref(m);
+	req->pid = pid;
+	req->fd = pfd[0];
+	req->src = wl_event_loop_add_fd(
+		wl_display_get_event_loop(server->wl_display),
+		req->fd,
+		WL_EVENT_READABLE | WL_EVENT_HANGUP | WL_EVENT_ERROR,
+		win_portal_fc_cb,
+		req);
+	if (!req->src) {
+		if (req->pending_msg) {
+			p_sd_bus_message_unref(req->pending_msg);
+			req->pending_msg = NULL;
+		}
+		close(req->fd);
+		req->fd = -1;
+		kill(req->pid, SIGTERM);
+		waitpid(req->pid, NULL, 0);
+		req->pid = 0;
+		req->active = false;
+		win_portal_send_filechooser_reply(server, m, 2, NULL, 0);
+	}
+}
+
+static void win_portal_parse_fc_options(void *m, bool *multiple, bool *directory,
+                                        char *current_name, size_t name_sz,
+                                        char *current_folder, size_t folder_sz) {
+	if (multiple) *multiple = false;
+	if (directory) *directory = false;
+	if (current_name && name_sz > 0) current_name[0] = '\0';
+	if (current_folder && folder_sz > 0) current_folder[0] = '\0';
+	if (!p_sd_bus_message_enter_container || p_sd_bus_message_enter_container(m, 'a', "{sv}") < 0) return;
+	while (p_sd_bus_message_enter_container(m, 'e', "sv") > 0) {
+		const char *key = NULL;
+		p_sd_bus_message_read_basic(m, 's', &key);
+		if (key && strcmp(key, "multiple") == 0) {
+			if (p_sd_bus_message_enter_container(m, 'v', "b") >= 0) {
+				int b = 0;
+				p_sd_bus_message_read_basic(m, 'b', &b);
+				if (multiple) *multiple = (b != 0);
+				p_sd_bus_message_exit_container(m);
+			} else if (p_sd_bus_message_skip) p_sd_bus_message_skip(m, "v");
+		} else if (key && strcmp(key, "directory") == 0) {
+			if (p_sd_bus_message_enter_container(m, 'v', "b") >= 0) {
+				int b = 0;
+				p_sd_bus_message_read_basic(m, 'b', &b);
+				if (directory) *directory = (b != 0);
+				p_sd_bus_message_exit_container(m);
+			} else if (p_sd_bus_message_skip) p_sd_bus_message_skip(m, "v");
+		} else if (key && strcmp(key, "current_name") == 0) {
+			if (p_sd_bus_message_enter_container(m, 'v', "s") >= 0) {
+				const char *v = NULL;
+				if (p_sd_bus_message_read_basic(m, 's', &v) >= 0 && v && current_name && name_sz > 0) {
+					snprintf(current_name, name_sz, "%s", v);
+				}
+				p_sd_bus_message_exit_container(m);
+			} else if (p_sd_bus_message_skip) p_sd_bus_message_skip(m, "v");
+		} else if (key && strcmp(key, "current_folder") == 0) {
+			if (p_sd_bus_message_enter_container(m, 'v', "ay") >= 0) {
+				const void *bytes = NULL;
+				size_t nbytes = 0;
+				if (p_sd_bus_message_read_array && p_sd_bus_message_read_array(m, 'y', &bytes, &nbytes) >= 0 &&
+				    bytes && nbytes > 0 && current_folder && folder_sz > 0) {
+					size_t copy = (nbytes < folder_sz - 1) ? nbytes : (folder_sz - 1);
+					memcpy(current_folder, bytes, copy);
+					current_folder[copy] = '\0';
+				}
+				p_sd_bus_message_exit_container(m);
+			} else if (p_sd_bus_message_skip) p_sd_bus_message_skip(m, "v");
+		} else if (p_sd_bus_message_skip) {
+			p_sd_bus_message_skip(m, "v");
+		}
+		p_sd_bus_message_exit_container(m);
+	}
+	p_sd_bus_message_exit_container(m);
+}
+
 static int win_portal_screencast_cb(void *m, void *userdata, void *ret_error) {
 	(void)ret_error;
 	struct wm_server *server = userdata;
@@ -21057,6 +21315,8 @@ static int win_portal_screencast_cb(void *m, void *userdata, void *ret_error) {
 		p_sd_bus_message_open_container(reply, 'a', "{sv}");
 		if (iface && strcmp(iface, "org.freedesktop.impl.portal.Screenshot") == 0) {
 			win_portal_append_u32_prop(reply, "version", 2);
+		} else if (iface && strcmp(iface, "org.freedesktop.impl.portal.FileChooser") == 0) {
+			win_portal_append_u32_prop(reply, "version", 3);
 		} else {
 			win_portal_append_u32_prop(reply, "AvailableSourceTypes", 1);
 			win_portal_append_u32_prop(reply, "AvailableCursorModes", 3);
@@ -21074,6 +21334,8 @@ static int win_portal_screencast_cb(void *m, void *userdata, void *ret_error) {
 		uint32_t val = 0;
 		if (iface && strcmp(iface, "org.freedesktop.impl.portal.Screenshot") == 0) {
 			if (prop && strcmp(prop, "version") == 0) val = 2;
+		} else if (iface && strcmp(iface, "org.freedesktop.impl.portal.FileChooser") == 0) {
+			if (prop && strcmp(prop, "version") == 0) val = 3;
 		} else {
 			if (prop && strcmp(prop, "AvailableSourceTypes") == 0) val = 1;
 			else if (prop && strcmp(prop, "AvailableCursorModes") == 0) val = 3;
@@ -21086,6 +21348,42 @@ static int win_portal_screencast_cb(void *m, void *userdata, void *ret_error) {
 		p_sd_bus_message_close_container(reply);
 		p_sd_bus_send(server->tray_bus, reply, NULL);
 		p_sd_bus_message_unref(reply);
+		return 1;
+	}
+	if (p_sd_bus_message_is_method_call(m, "org.freedesktop.impl.portal.FileChooser", "OpenFile")) {
+		const char *handle = NULL, *app_id = NULL, *parent = NULL, *title = NULL;
+		p_sd_bus_message_read_basic(m, 'o', &handle);
+		p_sd_bus_message_read_basic(m, 's', &app_id);
+		p_sd_bus_message_read_basic(m, 's', &parent);
+		p_sd_bus_message_read_basic(m, 's', &title);
+		bool multiple = false, directory = false;
+		char current_name[512], current_folder[1024];
+		win_portal_parse_fc_options(m, &multiple, &directory, current_name, sizeof(current_name), current_folder, sizeof(current_folder));
+		win_portal_launch_filechooser(server, m, directory ? 2 : 0, multiple, title, NULL, current_folder);
+		return 1;
+	}
+	if (p_sd_bus_message_is_method_call(m, "org.freedesktop.impl.portal.FileChooser", "SaveFile")) {
+		const char *handle = NULL, *app_id = NULL, *parent = NULL, *title = NULL;
+		p_sd_bus_message_read_basic(m, 'o', &handle);
+		p_sd_bus_message_read_basic(m, 's', &app_id);
+		p_sd_bus_message_read_basic(m, 's', &parent);
+		p_sd_bus_message_read_basic(m, 's', &title);
+		bool multiple = false, directory = false;
+		char current_name[512], current_folder[1024];
+		win_portal_parse_fc_options(m, &multiple, &directory, current_name, sizeof(current_name), current_folder, sizeof(current_folder));
+		win_portal_launch_filechooser(server, m, 1, false, title, current_name, current_folder);
+		return 1;
+	}
+	if (p_sd_bus_message_is_method_call(m, "org.freedesktop.impl.portal.FileChooser", "SaveFiles")) {
+		const char *handle = NULL, *app_id = NULL, *parent = NULL, *title = NULL;
+		p_sd_bus_message_read_basic(m, 'o', &handle);
+		p_sd_bus_message_read_basic(m, 's', &app_id);
+		p_sd_bus_message_read_basic(m, 's', &parent);
+		p_sd_bus_message_read_basic(m, 's', &title);
+		bool multiple = false, directory = false;
+		char current_name[512], current_folder[1024];
+		win_portal_parse_fc_options(m, &multiple, &directory, current_name, sizeof(current_name), current_folder, sizeof(current_folder));
+		win_portal_launch_filechooser(server, m, 2, false, title, NULL, current_folder);
 		return 1;
 	}
 	if (p_sd_bus_message_is_method_call(m, "org.freedesktop.impl.portal.Screenshot", "Screenshot")) {
@@ -25114,7 +25412,7 @@ static bool wm_should_auto_float(struct wm_server *server, struct wm_toplevel *t
 	if (t->xdg_toplevel->parent != NULL) return true;
 	const char *aid = t->xdg_toplevel->app_id ? t->xdg_toplevel->app_id : "";
 	const char *ttl = t->xdg_toplevel->title ? t->xdg_toplevel->title : "";
-	if (strcmp(aid, "fm-dmenu") == 0 || strcmp(ttl, "Select monitor") == 0) return true;
+	if (strcmp(aid, "fm-dmenu") == 0 || strcmp(aid, "fm-chooser") == 0 || strcmp(ttl, "Select monitor") == 0) return true;
 
 	const struct wlr_xdg_toplevel_state *cs = &t->xdg_toplevel->current;
 	if (cs->min_width > 0 && cs->min_width == cs->max_width &&
@@ -26894,7 +27192,7 @@ int main(int argc, char *argv[]) {
 					"default=gtk;\n"
 					"org.freedesktop.impl.portal.Access=gtk;\n"
 					"org.freedesktop.impl.portal.AppChooser=gtk;\n"
-					"org.freedesktop.impl.portal.FileChooser=gtk;\n"
+					"org.freedesktop.impl.portal.FileChooser=win;\n"
 					"org.freedesktop.impl.portal.Notification=gtk;\n"
 					"org.freedesktop.impl.portal.OpenURI=gtk;\n"
 					"org.freedesktop.impl.portal.ScreenCast=win;\n"
@@ -26916,7 +27214,7 @@ int main(int argc, char *argv[]) {
 				fprintf(wpf,
 					"[portal]\n"
 					"DBusName=org.freedesktop.impl.portal.desktop.win\n"
-					"Interfaces=org.freedesktop.impl.portal.ScreenCast;org.freedesktop.impl.portal.Screenshot;\n"
+					"Interfaces=org.freedesktop.impl.portal.FileChooser;org.freedesktop.impl.portal.ScreenCast;org.freedesktop.impl.portal.Screenshot;\n"
 					"UseIn=win\n");
 				fclose(wpf);
 			}
