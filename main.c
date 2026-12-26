@@ -5759,7 +5759,8 @@ static int anim_timer_cb(void *data) {
 					for (int di = 0; di < server->desktop_item_count; di++) {
 						if (server->desktop_items[di].selected &&
 						    server->desktop_items[di].output == out &&
-						    server->desktop_items[di].tree) {
+						    server->desktop_items[di].tree &&
+						    server->desktop_items[di].tree->node.parent != server->drag_icon_tree) {
 							wlr_scene_node_set_position(&server->desktop_items[di].tree->node,
 								server->desktop_items[di].x,
 								server->desktop_items[di].y - ws_off);
@@ -8659,20 +8660,31 @@ static void desktop_clear_drag_previews(struct wm_server *server) {
 	}
 }
 
+static void desktop_restore_dragged_trees(struct wm_server *server) {
+	for (int i = 0; i < server->desktop_item_count; i++) {
+		struct wm_output *io = server->desktop_items[i].output;
+		int ws = server->desktop_items[i].ws;
+		if (server->desktop_items[i].tree && io && ws >= 0 && ws < MAX_WORKSPACES && io->desktop_ws_trees[ws]) {
+			if (server->desktop_items[i].tree->node.parent != io->desktop_ws_trees[ws]) {
+				wlr_scene_node_reparent(&server->desktop_items[i].tree->node, io->desktop_ws_trees[ws]);
+				wlr_scene_node_set_position(&server->desktop_items[i].tree->node,
+					server->desktop_items[i].x, server->desktop_items[i].y);
+			}
+		}
+	}
+}
+
 static void desktop_rebuild_drag_previews(struct wm_server *server) {
 	desktop_clear_drag_previews(server);
 	if (!server->drag_icon_tree) return;
 	wlr_scene_node_set_position(&server->drag_icon_tree->node, 0, 0);
 	for (int i = 0; i < server->desktop_item_count; i++) {
-		if (!server->desktop_items[i].selected || server->desktop_items[i].is_trash) continue;
-		if (server->desktop_items[i].buf && server->desktop_items[i].buf->buffer) {
-			server->desktop_drag_previews[i] = wlr_scene_buffer_create(
-				server->drag_icon_tree, server->desktop_items[i].buf->buffer);
-			if (server->desktop_drag_previews[i]) {
-				wlr_scene_buffer_set_opacity(server->desktop_drag_previews[i], 0.90f);
-				wlr_scene_node_set_position(&server->desktop_drag_previews[i]->node,
-					server->desktop_items[i].x, server->desktop_items[i].y);
-			}
+		if (!server->desktop_items[i].selected) continue;
+		if (server->desktop_items[i].tree) {
+			wlr_scene_node_reparent(&server->desktop_items[i].tree->node, server->drag_icon_tree);
+			wlr_scene_node_set_position(&server->desktop_items[i].tree->node,
+				server->desktop_items[i].x, server->desktop_items[i].y);
+			wlr_scene_node_raise_to_top(&server->desktop_items[i].tree->node);
 		}
 	}
 	wlr_scene_node_set_enabled(&server->drag_icon_tree->node, true);
@@ -8886,6 +8898,7 @@ static void desktop_rescan_ws(struct wm_server *server, int ws) {
 		}
 	}
 
+	desktop_restore_dragged_trees(server);
 	int widx = 0;
 	for (int i = 0; i < server->desktop_item_count; i++) {
 		if (server->desktop_items[i].ws != ws) {
@@ -15235,8 +15248,10 @@ static void process_cursor_motion(struct wm_server *server, uint32_t time) {
 				struct wm_output *io = server->desktop_items[i].output;
 				int ws_off = io ? (io->active_ws * io->desktop_ws_stride - (int)llround(io->ws_scroll_y)) : 0;
 				if (server->desktop_items[i].tree) {
+					bool in_drag = (server->drag_icon_tree && server->desktop_items[i].tree->node.parent == server->drag_icon_tree);
 					wlr_scene_node_set_position(&server->desktop_items[i].tree->node,
-						server->desktop_items[i].x, server->desktop_items[i].y - ws_off);
+						server->desktop_items[i].x,
+						in_drag ? server->desktop_items[i].y : (server->desktop_items[i].y - ws_off));
 					wlr_scene_node_raise_to_top(&server->desktop_items[i].tree->node);
 				}
 				if (io && server->desktop_items[i].ws >= 0 &&
@@ -17572,11 +17587,11 @@ static void sync_fullscreen_bar_nodes(struct wm_server *server) {
 		} else if (out->bar_enabled) {
 			if (out->bar_node) {
 				if (!out->bar_node->node.enabled) wlr_scene_node_set_enabled(&out->bar_node->node, true);
-				wlr_scene_node_place_above(&out->bar_node->node, &server->bg_tree->node);
-				if (server->overview_tree) wlr_scene_node_place_above(&out->bar_node->node, &server->overview_tree->node);
+				wlr_scene_node_raise_to_top(&out->bar_node->node);
 				if (server->lock_closing && server->lock_tree) {
 					wlr_scene_node_place_above(&out->bar_node->node, &server->lock_tree->node);
 				}
+				raise_overlays(server);
 			} else {
 				update_output_bar(server, out);
 			}
@@ -22088,6 +22103,7 @@ static void server_cursor_button(struct wl_listener *listener, void *data) {
 		if (server->desktop_dragging) {
 			server->desktop_dragging = false;
 			desktop_clear_drag_previews(server);
+			desktop_restore_dragged_trees(server);
 			wlr_cursor_set_xcursor(server->cursor, server->cursor_mgr, "default");
 			double dsx, dsy;
 			struct wlr_surface *dsurf = NULL;
