@@ -249,6 +249,7 @@ struct wm_config {
 	float inactive_border_color[4];
 	float canvas_color[4];
 	bool blur_wallpaper;
+	bool floating_always_on_top;
 	int color_temp;
 	int repeat_rate;
 	int repeat_delay;
@@ -2572,6 +2573,8 @@ static void write_default_config(const char *path) {
 		"inactive_border_color = #dbaba2\n"
 		"canvas_color = #3c3835\n"
 		"blur_wallpaper = false\n"
+		"# Keep floating (non-tiled) windows always above tiled windows\n"
+		"floating_always_on_top = false\n"
 		"# Color temperature in Kelvin (e.g. 4500 for warm, 6500 for neutral)\n"
 		"color_temp = 6500\n"
 		"repeat_rate = 25\n"
@@ -2834,6 +2837,7 @@ static void load_config(struct wm_server *server) {
 	parse_hex_color("#db6d6d80", cfg->border_color, 1.0f);
 	parse_hex_color("#dbaba2", cfg->inactive_border_color, 1.0f);
 	parse_hex_color("#3C3835", cfg->canvas_color, 1.0f);
+	cfg->floating_always_on_top = false;
 	cfg->color_temp = 6500;
 	cfg->repeat_rate = 25;
 	cfg->repeat_delay = 600;
@@ -2927,6 +2931,8 @@ static void load_config(struct wm_server *server) {
 				if (v >= 0 && v <= 24) cfg->corner_radius = v;
 			} else if (strcasecmp(key, "blur_wallpaper") == 0) {
 				cfg->blur_wallpaper = (strcasecmp(val, "true") == 0 || strcmp(val, "1") == 0);
+			} else if (strcasecmp(key, "floating_always_on_top") == 0) {
+				cfg->floating_always_on_top = (strcasecmp(val, "true") == 0 || strcmp(val, "1") == 0);
 			} else if (strcasecmp(key, "desktop_folder") == 0) {
 				snprintf(cfg->desktop_folder, sizeof(cfg->desktop_folder), "%s", val);
 			} else if (strcasecmp(key, "desktop_icon_size") == 0) {
@@ -11637,6 +11643,18 @@ static void hide_switcher(struct wm_server *server) {
 }
 
 static void raise_overlays(struct wm_server *server) {
+	if (server->cfg.floating_always_on_top && !server->overview_mode) {
+		struct wm_toplevel *ft;
+		wl_list_for_each_reverse(ft, &server->toplevels, link) {
+			if (!ft || !ft->scene_tree || !ft->scene_tree->node.enabled) continue;
+			if (ft->closing || ft->minimized || ft->is_fullscreen || ft->maximized) continue;
+			if (toplevel_is_tiled(ft)) continue;
+			if (server->cursor_mode == CURSOR_MOVE && ft == server->grabbed_toplevel) continue;
+			struct wm_output *fout = output_for_toplevel(ft);
+			if (fout && output_has_fullscreen(server, fout)) continue;
+			wlr_scene_node_raise_to_top(&ft->scene_tree->node);
+		}
+	}
 	if (!server->lock_active || server->lock_closing) {
 		struct wm_output *bo;
 		wl_list_for_each(bo, &server->outputs, link) {
@@ -11990,8 +12008,13 @@ static void update_toplevel_decorations(struct wm_toplevel *toplevel) {
 	bool tiling = toplevel_is_tiled(toplevel);
 
 	struct wlr_box geo = toplevel->xdg_toplevel->base->geometry;
-	int cw = geo.width > 0 ? geo.width : 640;
-	int ch = geo.height > 0 ? geo.height : 400;
+	struct wlr_surface *surf = toplevel->xdg_toplevel->base->surface;
+	int surf_w = surf ? surf->current.width : 0;
+	int surf_h = surf ? surf->current.height : 0;
+	int cw = geo.width > 0 ? geo.width : (surf_w > 0 ? surf_w : 640);
+	int ch = geo.height > 0 ? geo.height : (surf_h > 0 ? surf_h : 400);
+	if (surf_w > 0 && geo.x >= 0 && geo.x < surf_w && cw > surf_w - geo.x) cw = surf_w - geo.x;
+	if (surf_h > 0 && geo.y >= 0 && geo.y < surf_h && ch > surf_h - geo.y) ch = surf_h - geo.y;
 	if (tiling && !toplevel->is_fullscreen && !toplevel->maximized) {
 		struct wm_output *tout = output_for_toplevel(toplevel);
 		if (tout) {
@@ -26176,8 +26199,13 @@ static void xdg_toplevel_commit(struct wl_listener *listener, void *data) {
 	}
 	int bpx, tbh;
 	effective_deco_insets(server, toplevel, &bpx, &tbh);
-	int cw_e = geo.width > 0 ? geo.width : 640;
-	int ch_e = geo.height > 0 ? geo.height : 400;
+	struct wlr_surface *surf_e = toplevel->xdg_toplevel->base->surface;
+	int surf_w_e = surf_e ? surf_e->current.width : 0;
+	int surf_h_e = surf_e ? surf_e->current.height : 0;
+	int cw_e = geo.width > 0 ? geo.width : (surf_w_e > 0 ? surf_w_e : 640);
+	int ch_e = geo.height > 0 ? geo.height : (surf_h_e > 0 ? surf_h_e : 400);
+	if (surf_w_e > 0 && geo.x >= 0 && geo.x < surf_w_e && cw_e > surf_w_e - geo.x) cw_e = surf_w_e - geo.x;
+	if (surf_h_e > 0 && geo.y >= 0 && geo.y < surf_h_e && ch_e > surf_h_e - geo.y) ch_e = surf_h_e - geo.y;
 	if (toplevel_is_tiled(toplevel) && !toplevel->is_fullscreen && !toplevel->maximized) {
 		struct wm_output *tout = output_for_toplevel(toplevel);
 		if (tout) {
