@@ -4666,6 +4666,7 @@ static struct wm_output *output_for_toplevel(struct wm_toplevel *t) {
 }
 
 static void effective_output_box(struct wm_server *server, struct wm_output *out, struct wlr_box *ob);
+static void raise_overlays(struct wm_server *server);
 
 static bool toplevel_is_tiled(struct wm_toplevel *t) {
 	if (!t || t->force_floating || t->is_fullscreen || t->maximized) return false;
@@ -5588,11 +5589,11 @@ static void update_output_bar(struct wm_server *server, struct wm_output *out) {
 	wlr_buffer_drop(buf);
 	wlr_scene_node_set_enabled(&out->bar_node->node, true);
 	wlr_scene_node_set_position(&out->bar_node->node, ob.x, ob.y);
-	wlr_scene_node_place_above(&out->bar_node->node, &server->bg_tree->node);
-	if (server->overview_tree) wlr_scene_node_place_above(&out->bar_node->node, &server->overview_tree->node);
+	wlr_scene_node_raise_to_top(&out->bar_node->node);
 	if (server->lock_closing && server->lock_tree) {
 		wlr_scene_node_place_above(&out->bar_node->node, &server->lock_tree->node);
 	}
+	raise_overlays(server);
 }
 
 static void apply_output_warmth(struct wm_server *server, struct wm_output *out);
@@ -9174,6 +9175,7 @@ static void desktop_rescan_ws(struct wm_server *server, int ws) {
 	free(pos_tbl);
 	wlr_scene_node_place_above(&server->desktop_tree->node, &server->bg_tree->node);
 	desktop_sync_visibility(server);
+	raise_overlays(server);
 }
 
 static void desktop_rescan_and_render(struct wm_server *server) {
@@ -11623,6 +11625,20 @@ static void hide_switcher(struct wm_server *server) {
 }
 
 static void raise_overlays(struct wm_server *server) {
+	if (!server->lock_active || server->lock_closing) {
+		struct wm_output *bo;
+		wl_list_for_each(bo, &server->outputs, link) {
+			if (bo->bar_enabled && bo->bar_node && bo->bar_node->node.enabled) {
+				wlr_scene_node_raise_to_top(&bo->bar_node->node);
+			}
+		}
+	}
+	if (server->cursor_mode == CURSOR_MOVE && server->grabbed_toplevel && server->grabbed_toplevel->scene_tree) {
+		wlr_scene_node_raise_to_top(&server->grabbed_toplevel->scene_tree->node);
+	}
+	if (server->desktop_dragging && server->drag_icon_tree) {
+		wlr_scene_node_raise_to_top(&server->drag_icon_tree->node);
+	}
 	if (server->resize_outline && server->resize_outline->node.enabled) wlr_scene_node_raise_to_top(&server->resize_outline->node);
 	if (server->launcher_tree) wlr_scene_node_raise_to_top(&server->launcher_tree->node);
 	if (server->switcher_tree) wlr_scene_node_raise_to_top(&server->switcher_tree->node);
@@ -15223,9 +15239,6 @@ static void process_cursor_motion(struct wm_server *server, uint32_t time) {
 						server->desktop_items[i].x, server->desktop_items[i].y - ws_off);
 					wlr_scene_node_raise_to_top(&server->desktop_items[i].tree->node);
 				}
-				if (io && io->desktop_tree) {
-					wlr_scene_node_raise_to_top(&io->desktop_tree->node);
-				}
 				if (io && server->desktop_items[i].ws >= 0 &&
 				    server->desktop_items[i].ws < MAX_WORKSPACES &&
 				    io->desktop_ws_trees[server->desktop_items[i].ws]) {
@@ -15235,9 +15248,7 @@ static void process_cursor_motion(struct wm_server *server, uint32_t time) {
 					wlr_scene_node_set_position(&server->desktop_drag_previews[i]->node,
 						server->desktop_items[i].x, server->desktop_items[i].y - ws_off);
 				}
-				if (server->drag_icon_tree) {
-					wlr_scene_node_raise_to_top(&server->drag_icon_tree->node);
-				}
+				raise_overlays(server);
 			}
 		}
 		int mx = (int)llround(server->cursor->x);
@@ -22220,6 +22231,7 @@ static void server_cursor_button(struct wl_listener *listener, void *data) {
 			}
 			desktop_save_positions(server);
 			if (need_rescan) desktop_rescan_and_render(server);
+			raise_overlays(server);
 			return;
 		}
 		if (server->desktop_rubber_banding) {
