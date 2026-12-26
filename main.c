@@ -2567,7 +2567,7 @@ static void write_default_config(const char *path) {
 		"border_px = 2\n"
 		"default_proportion = 0.6\n"
 		"# Max tiled windows per workspace in tiling mode (0 = unlimited)\n"
-		"max_windows_per_workspace = 7\n"
+		"max_windows_per_workspace = 5\n"
 		"titlebar_h = 0\n"
 		"corner_radius = 7\n"
 		"accent_color = #db6d6d80\n"
@@ -2834,7 +2834,7 @@ static void load_config(struct wm_server *server) {
 	snprintf(cfg->renderer, sizeof(cfg->renderer), "auto");
 	cfg->border_px = DEFAULT_BORDER_PX;
 	cfg->default_proportion = 0.6f;
-	cfg->max_windows_per_workspace = 7;
+	cfg->max_windows_per_workspace = 5;
 	cfg->titlebar_h = DEFAULT_TITLEBAR_H;
 	cfg->corner_radius = 7;
 	parse_hex_color("#db6d6d80", cfg->accent_color, 1.0f);
@@ -25813,6 +25813,7 @@ static void xdg_toplevel_map(struct wl_listener *listener, void *data) {
 		}
 	}
 	int auto_switch_ws = -1;
+	bool auto_minimize_full = false;
 	if (toplevel->output && toplevel_is_tiled(toplevel) &&
 	    workspace_tiling_limit_reached(server, toplevel->output, toplevel->workspace, toplevel)) {
 		int free_ws = find_free_tiling_workspace(server, toplevel->output, toplevel->workspace, toplevel);
@@ -25823,8 +25824,7 @@ static void xdg_toplevel_map(struct wl_listener *listener, void *data) {
 				auto_switch_ws = free_ws;
 			}
 		} else {
-			toplevel->force_floating = true;
-			toplevel->auto_floated = true;
+			auto_minimize_full = true;
 		}
 	}
 	struct wlr_box init_geo = toplevel->xdg_toplevel->base->geometry;
@@ -25931,6 +25931,20 @@ static void xdg_toplevel_map(struct wl_listener *listener, void *data) {
 		update_toplevel_decorations(toplevel);
 	}
 	apply_toplevel_opacity(toplevel);
+	if (auto_minimize_full) {
+		toplevel->minimized = true;
+		toplevel->hiding_after_anim = false;
+		toplevel->animating_pos = false;
+		toplevel->animating_alpha = false;
+		toplevel->anim_alpha = 0.0;
+		toplevel->target_alpha = 0.0;
+		toplevel->vel_alpha = 0.0;
+		set_toplevel_deco_active(toplevel, false);
+		if (toplevel->scene_tree) wlr_scene_node_set_enabled(&toplevel->scene_tree->node, false);
+		tray_redraw_bars(server);
+		dump_windows_state(server);
+		return;
+	}
 	struct wm_toplevel *prev_focused = focused_wm_toplevel(server);
 	struct wm_output *prev_out = (prev_focused && !prev_focused->closing && !prev_focused->minimized) ? output_for_toplevel(prev_focused) : NULL;
 	if (!prev_out) prev_out = current_cursor_output(server);
