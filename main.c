@@ -1113,7 +1113,6 @@ static const struct wlr_buffer_impl pixel_buffer_impl = {
 	.end_data_ptr_access = pixel_buffer_end_data_ptr_access,
 };
 
-
 static inline uint8_t wm_div255(uint32_t x) {
 	return (uint8_t)((x + (x >> 8) + 1u) >> 8);
 }
@@ -5353,7 +5352,6 @@ static void ui_blend_hline(uint32_t *px, int bw, int bh, int x, int y, int len, 
 
 static void draw_rounded_panel_bg(uint32_t *px, int w, int h, const float *canvas_col, const float *accent_col, int rad);
 
-
 static struct wlr_buffer *render_bar_buffer(struct wm_server *server, struct wm_output *out, int w) {
 	(void)out;
 	int h = BAR_H;
@@ -6043,7 +6041,7 @@ static int anim_timer_cb(void *data) {
 							}
 							t->anim_fs_w = t->target_fs_w;
 							t->anim_fs_h = t->target_fs_h;
-							/* Keep clip at target size until the client commits the resized floating buffer. */
+
 							apply_fs_anim_clip(t);
 							struct wlr_box g_now = (t->xdg_toplevel && t->xdg_toplevel->base) ? t->xdg_toplevel->base->geometry : (struct wlr_box){0};
 							if (g_now.width > 0 && g_now.height > 0 && g_now.width <= fw_end + 1 && g_now.height <= fh_end + 1) {
@@ -9008,7 +9006,7 @@ static void desktop_rescan_ws(struct wm_server *server, int ws) {
 		}
 		closedir(d);
 	}
-	/* Deterministic order: place icons with saved positions BEFORE new/unsaved icons so new icons never displace existing ones. */
+
 	for (int a = 0; a < entry_cnt - 1; a++) {
 		for (int b = a + 1; b < entry_cnt; b++) {
 			bool swap = false;
@@ -12889,7 +12887,6 @@ static void close_toplevel_animated(struct wm_toplevel *t) {
 static void layout_overview(struct wm_server *server);
 static void reset_cursor_mode(struct wm_server *server);
 
-
 static void switch_workspace_ex(struct wm_server *server, struct wm_output *out, int new_ws, struct wm_toplevel *carried);
 
 static void switch_workspace(struct wm_server *server, struct wm_output *out, int new_ws) {
@@ -13269,7 +13266,6 @@ static void switch_focus_mode(struct wm_server *server) {
 		want_tiled = target_out->tiling_mode;
 	}
 
-	/* Prefer the most recently focused window (server->toplevels head) in the opposite mode. */
 	struct wm_toplevel *cand;
 	wl_list_for_each(cand, &server->toplevels, link) {
 		if (cand == cur || cand == dragged || cand->minimized || cand->closing) continue;
@@ -13300,7 +13296,7 @@ static void focus_tile_direction(struct wm_server *server, int dir) {
 		if (!co) return;
 		bool prefer_tiled = co->tiling_mode;
 		struct wm_toplevel *it;
-		/* First pick a window matching the output's current mode (preferring MRU). */
+
 		wl_list_for_each(it, &server->toplevels, link) {
 			if (it != dragged && !it->minimized && !it->closing &&
 			    output_for_toplevel(it) == co && it->workspace == co->active_ws &&
@@ -13310,7 +13306,7 @@ static void focus_tile_direction(struct wm_server *server, int dir) {
 				return;
 			}
 		}
-		/* Fallback to any visible window on the active workspace. */
+
 		wl_list_for_each(it, &server->toplevels, link) {
 			if (it != dragged && !it->minimized && !it->closing &&
 			    output_for_toplevel(it) == co && it->workspace == co->active_ws) {
@@ -13324,7 +13320,7 @@ static void focus_tile_direction(struct wm_server *server, int dir) {
 
 	struct wm_output *cur_out = output_for_toplevel(cur);
 	if (toplevel_is_tiled(cur)) {
-		/* Tiling mode: follow strip order, skipping floating windows. */
+
 		struct wl_list *node = (dir < 0) ? cur->tile_link.prev : cur->tile_link.next;
 		while (node != &server->tile_order) {
 			struct wm_toplevel *cand = wl_container_of(node, cand, tile_link);
@@ -13340,7 +13336,6 @@ static void focus_tile_direction(struct wm_server *server, int dir) {
 		return;
 	}
 
-	/* Floating mode: navigate among floating windows by spatial position. */
 	double cur_cx = 0.0, cur_cy = 0.0;
 	toplevel_spatial_center(cur, &cur_cx, &cur_cy);
 	struct wm_toplevel *best = NULL;
@@ -21384,7 +21379,7 @@ static int win_portal_fc_cb(int fd, uint32_t mask, void *data) {
 		if (w > 0) {
 			ok = (WIFEXITED(st) && WEXITSTATUS(st) == 0);
 		} else if (w < 0 && errno == ECHILD) {
-			/* win sets SIGCHLD=SIG_IGN|SA_NOCLDWAIT, so fm is auto-reaped. */
+
 			ok = (req->buf_len > 0);
 		} else {
 			ok = (req->buf_len > 0);
