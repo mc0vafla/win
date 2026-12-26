@@ -2192,10 +2192,56 @@ static struct wlr_buffer *desktop_try_tumbler_thumb(
 	desktop_request_tumbler(uri, mime);
 	if (server) server->desktop_thumb_pending = true;
 	const char *dot = name ? strrchr(name, '.') : NULL;
-	if (dot && strcasecmp(dot + 1, "png") == 0) {
-		return try_load_icon_file_sized(full_path, icon_sz);
+	if (dot) {
+		const char *ext = dot + 1;
+		if (strcasecmp(ext, "png") == 0
+#ifdef HAVE_GDK_PIXBUF
+		    || strcasecmp(ext, "jpg") == 0 || strcasecmp(ext, "jpeg") == 0
+		    || strcasecmp(ext, "webp") == 0 || strcasecmp(ext, "bmp") == 0
+		    || strcasecmp(ext, "gif") == 0
+#endif
+		) {
+			return try_load_icon_file_sized(full_path, icon_sz);
+		}
 	}
 	return NULL;
+}
+
+static void desktop_copy_cached_thumb(const char *old_path, const char *new_path) {
+	if (!old_path || !new_path || old_path[0] != '/' || new_path[0] != '/') return;
+	const char *home = getenv("HOME");
+	if (!home || !home[0]) return;
+	char old_uri[1100], new_uri[1100];
+	desktop_build_file_uri(old_path, old_uri, sizeof(old_uri));
+	desktop_build_file_uri(new_path, new_uri, sizeof(new_uri));
+	char old_md5[33], new_md5[33];
+	desktop_md5_hex(old_uri, old_md5);
+	desktop_md5_hex(new_uri, new_md5);
+	if (!old_md5[0] || !new_md5[0] || strcmp(old_md5, new_md5) == 0) return;
+	const char *sub[4] = {
+		".cache/thumbnails/large",
+		".cache/thumbnails/normal",
+		".thumbnails/large",
+		".thumbnails/normal"
+	};
+	char src_p[1024], dst_p[1024];
+	for (int i = 0; i < 4; i++) {
+		snprintf(src_p, sizeof(src_p), "%s/%s/%s.png", home, sub[i], old_md5);
+		snprintf(dst_p, sizeof(dst_p), "%s/%s/%s.png", home, sub[i], new_md5);
+		if (access(src_p, R_OK) != 0 || access(dst_p, F_OK) == 0) continue;
+		if (link(src_p, dst_p) == 0) continue;
+		FILE *sf = fopen(src_p, "rb");
+		if (!sf) continue;
+		FILE *df = fopen(dst_p, "wb");
+		if (!df) { fclose(sf); continue; }
+		char buf[8192];
+		size_t n;
+		while ((n = fread(buf, 1, sizeof(buf), sf)) > 0) {
+			fwrite(buf, 1, n, df);
+		}
+		fclose(sf);
+		fclose(df);
+	}
 }
 
 static struct wlr_buffer *load_papirus_desktop_icon(
@@ -8622,9 +8668,11 @@ static void desktop_rebuild_drag_previews(struct wm_server *server) {
 			server->desktop_drag_previews[i] = wlr_scene_buffer_create(
 				server->drag_icon_tree, server->desktop_items[i].buf->buffer);
 			if (server->desktop_drag_previews[i]) {
+				struct wm_output *io = server->desktop_items[i].output;
+				int ws_off = io ? (io->active_ws * io->desktop_ws_stride - (int)llround(io->ws_scroll_y)) : 0;
 				wlr_scene_buffer_set_opacity(server->desktop_drag_previews[i], 0.90f);
 				wlr_scene_node_set_position(&server->desktop_drag_previews[i]->node,
-					server->desktop_items[i].x, server->desktop_items[i].y);
+					server->desktop_items[i].x, server->desktop_items[i].y - ws_off);
 			}
 		}
 	}
@@ -8886,106 +8934,134 @@ static void desktop_rescan_ws(struct wm_server *server, int ws) {
 	int placed_y[256];
 	int placed_cnt = 0;
 	int count = 0;
+	char entry_names[256][256];
+	bool entry_saved[256];
+	int entry_cnt = 0;
 	DIR *d = opendir(dir_path);
 	if (d) {
 		struct dirent *ent;
-		while ((ent = readdir(d)) != NULL && count < 256) {
+		while ((ent = readdir(d)) != NULL && entry_cnt < 256) {
 			if (ent->d_name[0] == '.') continue;
-			char fp[768];
-			snprintf(fp, sizeof(fp), "%s/%s", dir_path, ent->d_name);
-			struct stat st;
-			bool is_dir = (stat(fp, &st) == 0 && S_ISDIR(st.st_mode));
-
-			int sx = 0, sy = 0;
-			char saved_oname[64] = "";
-			struct wm_output *item_out = first_o;
-			if (desktop_lookup_saved_pos(pos_tbl, ent->d_name, &sx, &sy, saved_oname, sizeof(saved_oname))) {
-				struct wm_output *so = NULL;
-				if (saved_oname[0]) {
-					struct wm_output *oit;
-					wl_list_for_each(oit, &server->outputs, link) {
-						if (oit->wlr_output && oit->wlr_output->name &&
-						    strcmp(oit->wlr_output->name, saved_oname) == 0) {
-							so = oit;
-							break;
-						}
-					}
-				}
-				if (!so) so = desktop_output_for_point(server, sx + cell_w / 2.0, sy + cell_h / 2.0);
-				if (so) item_out = so;
-			} else {
-				sx = gx;
-				sy = gy;
-				gy += cell_h + 12;
-				if (gy + cell_h > ob.y + ob.height - 20) {
-					gy = ob.y + BAR_H + 24;
-					gx += cell_w + 16;
-				}
-			}
-			if (server->cfg.desktop_grid) {
-				int ex_xs[256], ex_ys[256], ex_cnt = 0;
-				for (int p = 0; p < placed_cnt; p++) {
-					if (placed_out[p] == item_out) {
-						ex_xs[ex_cnt] = placed_x[p];
-						ex_ys[ex_cnt] = placed_y[p];
-						ex_cnt++;
-					}
-				}
-				desktop_snap_to_free_grid(server, item_out, -1, -1, cell_w, cell_h, &sx, &sy, ex_xs, ex_ys, ex_cnt);
-			}
-			if (placed_cnt < 256) {
-				placed_out[placed_cnt] = item_out;
-				placed_x[placed_cnt] = sx;
-				placed_y[placed_cnt] = sy;
-				placed_cnt++;
-			}
-
-			struct wlr_scene_tree *target_tree = (item_out && item_out->desktop_ws_trees[ws]) ? item_out->desktop_ws_trees[ws] : first_o->desktop_ws_trees[ws];
-			struct wlr_scene_tree *itree = wlr_scene_tree_create(target_tree);
-			wlr_scene_node_set_position(&itree->node, sx, sy);
-
-			bool reg = (item_out && item_out->active_ws == ws && server->desktop_item_count < 256);
-			if (reg) {
-				int idx = server->desktop_item_count++;
-				memset(&server->desktop_items[idx], 0, sizeof(server->desktop_items[idx]));
-				snprintf(server->desktop_items[idx].name, sizeof(server->desktop_items[idx].name), "%s", ent->d_name);
-				snprintf(server->desktop_items[idx].full_path, sizeof(server->desktop_items[idx].full_path), "%s", fp);
-				server->desktop_items[idx].is_dir = is_dir;
-				server->desktop_items[idx].cell_w = cell_w;
-				server->desktop_items[idx].cell_h = cell_h;
-				server->desktop_items[idx].x = sx;
-				server->desktop_items[idx].y = sy;
-				server->desktop_items[idx].ws = ws;
-				server->desktop_items[idx].output = item_out;
-				server->desktop_items[idx].tree = itree;
-
-				float sbg[4] = {server->cfg.accent_color[0], server->cfg.accent_color[1], server->cfg.accent_color[2], 0.28f};
-				float sbdr[4] = {server->cfg.accent_color[0], server->cfg.accent_color[1], server->cfg.accent_color[2], 0.85f};
-				server->desktop_items[idx].sel_bg = wlr_scene_rect_create(itree, cell_w, cell_h, sbg);
-				set_rect_color_premul(server->desktop_items[idx].sel_bg, sbg);
-				wlr_scene_node_set_enabled(&server->desktop_items[idx].sel_bg->node, false);
-
-				server->desktop_items[idx].sel_bdr[0] = wlr_scene_rect_create(itree, cell_w, 1, sbdr);
-				server->desktop_items[idx].sel_bdr[1] = wlr_scene_rect_create(itree, cell_w, 1, sbdr);
-				wlr_scene_node_set_position(&server->desktop_items[idx].sel_bdr[1]->node, 0, cell_h - 1);
-				server->desktop_items[idx].sel_bdr[2] = wlr_scene_rect_create(itree, 1, cell_h, sbdr);
-				server->desktop_items[idx].sel_bdr[3] = wlr_scene_rect_create(itree, 1, cell_h, sbdr);
-				wlr_scene_node_set_position(&server->desktop_items[idx].sel_bdr[3]->node, cell_w - 1, 0);
-				for (int b = 0; b < 4; b++) {
-					set_rect_color_premul(server->desktop_items[idx].sel_bdr[b], sbdr);
-					wlr_scene_node_set_enabled(&server->desktop_items[idx].sel_bdr[b]->node, false);
-				}
-			}
-
-			struct wlr_buffer *ibuf = render_desktop_item_buf(server, ent->d_name, fp, is_dir, icon_sz, cell_w, cell_h);
-			if (ibuf) {
-				struct wlr_scene_buffer *sb = wlr_scene_buffer_create(itree, ibuf);
-				if (reg) server->desktop_items[server->desktop_item_count - 1].buf = sb;
-				wlr_buffer_drop(ibuf);
-			}
-			count++;
+			snprintf(entry_names[entry_cnt], sizeof(entry_names[entry_cnt]), "%s", ent->d_name);
+			int tx = 0, ty = 0;
+			char ton[64] = "";
+			entry_saved[entry_cnt] = desktop_lookup_saved_pos(pos_tbl, ent->d_name, &tx, &ty, ton, sizeof(ton));
+			entry_cnt++;
 		}
 		closedir(d);
+	}
+	/* Deterministic order: place icons with saved positions BEFORE new/unsaved icons so new icons never displace existing ones. */
+	for (int a = 0; a < entry_cnt - 1; a++) {
+		for (int b = a + 1; b < entry_cnt; b++) {
+			bool swap = false;
+			if (!entry_saved[a] && entry_saved[b]) swap = true;
+			else if (entry_saved[a] == entry_saved[b] && strcmp(entry_names[a], entry_names[b]) > 0) swap = true;
+			if (swap) {
+				char tmp_n[256];
+				memcpy(tmp_n, entry_names[a], sizeof(tmp_n));
+				memcpy(entry_names[a], entry_names[b], sizeof(tmp_n));
+				memcpy(entry_names[b], tmp_n, sizeof(tmp_n));
+				bool tmp_s = entry_saved[a];
+				entry_saved[a] = entry_saved[b];
+				entry_saved[b] = tmp_s;
+			}
+		}
+	}
+	for (int ei = 0; ei < entry_cnt && count < 256; ei++) {
+		const char *ename = entry_names[ei];
+		char fp[768];
+		snprintf(fp, sizeof(fp), "%.511s/%.255s", dir_path, ename);
+		struct stat st;
+		bool is_dir = (stat(fp, &st) == 0 && S_ISDIR(st.st_mode));
+
+		int sx = 0, sy = 0;
+		char saved_oname[64] = "";
+		struct wm_output *item_out = first_o;
+		if (desktop_lookup_saved_pos(pos_tbl, ename, &sx, &sy, saved_oname, sizeof(saved_oname))) {
+			struct wm_output *so = NULL;
+			if (saved_oname[0]) {
+				struct wm_output *oit;
+				wl_list_for_each(oit, &server->outputs, link) {
+					if (oit->wlr_output && oit->wlr_output->name &&
+					    strcmp(oit->wlr_output->name, saved_oname) == 0) {
+						so = oit;
+						break;
+					}
+				}
+			}
+			if (!so) so = desktop_output_for_point(server, sx + cell_w / 2.0, sy + cell_h / 2.0);
+			if (so) item_out = so;
+		} else {
+			sx = gx;
+			sy = gy;
+			gy += cell_h + 12;
+			if (gy + cell_h > ob.y + ob.height - 20) {
+				gy = ob.y + BAR_H + 24;
+				gx += cell_w + 16;
+			}
+		}
+		if (server->cfg.desktop_grid) {
+			int ex_xs[256], ex_ys[256], ex_cnt = 0;
+			for (int p = 0; p < placed_cnt; p++) {
+				if (placed_out[p] == item_out) {
+					ex_xs[ex_cnt] = placed_x[p];
+					ex_ys[ex_cnt] = placed_y[p];
+					ex_cnt++;
+				}
+			}
+			desktop_snap_to_free_grid(server, item_out, -1, -1, cell_w, cell_h, &sx, &sy, ex_xs, ex_ys, ex_cnt);
+		}
+		if (placed_cnt < 256) {
+			placed_out[placed_cnt] = item_out;
+			placed_x[placed_cnt] = sx;
+			placed_y[placed_cnt] = sy;
+			placed_cnt++;
+		}
+
+		struct wlr_scene_tree *target_tree = (item_out && item_out->desktop_ws_trees[ws]) ? item_out->desktop_ws_trees[ws] : first_o->desktop_ws_trees[ws];
+		struct wlr_scene_tree *itree = wlr_scene_tree_create(target_tree);
+		wlr_scene_node_set_position(&itree->node, sx, sy);
+
+		bool reg = (item_out && item_out->active_ws == ws && server->desktop_item_count < 256);
+		if (reg) {
+			int idx = server->desktop_item_count++;
+			memset(&server->desktop_items[idx], 0, sizeof(server->desktop_items[idx]));
+			snprintf(server->desktop_items[idx].name, sizeof(server->desktop_items[idx].name), "%.255s", ename);
+			snprintf(server->desktop_items[idx].full_path, sizeof(server->desktop_items[idx].full_path), "%s", fp);
+			server->desktop_items[idx].is_dir = is_dir;
+			server->desktop_items[idx].cell_w = cell_w;
+			server->desktop_items[idx].cell_h = cell_h;
+			server->desktop_items[idx].x = sx;
+			server->desktop_items[idx].y = sy;
+			server->desktop_items[idx].ws = ws;
+			server->desktop_items[idx].output = item_out;
+			server->desktop_items[idx].tree = itree;
+
+			float sbg[4] = {server->cfg.accent_color[0], server->cfg.accent_color[1], server->cfg.accent_color[2], 0.28f};
+			float sbdr[4] = {server->cfg.accent_color[0], server->cfg.accent_color[1], server->cfg.accent_color[2], 0.85f};
+			server->desktop_items[idx].sel_bg = wlr_scene_rect_create(itree, cell_w, cell_h, sbg);
+			set_rect_color_premul(server->desktop_items[idx].sel_bg, sbg);
+			wlr_scene_node_set_enabled(&server->desktop_items[idx].sel_bg->node, false);
+
+			server->desktop_items[idx].sel_bdr[0] = wlr_scene_rect_create(itree, cell_w, 1, sbdr);
+			server->desktop_items[idx].sel_bdr[1] = wlr_scene_rect_create(itree, cell_w, 1, sbdr);
+			wlr_scene_node_set_position(&server->desktop_items[idx].sel_bdr[1]->node, 0, cell_h - 1);
+			server->desktop_items[idx].sel_bdr[2] = wlr_scene_rect_create(itree, 1, cell_h, sbdr);
+			server->desktop_items[idx].sel_bdr[3] = wlr_scene_rect_create(itree, 1, cell_h, sbdr);
+			wlr_scene_node_set_position(&server->desktop_items[idx].sel_bdr[3]->node, cell_w - 1, 0);
+			for (int b = 0; b < 4; b++) {
+				set_rect_color_premul(server->desktop_items[idx].sel_bdr[b], sbdr);
+				wlr_scene_node_set_enabled(&server->desktop_items[idx].sel_bdr[b]->node, false);
+			}
+		}
+
+		struct wlr_buffer *ibuf = render_desktop_item_buf(server, ename, fp, is_dir, icon_sz, cell_w, cell_h);
+		if (ibuf) {
+			struct wlr_scene_buffer *sb = wlr_scene_buffer_create(itree, ibuf);
+			if (reg) server->desktop_items[server->desktop_item_count - 1].buf = sb;
+			wlr_buffer_drop(ibuf);
+		}
+		count++;
 	}
 
 	if (server->cfg.desktop_trash && count < 256) {
@@ -12734,6 +12810,7 @@ static void switch_workspace_ex(struct wm_server *server, struct wm_output *out,
 			char np[1024];
 			snprintf(np, sizeof(np), "%s/%s", new_dir, server->desktop_items[i].name);
 			if (rename(server->desktop_items[i].full_path, np) == 0) {
+				desktop_copy_cached_thumb(server->desktop_items[i].full_path, np);
 				moved_x[moved_cnt] = server->desktop_items[i].x;
 				moved_y[moved_cnt] = server->desktop_items[i].y;
 				moved_ox[moved_cnt] = server->desktop_drag_orig_x[i];
@@ -15145,6 +15222,21 @@ static void process_cursor_motion(struct wm_server *server, uint32_t time) {
 					wlr_scene_node_set_position(&server->desktop_items[i].tree->node,
 						server->desktop_items[i].x, server->desktop_items[i].y - ws_off);
 					wlr_scene_node_raise_to_top(&server->desktop_items[i].tree->node);
+				}
+				if (io && io->desktop_tree) {
+					wlr_scene_node_raise_to_top(&io->desktop_tree->node);
+				}
+				if (io && server->desktop_items[i].ws >= 0 &&
+				    server->desktop_items[i].ws < MAX_WORKSPACES &&
+				    io->desktop_ws_trees[server->desktop_items[i].ws]) {
+					wlr_scene_node_raise_to_top(&io->desktop_ws_trees[server->desktop_items[i].ws]->node);
+				}
+				if (server->desktop_drag_previews[i]) {
+					wlr_scene_node_set_position(&server->desktop_drag_previews[i]->node,
+						server->desktop_items[i].x, server->desktop_items[i].y - ws_off);
+				}
+				if (server->drag_icon_tree) {
+					wlr_scene_node_raise_to_top(&server->drag_icon_tree->node);
 				}
 			}
 		}
@@ -22005,6 +22097,7 @@ static void server_cursor_button(struct wl_listener *listener, void *data) {
 						char rp[768];
 						snprintf(rp, sizeof(rp), "%s/%s", orig_dir, server->desktop_items[i].name);
 						if (rename(server->desktop_items[i].full_path, rp) == 0) {
+							desktop_copy_cached_thumb(server->desktop_items[i].full_path, rp);
 							snprintf(server->desktop_items[i].full_path, sizeof(server->desktop_items[i].full_path), "%s", rp);
 						}
 					}
@@ -22116,6 +22209,7 @@ static void server_cursor_button(struct wl_listener *listener, void *data) {
 						char np[1024];
 						snprintf(np, sizeof(np), "%s/%s", ndir, server->desktop_items[i].name);
 						if (rename(server->desktop_items[i].full_path, np) == 0) {
+							desktop_copy_cached_thumb(server->desktop_items[i].full_path, np);
 							snprintf(server->desktop_items[i].full_path, sizeof(server->desktop_items[i].full_path), "%.*s", (int)sizeof(server->desktop_items[i].full_path) - 1, np);
 							server->desktop_items[i].ws = new_out->active_ws;
 						}
