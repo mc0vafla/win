@@ -5126,8 +5126,20 @@ static void layout_tiling(struct wm_server *server, struct wm_toplevel *focused_
 				total_w += fw;
 				idx++;
 			}
-			bool keep_centered = (focused_t && focused_t->center_locked && output_for_toplevel(focused_t) == out && focused_t->workspace == out->active_ws);
-			if (keep_centered) {
+			struct wm_toplevel *centered_t = NULL;
+			if (focused_t && focused_t->center_locked && output_for_toplevel(focused_t) == out && focused_t->workspace == out->active_ws) {
+				centered_t = focused_t;
+			} else {
+				wl_list_for_each(t, &server->tile_order, tile_link) {
+					if (t->minimized || t->closing || t->force_floating || t->is_fullscreen || t->maximized || output_for_toplevel(t) != out || t->workspace != out->active_ws) continue;
+					if (t == server->grabbed_toplevel && server->cursor_mode == CURSOR_MOVE) continue;
+					if (t->center_locked) {
+						centered_t = t;
+						break;
+					}
+				}
+			}
+			if (centered_t) {
 				double c_cur_x = 0.0;
 				wl_list_for_each(t, &server->tile_order, tile_link) {
 					if (t->minimized || t->closing || t->force_floating || t->is_fullscreen || t->maximized || output_for_toplevel(t) != out || t->workspace != out->active_ws) continue;
@@ -5137,7 +5149,7 @@ static void layout_tiling(struct wm_server *server, struct wm_toplevel *focused_
 					if (w < 120) w = 120;
 					if (w > max_w) w = max_w;
 					int fw = w + 2 * TILING_ACTIVE_BORDER_PX;
-					if (t == focused_t) {
+					if (t == centered_t) {
 						out->target_scroll_x = c_cur_x - (view_w - fw) / 2.0;
 						break;
 					}
@@ -23601,6 +23613,14 @@ static void center_focused_window(struct wm_server *server) {
 	effective_output_box(server, out, &ob);
 	if (ob.width <= 0 || ob.height <= 0) return;
 	if (toplevel_is_tiled(t) && !server->overview_mode) {
+		if (t->center_locked) {
+			struct wm_toplevel *it;
+			wl_list_for_each(it, &server->toplevels, link) {
+				if (output_for_toplevel(it) == out && it->workspace == out->active_ws) it->center_locked = false;
+			}
+			layout_tiling(server, t);
+			return;
+		}
 		int def_w = (int)llround((ob.width - 2 * TILING_GAP) * server->cfg.default_proportion) - 2 * TILING_ACTIVE_BORDER_PX;
 		if (def_w < 120) def_w = 120;
 		int max_w = ob.width - 2 * TILING_GAP - 2 * TILING_ACTIVE_BORDER_PX;
