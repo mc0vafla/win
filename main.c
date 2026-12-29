@@ -12266,7 +12266,13 @@ static int post_resize_timer_cb(void *data) {
 	struct wm_toplevel *t = server->post_resize_toplevel;
 	server->post_resize_toplevel = NULL;
 	if (!t || t->closing || !t->xdg_toplevel || !t->xdg_toplevel->base) return 0;
-	wlr_xdg_surface_schedule_configure(t->xdg_toplevel->base);
+	if (t == server->grabbed_toplevel && server->cursor_mode == CURSOR_RESIZE) return 0;
+	struct wlr_box geo = t->xdg_toplevel->base->geometry;
+	if (toplevel_is_tiled(t) || server->overview_mode ||
+	    (server->last_sent_w > 0 && geo.width != server->last_sent_w) ||
+	    (server->last_sent_h > 0 && geo.height != server->last_sent_h)) {
+		wlr_xdg_surface_schedule_configure(t->xdg_toplevel->base);
+	}
 	if (t->xdg_toplevel->base->surface) {
 		struct timespec ts;
 		clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -14449,8 +14455,9 @@ static void reset_cursor_mode(struct wm_server *server) {
 	}
 	if (server->cursor_mode == CURSOR_RESIZE && server->grabbed_toplevel != NULL) {
 		struct wm_toplevel *resized = server->grabbed_toplevel;
-		flush_pending_resize(server);
 		wlr_xdg_toplevel_set_resizing(resized->xdg_toplevel, false);
+		flush_pending_resize(server);
+		wl_display_flush_clients(server->wl_display);
 		if (server->post_resize_timer) {
 			server->post_resize_toplevel = resized;
 			wl_event_source_timer_update(server->post_resize_timer, 80);
@@ -14490,15 +14497,20 @@ static void reset_cursor_mode(struct wm_server *server) {
 		} else {
 			int bpx, tbh;
 			effective_deco_insets(server, resized, &bpx, &tbh);
+			struct wlr_box geo = resized->xdg_toplevel->base->geometry;
+			int cur_w = geo.width > 0 ? geo.width : server->last_sent_w;
+			int cur_h = geo.height > 0 ? geo.height : server->last_sent_h;
 			if (server->resize_edges & WLR_EDGE_LEFT) {
-				wlr_scene_node_set_position(&resized->scene_tree->node,
-					server->resize_anchor_right - server->last_sent_w - bpx,
-					resized->scene_tree->node.y);
+				int nx = server->resize_anchor_right - cur_w - bpx;
+				if (nx != resized->scene_tree->node.x) {
+					wlr_scene_node_set_position(&resized->scene_tree->node, nx, resized->scene_tree->node.y);
+				}
 			}
 			if (server->resize_edges & WLR_EDGE_TOP) {
-				wlr_scene_node_set_position(&resized->scene_tree->node,
-					resized->scene_tree->node.x,
-					server->resize_anchor_bottom - server->last_sent_h - tbh);
+				int ny = server->resize_anchor_bottom - cur_h - tbh;
+				if (ny != resized->scene_tree->node.y) {
+					wlr_scene_node_set_position(&resized->scene_tree->node, resized->scene_tree->node.x, ny);
+				}
 			}
 		}
 		server->cursor_mode = CURSOR_PASSTHROUGH;
@@ -14596,6 +14608,10 @@ static void begin_interactive(
 		server->pending_resize_w = raw_cw;
 		server->pending_resize_h = raw_ch;
 		server->resize_pending = false;
+		if (server->post_resize_timer) {
+			wl_event_source_timer_update(server->post_resize_timer, 0);
+		}
+		server->post_resize_toplevel = NULL;
 
 		wlr_xdg_toplevel_set_resizing(toplevel->xdg_toplevel, true);
 		if (server->overview_mode) {
@@ -26551,7 +26567,9 @@ static void xdg_toplevel_commit(struct wl_listener *listener, void *data) {
 		if (!toplevel_is_tiled(toplevel) && (server->resize_edges & WLR_EDGE_TOP)) {
 			new_y = server->resize_anchor_bottom - geo.height - tbh;
 		}
-		wlr_scene_node_set_position(&toplevel->scene_tree->node, new_x, new_y);
+		if (new_x != toplevel->scene_tree->node.x || new_y != toplevel->scene_tree->node.y) {
+			wlr_scene_node_set_position(&toplevel->scene_tree->node, new_x, new_y);
+		}
 	}
 
 	if (toplevel->is_fullscreen && !toplevel->animating_alpha && toplevel->anim_alpha >= 0.999) {
