@@ -14110,6 +14110,7 @@ static void toggle_overview(struct wm_server *server) {
 }
 
 static void toggle_tiling_mode(struct wm_server *server) {
+	if (!server || server->cursor_mode == CURSOR_RESIZE) return;
 	struct wm_output *cur_out = current_cursor_output(server);
 	if (!cur_out) return;
 	cur_out->tiling_mode = !cur_out->tiling_mode;
@@ -17817,6 +17818,23 @@ static void fs_restore_priority(struct wm_toplevel *t) {
 	t->fs_prio_boosted = false;
 }
 
+static bool is_telegram_media_viewer(const struct wm_toplevel *t) {
+	if (!t || !t->xdg_toplevel) return false;
+	const char *app_id = t->xdg_toplevel->app_id ? t->xdg_toplevel->app_id : "";
+	if (!app_id[0] && t->cached_app_id[0]) app_id = t->cached_app_id;
+	if (!strcasestr(app_id, "telegram") && !strcasestr(app_id, "ayugram") &&
+	    !strcasestr(app_id, "kotatogram")) {
+		return false;
+	}
+	const char *title = t->xdg_toplevel->title ? t->xdg_toplevel->title : "";
+	if (strcasestr(title, "media viewer") != NULL ||
+	    strcasestr(title, "просмотр медиа") != NULL ||
+	    strcasestr(title, "медиапросмотрщик") != NULL) {
+		return true;
+	}
+	return t->xdg_toplevel->parent != NULL;
+}
+
 static void sync_fullscreen_bar_nodes(struct wm_server *server) {
 	if (!server) return;
 	struct wm_output *out;
@@ -17847,6 +17865,7 @@ static void sync_fullscreen_bar_nodes(struct wm_server *server) {
 				}
 			}
 		}
+		bool fs_keep_bg = (active_fs && is_telegram_media_viewer(active_fs));
 		struct wm_toplevel *t;
 		wl_list_for_each(t, &server->toplevels, link) {
 			if (output_for_toplevel(t) != out) continue;
@@ -17862,14 +17881,14 @@ static void sync_fullscreen_bar_nodes(struct wm_server *server) {
 				if (t->content_tree && !t->content_tree->node.enabled) wlr_scene_node_set_enabled(&t->content_tree->node, true);
 			} else {
 				if (!t->is_fullscreen) fs_restore_priority(t);
-				if (has_fs && !server->overview_mode && t->scene_tree &&
+				if (has_fs && !fs_keep_bg && !server->overview_mode && t->scene_tree &&
 				    !is_fs_child && !is_fs_pending && !is_focused_on_out &&
 				    !(t == server->grabbed_toplevel && server->cursor_mode == CURSOR_MOVE)) {
 					if (t->scene_tree->node.enabled) wlr_scene_node_set_enabled(&t->scene_tree->node, false);
 				} else if ((is_fs_child || is_fs_pending || is_focused_on_out) && !server->overview_mode && t->scene_tree) {
 					if (!t->scene_tree->node.enabled) wlr_scene_node_set_enabled(&t->scene_tree->node, true);
 					if (t->content_tree && !t->content_tree->node.enabled) wlr_scene_node_set_enabled(&t->content_tree->node, true);
-				} else if (!has_fs && !server->overview_mode && t->scene_tree &&
+				} else if ((!has_fs || fs_keep_bg) && !server->overview_mode && t->scene_tree &&
 				           !t->minimized && !t->closing && !t->hidden_by_show_desktop &&
 				           !server->show_desktop_active && t->workspace == out->active_ws) {
 					wlr_scene_node_set_enabled(&t->scene_tree->node, true);
@@ -23537,6 +23556,7 @@ static void toggle_col_width_full(struct wm_server *server) {
 }
 
 static void toggle_window_floating(struct wm_server *server) {
+	if (!server || server->cursor_mode == CURSOR_RESIZE) return;
 	struct wm_toplevel *t = focused_wm_toplevel(server);
 	if (!t || t->is_fullscreen || t->maximized || t->animating_fs_size) return;
 	struct wm_output *out = output_for_toplevel(t);
