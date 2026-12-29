@@ -4741,6 +4741,7 @@ static const struct wm_anim_spec FS_ANIM_SPEC = {
 
 static void apply_fs_anim_clip(struct wm_toplevel *t) {
 	if (!t || !t->content_tree || !t->scene_tree) return;
+	if (t->server && t->server->overview_mode) return;
 	int cw = (int)llround(t->anim_fs_w);
 	int ch = (int)llround(t->anim_fs_h);
 	if (cw < 1) cw = 1;
@@ -4749,19 +4750,40 @@ static void apply_fs_anim_clip(struct wm_toplevel *t) {
 	struct wlr_surface *surf = (t->xdg_toplevel && t->xdg_toplevel->base) ? t->xdg_toplevel->base->surface : NULL;
 	int surf_w = surf ? surf->current.width : 0;
 	int surf_h = surf ? surf->current.height : 0;
-	struct wlr_box clip = { .x = 0, .y = 0, .width = cw, .height = ch };
-	wlr_scene_subsurface_tree_set_clip(&t->content_tree->node, &clip);
-	if (!wl_list_empty(&t->content_tree->children)) {
-		struct wlr_scene_node *sn = wl_container_of(t->content_tree->children.next, sn, link);
-		int sx0 = geo.x > 0 ? geo.x : 0;
-		int sy0 = geo.y > 0 ? geo.y : 0;
-		int sw0 = cw;
-		int sh0 = ch;
-		if (surf_w > 0 && sx0 + sw0 > surf_w) sw0 = surf_w - sx0;
-		if (surf_h > 0 && sy0 + sh0 > surf_h) sh0 = surf_h - sy0;
-		if (sw0 > 0 && sh0 > 0) {
-			struct wlr_box sub_clip = { .x = sx0, .y = sy0, .width = sw0, .height = sh0 };
-			wlr_scene_subsurface_tree_set_clip(sn, &sub_clip);
+	int c_l = 0, c_t = 0, c_r = cw, c_b = ch;
+	struct wm_output *out = output_for_toplevel(t);
+	if (out && out->wlr_output && !t->cross_output_anim) {
+		struct wlr_box fob = {0};
+		wlr_output_layout_get_box(t->server->output_layout, out->wlr_output, &fob);
+		if (fob.width > 0 && fob.height > 0) {
+			int bpx = 0, tbh = 0;
+			if (!t->is_fullscreen) effective_deco_insets(t->server, t, &bpx, &tbh);
+			int tx = t->scene_tree->node.x + bpx;
+			int ty = t->scene_tree->node.y + tbh;
+			if (fob.x - tx > c_l) c_l = fob.x - tx;
+			if ((fob.x + fob.width) - tx < c_r) c_r = (fob.x + fob.width) - tx;
+			if (fob.y - ty > c_t) c_t = fob.y - ty;
+			if ((fob.y + fob.height) - ty < c_b) c_b = (fob.y + fob.height) - ty;
+		}
+	}
+	if (c_r <= c_l || c_b <= c_t) {
+		wlr_scene_node_set_enabled(&t->content_tree->node, false);
+	} else {
+		wlr_scene_node_set_enabled(&t->content_tree->node, true);
+		struct wlr_box clip = { .x = c_l, .y = c_t, .width = c_r - c_l, .height = c_b - c_t };
+		wlr_scene_subsurface_tree_set_clip(&t->content_tree->node, &clip);
+		if (!wl_list_empty(&t->content_tree->children)) {
+			struct wlr_scene_node *sn = wl_container_of(t->content_tree->children.next, sn, link);
+			int sx0 = (geo.x > 0 ? geo.x : 0) + c_l;
+			int sy0 = (geo.y > 0 ? geo.y : 0) + c_t;
+			int sw0 = c_r - c_l;
+			int sh0 = c_b - c_t;
+			if (surf_w > 0 && sx0 + sw0 > surf_w) sw0 = surf_w - sx0;
+			if (surf_h > 0 && sy0 + sh0 > surf_h) sh0 = surf_h - sy0;
+			if (sw0 > 0 && sh0 > 0) {
+				struct wlr_box sub_clip = { .x = sx0, .y = sy0, .width = sw0, .height = sh0 };
+				wlr_scene_subsurface_tree_set_clip(sn, &sub_clip);
+			}
 		}
 	}
 	if (!t->is_fullscreen) {
@@ -4778,33 +4800,65 @@ static void apply_fs_anim_clip(struct wm_toplevel *t) {
 		if (r > 16) r = 16;
 		if (r > fw / 2) r = fw / 2;
 		if (r > fh / 2) r = fh / 2;
+		int vis_l = 0, vis_r = fw, vis_t = 0, vis_b = fh;
+		if (out && out->wlr_output && !t->cross_output_anim) {
+			struct wlr_box fob = {0};
+			wlr_output_layout_get_box(t->server->output_layout, out->wlr_output, &fob);
+			if (fob.width > 0 && fob.height > 0) {
+				int sx = t->scene_tree->node.x;
+				int sy = t->scene_tree->node.y;
+				if (fob.x - sx > vis_l) vis_l = fob.x - sx;
+				if ((fob.x + fob.width) - sx < vis_r) vis_r = (fob.x + fob.width) - sx;
+				if (fob.y - sy > vis_t) vis_t = fob.y - sy;
+				if ((fob.y + fob.height) - sy < vis_b) vis_b = (fob.y + fob.height) - sy;
+			}
+		}
+		int h_l = r > vis_l ? r : vis_l;
+		int h_r = (fw - r) < vis_r ? (fw - r) : vis_r;
+		int v_t = r > vis_t ? r : vis_t;
+		int v_b = (fh - r) < vis_b ? (fh - r) : vis_b;
+		bool h_ok = show_bdr && (h_r > h_l);
+		bool v_ok = show_bdr && (v_b > v_t);
+		bool top_ok = h_ok && (0 >= vis_t) && (bpx <= vis_b);
+		bool bot_ok = h_ok && (fh - bpx >= vis_t) && (fh <= vis_b);
+		bool left_ok = v_ok && (0 >= vis_l) && (bpx <= vis_r);
+		bool right_ok = v_ok && (fw - bpx >= vis_l) && (fw <= vis_r);
 		if (t->border_top) {
-			wlr_scene_node_set_enabled(&t->border_top->node, show_bdr && (fw > 2 * r));
-			wlr_scene_node_set_position(&t->border_top->node, r, 0);
-			wlr_scene_rect_set_size(t->border_top, fw > 2 * r ? fw - 2 * r : 1, bpx > 0 ? bpx : 1);
+			wlr_scene_node_set_enabled(&t->border_top->node, top_ok);
+			if (top_ok) {
+				wlr_scene_node_set_position(&t->border_top->node, h_l, 0);
+				wlr_scene_rect_set_size(t->border_top, h_r - h_l, bpx > 0 ? bpx : 1);
+			}
 		}
 		if (t->border_bottom) {
-			wlr_scene_node_set_enabled(&t->border_bottom->node, show_bdr && (fw > 2 * r));
-			wlr_scene_node_set_position(&t->border_bottom->node, r, fh - bpx);
-			wlr_scene_rect_set_size(t->border_bottom, fw > 2 * r ? fw - 2 * r : 1, bpx > 0 ? bpx : 1);
+			wlr_scene_node_set_enabled(&t->border_bottom->node, bot_ok);
+			if (bot_ok) {
+				wlr_scene_node_set_position(&t->border_bottom->node, h_l, fh - bpx);
+				wlr_scene_rect_set_size(t->border_bottom, h_r - h_l, bpx > 0 ? bpx : 1);
+			}
 		}
 		if (t->border_left) {
-			wlr_scene_node_set_enabled(&t->border_left->node, show_bdr && (fh > 2 * r));
-			wlr_scene_node_set_position(&t->border_left->node, 0, r);
-			wlr_scene_rect_set_size(t->border_left, bpx > 0 ? bpx : 1, fh > 2 * r ? fh - 2 * r : 1);
+			wlr_scene_node_set_enabled(&t->border_left->node, left_ok);
+			if (left_ok) {
+				wlr_scene_node_set_position(&t->border_left->node, 0, v_t);
+				wlr_scene_rect_set_size(t->border_left, bpx > 0 ? bpx : 1, v_b - v_t);
+			}
 		}
 		if (t->border_right) {
-			wlr_scene_node_set_enabled(&t->border_right->node, show_bdr && (fh > 2 * r));
-			wlr_scene_node_set_position(&t->border_right->node, fw - bpx, r);
-			wlr_scene_rect_set_size(t->border_right, bpx > 0 ? bpx : 1, fh > 2 * r ? fh - 2 * r : 1);
+			wlr_scene_node_set_enabled(&t->border_right->node, right_ok);
+			if (right_ok) {
+				wlr_scene_node_set_position(&t->border_right->node, fw - bpx, v_t);
+				wlr_scene_rect_set_size(t->border_right, bpx > 0 ? bpx : 1, v_b - v_t);
+			}
 		}
 		if (show_bdr && r > 0) {
 			int cx[4] = {0, fw - r, 0, fw - r};
 			int cy[4] = {0, 0, fh - r, fh - r};
 			for (int i = 0; i < 4; i++) {
 				if (t->border_corners[i]) {
+					bool c_ok = (cx[i] >= vis_l && cx[i] + r <= vis_r && cy[i] >= vis_t && cy[i] + r <= vis_b);
 					wlr_scene_node_set_position(&t->border_corners[i]->node, cx[i], cy[i]);
-					wlr_scene_node_set_enabled(&t->border_corners[i]->node, true);
+					wlr_scene_node_set_enabled(&t->border_corners[i]->node, c_ok);
 				}
 			}
 		} else {
@@ -12616,7 +12670,7 @@ static void toggle_maximize_toplevel(struct wm_toplevel *toplevel) {
 	if (out_box.width <= 0 || out_box.height <= 0) return;
 
 	if (!toplevel->is_fullscreen && !toplevel->maximized) {
-		if (server->cursor_mode == CURSOR_MOVE || server->cursor_mode == CURSOR_RESIZE) {
+		if (server->overview_mode || server->cursor_mode == CURSOR_MOVE || server->cursor_mode == CURSOR_RESIZE) {
 			return;
 		}
 		bool mid_fs_anim = toplevel->animating_fs_size;
@@ -13876,6 +13930,12 @@ static void apply_overview_window_geometry(
 }
 
 static void toggle_overview(struct wm_server *server) {
+	if (!server->overview_mode) {
+		struct wm_toplevel *ft;
+		wl_list_for_each(ft, &server->toplevels, link) {
+			if (ft->animating_fs_size) return;
+		}
+	}
 	struct wm_toplevel *grabbed = (server->cursor_mode == CURSOR_MOVE) ? server->grabbed_toplevel : NULL;
 	if (server->cursor_mode != CURSOR_PASSTHROUGH && !grabbed) reset_cursor_mode(server);
 	int old_grab_fw = grabbed ? grabbed->frame_w : 0;
@@ -14566,6 +14626,8 @@ static void begin_interactive(
 		bool tiled_resize = toplevel_is_tiled(toplevel);
 		if (tiled_resize) {
 			edges = WLR_EDGE_RIGHT;
+		} else {
+			edges = WLR_EDGE_RIGHT | WLR_EDGE_BOTTOM;
 		}
 		struct wlr_box geo_box = toplevel->xdg_toplevel->base->geometry;
 		struct wm_output *tout = output_for_toplevel(toplevel);
@@ -23061,12 +23123,7 @@ static void server_cursor_button(struct wl_listener *listener, void *data) {
 			return;
 		}
 		if (event->button == BTN_RIGHT) {
-			double cx = toplevel->scene_tree->node.x + toplevel->frame_w / 2.0;
-			double cy = toplevel->scene_tree->node.y + toplevel->frame_h / 2.0;
-			uint32_t edges =
-				(server->cursor->x < cx ? WLR_EDGE_LEFT : WLR_EDGE_RIGHT) |
-				(server->cursor->y < cy ? WLR_EDGE_TOP : WLR_EDGE_BOTTOM);
-			begin_interactive(toplevel, CURSOR_RESIZE, edges);
+			begin_interactive(toplevel, CURSOR_RESIZE, WLR_EDGE_RIGHT | WLR_EDGE_BOTTOM);
 			return;
 		}
 	}
@@ -26760,7 +26817,7 @@ static void xdg_toplevel_request_fullscreen(
 	bool want_fs = toplevel->xdg_toplevel->requested.fullscreen;
 	struct wm_server *server = toplevel->server;
 	struct wm_output *out = output_for_toplevel(toplevel);
-	if (want_fs && (server->cursor_mode == CURSOR_MOVE || server->cursor_mode == CURSOR_RESIZE)) {
+	if (want_fs && (server->overview_mode || server->cursor_mode == CURSOR_MOVE || server->cursor_mode == CURSOR_RESIZE)) {
 		wlr_xdg_toplevel_set_fullscreen(toplevel->xdg_toplevel, toplevel->is_fullscreen);
 		wlr_xdg_surface_schedule_configure(toplevel->xdg_toplevel->base);
 		return;
@@ -27014,7 +27071,8 @@ static void unconstrain_xdg_popup(struct wm_popup *popup) {
 	}
 	if (!root_xt || !root_xt->base) return;
 
-	struct wlr_box box = root_xt->base->geometry;
+	struct wlr_box geo = root_xt->base->geometry;
+	struct wlr_box box = geo;
 	if (box.width <= 0 || box.height <= 0) {
 		box.x = 0;
 		box.y = 0;
@@ -27042,22 +27100,29 @@ static void unconstrain_xdg_popup(struct wm_popup *popup) {
 			if (tile_ch > 0 && tile_ch < box.height) box.height = tile_ch;
 		}
 	}
-	if (tl && tl->content_tree && server) {
+	struct wlr_scene_tree *root_tree = root_xt->base->data;
+	if (tl && (root_tree || tl->content_tree) && server) {
 		struct wm_output *out = output_for_toplevel(tl);
 		if (out && out->wlr_output) {
 			struct wlr_box ob = {0};
 			wlr_output_layout_get_box(server->output_layout, out->wlr_output, &ob);
-			int cx = 0, cy = 0;
-			wlr_scene_node_coords(&tl->content_tree->node, &cx, &cy);
+			int rx = 0, ry = 0;
+			if (root_tree) {
+				wlr_scene_node_coords(&root_tree->node, &rx, &ry);
+			} else {
+				wlr_scene_node_coords(&tl->content_tree->node, &rx, &ry);
+				rx -= geo.x;
+				ry -= geo.y;
+			}
 			if (ob.width > 0 && ob.height > 0) {
 				int x1 = box.x;
 				int y1 = box.y;
 				int x2 = box.x + box.width;
 				int y2 = box.y + box.height;
-				int ox1 = ob.x - cx;
-				int oy1 = ob.y - cy;
-				int ox2 = (ob.x + ob.width) - cx;
-				int oy2 = (ob.y + ob.height) - cy;
+				int ox1 = ob.x - rx;
+				int oy1 = ob.y - ry;
+				int ox2 = (ob.x + ob.width) - rx;
+				int oy2 = (ob.y + ob.height) - ry;
 				if (ox1 > x1) x1 = ox1;
 				if (oy1 > y1) y1 = oy1;
 				if (ox2 < x2) x2 = ox2;
@@ -27078,17 +27143,25 @@ static void unconstrain_xdg_popup(struct wm_popup *popup) {
 static void xdg_popup_commit(struct wl_listener *listener, void *data) {
 	(void)data;
 	struct wm_popup *popup = wl_container_of(listener, popup, commit);
+	if (!popup || !popup->xdg_popup || !popup->xdg_popup->base) return;
 	if (popup->xdg_popup->base->initial_commit) {
 		unconstrain_xdg_popup(popup);
 		wlr_xdg_surface_schedule_configure(popup->xdg_popup->base);
+		if (popup->server && popup->server->wl_display) {
+			wl_display_flush_clients(popup->server->wl_display);
+		}
 	}
 }
 
 static void xdg_popup_reposition(struct wl_listener *listener, void *data) {
 	(void)data;
 	struct wm_popup *popup = wl_container_of(listener, popup, reposition);
+	if (!popup || !popup->xdg_popup || !popup->xdg_popup->base) return;
 	unconstrain_xdg_popup(popup);
 	wlr_xdg_surface_schedule_configure(popup->xdg_popup->base);
+	if (popup->server && popup->server->wl_display) {
+		wl_display_flush_clients(popup->server->wl_display);
+	}
 }
 
 static void xdg_popup_destroy(struct wl_listener *listener, void *data) {
