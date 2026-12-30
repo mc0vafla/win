@@ -5920,31 +5920,48 @@ static int anim_timer_cb(void *data) {
 				layout_tiling(server, focused_wm_toplevel(server));
 				struct wm_toplevel *gt = server->grabbed_toplevel;
 				if (server->cursor_mode == CURSOR_MOVE && gt && !gt->closing && !gt->minimized &&
-				    toplevel_is_tiled(gt) && gt->xdg_toplevel) {
+				    toplevel_is_tiled(gt) && gt->xdg_toplevel && gt->xdg_toplevel->base) {
 					struct wm_output *tout = output_for_toplevel(gt);
 					if (tout) {
 						int tile_cw, tile_ch;
 						get_tile_content_size(gt, tout, &tile_cw, &tile_ch);
-						if (gt->xdg_toplevel->scheduled.width != tile_cw ||
-						    gt->xdg_toplevel->scheduled.height != tile_ch) {
+						struct wlr_box g = gt->xdg_toplevel->base->geometry;
+						bool client_caught_up = (gt->last_cfg_w <= 0) ||
+						    (abs(g.width - gt->last_cfg_w) <= 1 && abs(g.height - gt->last_cfg_h) <= 1);
+						if ((!gt->animating_tile_w || client_caught_up) &&
+						    (gt->last_cfg_w != tile_cw || gt->last_cfg_h != tile_ch) &&
+						    (gt->xdg_toplevel->scheduled.width != tile_cw ||
+						     gt->xdg_toplevel->scheduled.height != tile_ch)) {
+							gt->last_cfg_w = tile_cw;
+							gt->last_cfg_h = tile_ch;
 							wlr_xdg_toplevel_set_size(gt->xdg_toplevel, tile_cw, tile_ch);
 							wl_display_flush_clients(server->wl_display);
 						}
 					}
 				}
 			} else {
+				bool sent_any = false;
 				wl_list_for_each(tw_it, &server->toplevels, link) {
 					if (tw_it->closing || tw_it->minimized || !toplevel_is_tiled(tw_it)) continue;
 					struct wm_output *tout = output_for_toplevel(tw_it);
-					if (tout && tw_it->xdg_toplevel) {
+					if (tout && tw_it->xdg_toplevel && tw_it->xdg_toplevel->base) {
 						int tile_cw, tile_ch;
 						get_tile_content_size(tw_it, tout, &tile_cw, &tile_ch);
-						if (tw_it->xdg_toplevel->scheduled.width != tile_cw || tw_it->xdg_toplevel->scheduled.height != tile_ch) {
+						bool is_dragged = (server->cursor_mode == CURSOR_MOVE && tw_it == server->grabbed_toplevel);
+						struct wlr_box g = tw_it->xdg_toplevel->base->geometry;
+						bool client_caught_up = !is_dragged || !tw_it->animating_tile_w || (tw_it->last_cfg_w <= 0) ||
+						    (abs(g.width - tw_it->last_cfg_w) <= 1 && abs(g.height - tw_it->last_cfg_h) <= 1);
+						if (client_caught_up &&
+						    (tw_it->last_cfg_w != tile_cw || tw_it->last_cfg_h != tile_ch) &&
+						    (tw_it->xdg_toplevel->scheduled.width != tile_cw || tw_it->xdg_toplevel->scheduled.height != tile_ch)) {
+							tw_it->last_cfg_w = tile_cw;
+							tw_it->last_cfg_h = tile_ch;
 							wlr_xdg_toplevel_set_size(tw_it->xdg_toplevel, tile_cw, tile_ch);
+							sent_any = true;
 						}
 					}
 				}
-				wl_display_flush_clients(server->wl_display);
+				if (sent_any) wl_display_flush_clients(server->wl_display);
 				layout_overview(server);
 			}
 		}
