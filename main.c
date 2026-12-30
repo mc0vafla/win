@@ -26706,15 +26706,7 @@ static void xdg_toplevel_commit(struct wl_listener *listener, void *data) {
 	int expected_fw = cw_e + 2 * bpx;
 	int expected_fh = ch_e + tbh + bpx;
 	if (toplevel->frame_w != expected_fw || toplevel->frame_h != expected_fh) {
-		int old_fw = toplevel->frame_w;
-		int old_fh = toplevel->frame_h;
 		update_toplevel_decorations(toplevel);
-		if (toplevel == server->grabbed_toplevel && server->cursor_mode == CURSOR_MOVE) {
-			rescale_grab_after_resize(server, toplevel, old_fw, old_fh);
-			int gnx = (int)(server->cursor->x - server->grab_x);
-			int gny = (int)(server->cursor->y - server->grab_y);
-			wlr_scene_node_set_position(&toplevel->scene_tree->node, gnx, gny);
-		}
 		if (toplevel_is_tiled(toplevel) && !(toplevel == server->grabbed_toplevel && server->cursor_mode == CURSOR_MOVE)) {
 			struct wm_output *tout = output_for_toplevel(toplevel);
 			if (tout) {
