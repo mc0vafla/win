@@ -24186,26 +24186,39 @@ static bool handle_keybinding(
 	return false;
 }
 
+static void force_disable_capslock(struct wlr_keyboard *kb) {
+	if (!kb) return;
+	if (kb->keymap && kb->xkb_state) {
+		xkb_mod_index_t caps_idx = xkb_keymap_mod_get_index(kb->keymap, XKB_MOD_NAME_CAPS);
+		if (caps_idx != XKB_MOD_INVALID) {
+			xkb_mod_mask_t caps_mask = (xkb_mod_mask_t)1u << caps_idx;
+			if (kb->modifiers.locked & caps_mask) {
+				kb->modifiers.locked &= ~caps_mask;
+				xkb_state_update_mask(
+					kb->xkb_state,
+					kb->modifiers.depressed,
+					kb->modifiers.latched,
+					kb->modifiers.locked,
+					0, 0, kb->modifiers.group
+				);
+			}
+		}
+	}
+	uint32_t leds = 0;
+	if (kb->xkb_state) {
+		if (xkb_state_led_name_is_active(kb->xkb_state, XKB_LED_NAME_NUM) > 0) leds |= WLR_LED_NUM_LOCK;
+		if (xkb_state_led_name_is_active(kb->xkb_state, XKB_LED_NAME_SCROLL) > 0) leds |= WLR_LED_SCROLL_LOCK;
+	}
+	wlr_keyboard_led_update(kb, leds);
+}
+
 static void keyboard_handle_modifiers(struct wl_listener *listener, void *data) {
 	(void)data;
 	struct wm_keyboard *keyboard = wl_container_of(listener, keyboard, modifiers);
 	struct wm_server *server = keyboard->server;
 
+	force_disable_capslock(keyboard->wlr_keyboard);
 	if (keyboard->wlr_keyboard->keymap) {
-		xkb_mod_index_t caps_idx = xkb_keymap_mod_get_index(keyboard->wlr_keyboard->keymap, XKB_MOD_NAME_CAPS);
-		if (caps_idx != XKB_MOD_INVALID) {
-			xkb_mod_mask_t caps_mask = (xkb_mod_mask_t)1u << caps_idx;
-			if (keyboard->wlr_keyboard->modifiers.locked & caps_mask) {
-				keyboard->wlr_keyboard->modifiers.locked &= ~caps_mask;
-				xkb_state_update_mask(
-					keyboard->wlr_keyboard->xkb_state,
-					keyboard->wlr_keyboard->modifiers.depressed,
-					keyboard->wlr_keyboard->modifiers.latched,
-					keyboard->wlr_keyboard->modifiers.locked,
-					0, 0, keyboard->wlr_keyboard->modifiers.group
-				);
-			}
-		}
 		xkb_layout_index_t nlay = xkb_keymap_num_layouts(keyboard->wlr_keyboard->keymap);
 		if (nlay > 1) {
 			xkb_layout_index_t target_grp = server->kb_layout % nlay;
@@ -24570,22 +24583,7 @@ static void keyboard_handle_key(struct wl_listener *listener, void *data) {
 	struct wlr_seat *seat = server->seat;
 
 	if (event->keycode == KEY_CAPSLOCK) {
-		if (keyboard->wlr_keyboard->keymap) {
-			xkb_mod_index_t caps_idx = xkb_keymap_mod_get_index(keyboard->wlr_keyboard->keymap, XKB_MOD_NAME_CAPS);
-			if (caps_idx != XKB_MOD_INVALID) {
-				xkb_mod_mask_t caps_mask = (xkb_mod_mask_t)1u << caps_idx;
-				if (keyboard->wlr_keyboard->modifiers.locked & caps_mask) {
-					keyboard->wlr_keyboard->modifiers.locked &= ~caps_mask;
-					xkb_state_update_mask(
-						keyboard->wlr_keyboard->xkb_state,
-						keyboard->wlr_keyboard->modifiers.depressed,
-						keyboard->wlr_keyboard->modifiers.latched,
-						keyboard->wlr_keyboard->modifiers.locked,
-						0, 0, keyboard->wlr_keyboard->modifiers.group
-					);
-				}
-			}
-		}
+		force_disable_capslock(keyboard->wlr_keyboard);
 		if (event->state == WL_KEYBOARD_KEY_STATE_PRESSED) {
 			server->capslock_fn_mode = !server->capslock_fn_mode;
 			update_capslock_k_indicator(server);
@@ -25117,6 +25115,7 @@ static void server_new_keyboard(
 	keyboard->destroy.notify = keyboard_handle_destroy;
 	wl_signal_add(&device->events.destroy, &keyboard->destroy);
 
+	force_disable_capslock(wlr_keyboard);
 	wlr_seat_set_keyboard(server->seat, keyboard->wlr_keyboard);
 	wl_list_insert(&server->keyboards, &keyboard->link);
 }
@@ -25256,8 +25255,16 @@ static void handle_session_active(struct wl_listener *listener, void *data) {
 		}
 		process_cursor_motion(server, (uint32_t)monotonic_ms());
 	}
+	server->capslock_fn_mode = false;
+	update_capslock_k_indicator(server);
+	struct wm_keyboard *k;
+	wl_list_for_each(k, &server->keyboards, link) {
+		k->fn_pressed_mask = 0;
+		force_disable_capslock(k->wlr_keyboard);
+	}
 	struct wlr_keyboard *kb = wlr_seat_get_keyboard(server->seat);
 	if (kb) {
+		force_disable_capslock(kb);
 		wlr_seat_keyboard_notify_modifiers(server->seat, &kb->modifiers);
 	}
 	struct wm_toplevel *vt_tl;
