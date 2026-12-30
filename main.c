@@ -15717,8 +15717,7 @@ static void process_cursor_motion(struct wm_server *server, uint32_t time) {
 	}
 	struct wm_toplevel *cur_focused = focused_wm_toplevel(server);
 	bool floating_focused = (cur_focused && !toplevel_is_tiled(cur_focused));
-	bool same_output = (!cur_focused || (toplevel && output_for_toplevel(toplevel) == output_for_toplevel(cur_focused)));
-	if (!server->overview_mode && !server->switcher_active && !any_anim && !floating_focused && same_output &&
+	if (!server->overview_mode && !server->switcher_active && !any_anim && !floating_focused &&
 	    !server->seat->drag &&
 	    toplevel != NULL && toplevel != server->last_hover_toplevel &&
 	    toplevel_is_tiled(toplevel) && !toplevel->active && !toplevel->minimized) {
