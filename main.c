@@ -23629,7 +23629,7 @@ static void toggle_col_width_full(struct wm_server *server) {
 }
 
 static void toggle_window_floating(struct wm_server *server) {
-	if (!server || server->cursor_mode == CURSOR_RESIZE) return;
+	if (!server || server->cursor_mode == CURSOR_MOVE || server->cursor_mode == CURSOR_RESIZE) return;
 	struct wm_toplevel *t = focused_wm_toplevel(server);
 	if (!t || t->is_fullscreen || t->maximized || t->animating_fs_size) return;
 	struct wm_output *out = output_for_toplevel(t);
