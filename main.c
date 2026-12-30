@@ -5918,6 +5918,20 @@ static int anim_timer_cb(void *data) {
 		if (any_tile_w_changed) {
 			if (!server->overview_mode) {
 				layout_tiling(server, focused_wm_toplevel(server));
+				struct wm_toplevel *gt = server->grabbed_toplevel;
+				if (server->cursor_mode == CURSOR_MOVE && gt && !gt->closing && !gt->minimized &&
+				    toplevel_is_tiled(gt) && gt->xdg_toplevel) {
+					struct wm_output *tout = output_for_toplevel(gt);
+					if (tout) {
+						int tile_cw, tile_ch;
+						get_tile_content_size(gt, tout, &tile_cw, &tile_ch);
+						if (gt->xdg_toplevel->scheduled.width != tile_cw ||
+						    gt->xdg_toplevel->scheduled.height != tile_ch) {
+							wlr_xdg_toplevel_set_size(gt->xdg_toplevel, tile_cw, tile_ch);
+							wl_display_flush_clients(server->wl_display);
+						}
+					}
+				}
 			} else {
 				wl_list_for_each(tw_it, &server->toplevels, link) {
 					if (tw_it->closing || tw_it->minimized || !toplevel_is_tiled(tw_it)) continue;
@@ -26692,7 +26706,15 @@ static void xdg_toplevel_commit(struct wl_listener *listener, void *data) {
 	int expected_fw = cw_e + 2 * bpx;
 	int expected_fh = ch_e + tbh + bpx;
 	if (toplevel->frame_w != expected_fw || toplevel->frame_h != expected_fh) {
+		int old_fw = toplevel->frame_w;
+		int old_fh = toplevel->frame_h;
 		update_toplevel_decorations(toplevel);
+		if (toplevel == server->grabbed_toplevel && server->cursor_mode == CURSOR_MOVE) {
+			rescale_grab_after_resize(server, toplevel, old_fw, old_fh);
+			int gnx = (int)(server->cursor->x - server->grab_x);
+			int gny = (int)(server->cursor->y - server->grab_y);
+			wlr_scene_node_set_position(&toplevel->scene_tree->node, gnx, gny);
+		}
 		if (toplevel_is_tiled(toplevel) && !(toplevel == server->grabbed_toplevel && server->cursor_mode == CURSOR_MOVE)) {
 			struct wm_output *tout = output_for_toplevel(toplevel);
 			if (tout) {
