@@ -251,6 +251,7 @@ struct wm_config {
 	float canvas_color[4];
 	bool blur_wallpaper;
 	bool floating_always_on_top;
+	bool next_window_always_tray;
 	int color_temp;
 	int repeat_rate;
 	int repeat_delay;
@@ -2576,6 +2577,7 @@ static void write_default_config(const char *path) {
 		"blur_wallpaper = false\n"
 		"# Keep floating (non-tiled) windows always above tiled windows\n"
 		"floating_always_on_top = false\n"
+		"next_window_always_tray = false\n"
 		"# Color temperature in Kelvin (e.g. 4500 for warm, 6500 for neutral)\n"
 		"color_temp = 6500\n"
 		"repeat_rate = 25\n"
@@ -2842,6 +2844,7 @@ static void load_config(struct wm_server *server) {
 	parse_hex_color("#dbaba2", cfg->inactive_border_color, 1.0f);
 	parse_hex_color("#3C3835", cfg->canvas_color, 1.0f);
 	cfg->floating_always_on_top = false;
+	cfg->next_window_always_tray = false;
 	cfg->color_temp = 6500;
 	cfg->repeat_rate = 25;
 	cfg->repeat_delay = 600;
@@ -2937,6 +2940,8 @@ static void load_config(struct wm_server *server) {
 				cfg->blur_wallpaper = (strcasecmp(val, "true") == 0 || strcmp(val, "1") == 0);
 			} else if (strcasecmp(key, "floating_always_on_top") == 0) {
 				cfg->floating_always_on_top = (strcasecmp(val, "true") == 0 || strcmp(val, "1") == 0);
+			} else if (strcasecmp(key, "next_window_always_tray") == 0) {
+				cfg->next_window_always_tray = (strcasecmp(val, "true") == 0 || strcmp(val, "1") == 0);
 			} else if (strcasecmp(key, "desktop_folder") == 0) {
 				snprintf(cfg->desktop_folder, sizeof(cfg->desktop_folder), "%s", val);
 			} else if (strcasecmp(key, "desktop_icon_size") == 0) {
@@ -11846,6 +11851,12 @@ static void set_toplevel_deco_active(struct wm_toplevel *toplevel, bool active);
 static void layout_overview(struct wm_server *server);
 static void switch_workspace(struct wm_server *server, struct wm_output *out, int new_ws);
 
+static bool switcher_includes_toplevel(const struct wm_server *server, const struct wm_toplevel *t) {
+	if (!t || t->closing) return false;
+	if (server->cfg.next_window_always_tray && !t->minimized) return false;
+	return true;
+}
+
 static void show_switcher(struct wm_server *server) {
 	if (server->switcher_tree != NULL) {
 		wlr_scene_node_destroy(&server->switcher_tree->node);
@@ -11855,7 +11866,7 @@ static void show_switcher(struct wm_server *server) {
 	int count = 0;
 	struct wm_toplevel *ct;
 	wl_list_for_each(ct, &server->toplevels, link) {
-		if (!ct->closing) count++;
+		if (switcher_includes_toplevel(server, ct)) count++;
 	}
 	if (count == 0) {
 		server->switcher_active = false;
@@ -11916,7 +11927,7 @@ static void show_switcher(struct wm_server *server) {
 	int nitems = 0;
 	struct wm_toplevel *t;
 	wl_list_for_each(t, &server->toplevels, link) {
-		if (t->closing) continue;
+		if (!switcher_includes_toplevel(server, t)) continue;
 		if (nitems >= count) break;
 		items[nitems++] = t;
 	}
@@ -23970,7 +23981,7 @@ static bool execute_wm_action(struct wm_server *server, enum bind_action action,
 		int total = 0;
 		struct wm_toplevel *wt;
 		wl_list_for_each(wt, &server->toplevels, link) {
-			if (!wt->closing) total++;
+			if (switcher_includes_toplevel(server, wt)) total++;
 		}
 		if (total > 0) {
 			if (total > MAX_SWITCHER_ITEMS) total = MAX_SWITCHER_ITEMS;
@@ -23978,7 +23989,7 @@ static bool execute_wm_action(struct wm_server *server, enum bind_action action,
 				if (!server->switcher_active) server->switcher_index = (total > 1) ? total - 1 : 0;
 				else server->switcher_index = (server->switcher_index + total - 1) % total;
 			} else {
-				if (!server->switcher_active) server->switcher_index = (total > 1) ? 1 : 0;
+				if (!server->switcher_active) server->switcher_index = (!server->cfg.next_window_always_tray && total > 1) ? 1 : 0;
 				else server->switcher_index = (server->switcher_index + 1) % total;
 			}
 			show_switcher(server);
@@ -24213,7 +24224,7 @@ static void keyboard_handle_modifiers(struct wl_listener *listener, void *data) 
 		int idx = 0;
 		struct wm_toplevel *t, *target = NULL;
 		wl_list_for_each(t, &server->toplevels, link) {
-			if (t->closing) continue;
+			if (!switcher_includes_toplevel(server, t)) continue;
 			if (idx == server->switcher_index) { target = t; break; }
 			idx++;
 		}
