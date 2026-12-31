@@ -5304,7 +5304,23 @@ static void layout_tiling(struct wm_server *server, struct wm_toplevel *focused_
 
 			if (!t->animating_fs_size) {
 				wlr_xdg_toplevel_set_tiled(t->xdg_toplevel, WLR_EDGE_TOP | WLR_EDGE_BOTTOM | WLR_EDGE_LEFT | WLR_EDGE_RIGHT);
-				wlr_xdg_toplevel_set_size(t->xdg_toplevel, w, col_h);
+				if (t->animating_tile_w) {
+					int target_w = (int)llround(t->target_tile_w);
+					if (target_w < 120) target_w = 120;
+					if (target_w > max_w) target_w = max_w;
+					struct wlr_box cg = t->xdg_toplevel->base ? t->xdg_toplevel->base->geometry : (struct wlr_box){0};
+					if (target_w > cg.width &&
+					    (t->last_cfg_w != target_w || t->last_cfg_h != col_h) &&
+					    (t->xdg_toplevel->scheduled.width != target_w || t->xdg_toplevel->scheduled.height != col_h)) {
+						t->last_cfg_w = target_w;
+						t->last_cfg_h = col_h;
+						wlr_xdg_toplevel_set_size(t->xdg_toplevel, target_w, col_h);
+					}
+				} else if (t->xdg_toplevel->scheduled.width != w || t->xdg_toplevel->scheduled.height != col_h) {
+					t->last_cfg_w = w;
+					t->last_cfg_h = col_h;
+					wlr_xdg_toplevel_set_size(t->xdg_toplevel, w, col_h);
+				}
 			}
 			cur_x += fw + TILING_GAP;
 		}
@@ -14867,6 +14883,7 @@ static void begin_interactive(
 	uint32_t edges
 ) {
 	struct wm_server *server = toplevel->server;
+	if (server->cursor_mode != CURSOR_PASSTHROUGH) return;
 	if ((toplevel->is_fullscreen || toplevel->maximized || toplevel->animating_fs_size) &&
 	    (mode == CURSOR_MOVE || mode == CURSOR_RESIZE)) {
 		return;
@@ -23375,6 +23392,8 @@ static void server_cursor_button(struct wl_listener *listener, void *data) {
 		return;
 	}
 
+	if (server->cursor_mode != CURSOR_PASSTHROUGH) return;
+
 	double sx, sy;
 	struct wlr_surface *surface = NULL;
 	struct wm_toplevel *toplevel = desktop_toplevel_at(
@@ -27075,7 +27094,7 @@ static void xdg_toplevel_commit(struct wl_listener *listener, void *data) {
 
 	struct wlr_box geo = toplevel->xdg_toplevel->base->geometry;
 	if (toplevel_is_tiled(toplevel) && !toplevel->is_fullscreen && !toplevel->maximized &&
-	    !toplevel->animating_fs_size &&
+	    !toplevel->animating_fs_size && !toplevel->animating_tile_w &&
 	    !(toplevel == server->grabbed_toplevel && server->cursor_mode == CURSOR_RESIZE)) {
 		struct wm_output *tout = output_for_toplevel(toplevel);
 		if (tout) {
