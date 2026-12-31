@@ -23743,6 +23743,7 @@ static void focus_monitor_direction(struct wm_server *server, int dir) {
 }
 
 static void move_focused_to_monitor(struct wm_server *server, int dir) {
+	if (server->cursor_mode == CURSOR_MOVE && server->grabbed_toplevel) return;
 	struct wm_toplevel *t = focused_wm_toplevel(server);
 	if (!t) return;
 	struct wm_output *cur = output_for_toplevel(t);
