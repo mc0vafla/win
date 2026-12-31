@@ -12899,6 +12899,7 @@ static void minimize_toplevel(struct wm_toplevel *toplevel) {
 static void toggle_maximize_toplevel(struct wm_toplevel *toplevel) {
 	if (!toplevel || !toplevel->xdg_toplevel || !toplevel->xdg_toplevel->base || !toplevel->xdg_toplevel->base->initialized) return;
 	struct wm_server *server = toplevel->server;
+	if (server->cursor_mode == CURSOR_MOVE && server->grabbed_toplevel) return;
 	struct wm_output *wm_out = output_for_toplevel(toplevel);
 	if (!wm_out) return;
 	struct wlr_box out_box = {0};
@@ -14877,6 +14878,7 @@ static void begin_interactive(
 	server->cursor_mode = mode;
 
 	toplevel->animating_pos = false;
+	toplevel->cross_output_anim = false;
 	toplevel->vel_x = 0.0;
 	toplevel->vel_y = 0.0;
 
@@ -15173,10 +15175,15 @@ static void process_cursor_move(struct wm_server *server) {
 			}
 			update_toplevel_decorations(toplevel);
 			if (server->overview_mode) {
+				double saved_ov_sc = toplevel->ov_win_scale;
 				layout_overview(server);
-				rescale_grab_after_resize(server, toplevel, old_fw, old_fh);
-				nx = (int)(server->cursor->x - server->grab_x);
-				ny = (int)(server->cursor->y - server->grab_y);
+				if (saved_ov_sc > 0.05) {
+					toplevel->ov_win_scale = saved_ov_sc;
+				} else {
+					rescale_grab_after_resize(server, toplevel, old_fw, old_fh);
+					nx = (int)(server->cursor->x - server->grab_x);
+					ny = (int)(server->cursor->y - server->grab_y);
+				}
 			} else if ((old_out && old_out->tiling_mode) || cur_out->tiling_mode) {
 				layout_tiling(server, NULL);
 			}
@@ -23641,6 +23648,7 @@ static void server_cursor_frame(struct wl_listener *listener, void *data) {
 }
 
 static void adjust_tile_width(struct wm_server *server, int delta_pct) {
+	if (server->cursor_mode == CURSOR_MOVE && server->grabbed_toplevel) return;
 	struct wm_toplevel *t = focused_wm_toplevel(server);
 	if (!t || !toplevel_is_tiled(t)) return;
 	struct wm_output *out = output_for_toplevel(t);
@@ -23891,6 +23899,7 @@ static void move_focused_to_monitor(struct wm_server *server, int dir) {
 }
 
 static void toggle_col_width_full(struct wm_server *server) {
+	if (server->cursor_mode == CURSOR_MOVE && server->grabbed_toplevel) return;
 	struct wm_toplevel *t = focused_wm_toplevel(server);
 	if (!t || !toplevel_is_tiled(t)) return;
 	struct wm_output *out = output_for_toplevel(t);
