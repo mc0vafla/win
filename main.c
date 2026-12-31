@@ -23701,6 +23701,7 @@ static struct wm_output *current_cursor_output(struct wm_server *server) {
 }
 
 static void focus_monitor_direction(struct wm_server *server, int dir) {
+	if (server->cursor_mode == CURSOR_MOVE && server->grabbed_toplevel) return;
 	struct wm_output *cur = current_cursor_output(server);
 	struct wm_output *target = find_adjacent_output(server, cur, dir);
 	if (!target) return;
