@@ -14250,8 +14250,19 @@ static void toggle_overview(struct wm_server *server) {
 				t->animating_pos = false;
 			}
 		}
-		layout_tiling(server, focused_wm_toplevel(server));
 		struct wm_output *out_it;
+		wl_list_for_each(out_it, &server->outputs, link) {
+			if (out_it->tiling_mode && (!ov_out || out_it == ov_out)) {
+				struct wm_toplevel *out_focus = find_last_focused_on_active_ws(server, out_it, NULL);
+				if (out_focus) {
+					layout_tiling(server, out_focus);
+				}
+				out_it->scroll_x = out_it->target_scroll_x;
+				out_it->scroll_vx = 0.0;
+				out_it->scroll_animating = false;
+			}
+		}
+		layout_tiling(server, focused_wm_toplevel(server));
 		wl_list_for_each(out_it, &server->outputs, link) {
 			if (out_it->tiling_mode) {
 				out_it->scroll_x = out_it->target_scroll_x;
@@ -14259,7 +14270,6 @@ static void toggle_overview(struct wm_server *server) {
 				out_it->scroll_animating = false;
 			}
 		}
-		layout_tiling(server, focused_wm_toplevel(server));
 		wl_list_for_each(t, &server->toplevels, link) {
 			if (ov_out && output_for_toplevel(t) != ov_out) continue;
 			if (t == grabbed || t->minimized || t->closing) continue;
@@ -23709,12 +23719,24 @@ static void focus_monitor_direction(struct wm_server *server, int dir) {
 		}
 	}
 	if (found) {
+		if (server->overview_mode && found->scene_tree && found->frame_w > 0 && found->frame_h > 0) {
+			wlr_cursor_warp(server->cursor, NULL,
+				found->scene_tree->node.x + found->frame_w / 2.0,
+				found->scene_tree->node.y + found->frame_h / 2.0);
+		}
 		focus_toplevel(found);
 	}
 	if (cur && cur->wlr_output) {
 		wlr_output_schedule_frame(cur->wlr_output);
 	}
+	struct wm_toplevel *prev_hover = server->last_hover_toplevel;
+	if (server->overview_mode && found) server->last_hover_toplevel = found;
 	process_cursor_motion(server, (uint32_t)monotonic_ms());
+	if (server->overview_mode && found) {
+		server->last_hover_toplevel = found;
+	} else {
+		(void)prev_hover;
+	}
 	wlr_seat_pointer_notify_frame(server->seat);
 	wl_display_flush_clients(server->wl_display);
 }
@@ -26544,6 +26566,10 @@ static void xdg_toplevel_map(struct wl_listener *listener, void *data) {
 	bool on_active_ws = (!toplevel->output || toplevel->workspace == toplevel->output->active_ws);
 	if (on_active_ws) {
 		if (keep_other_mon_focus) {
+			if (prev_focused && prev_focused != toplevel) {
+				wl_list_remove(&toplevel->link);
+				wl_list_insert(&prev_focused->link, &toplevel->link);
+			}
 			wlr_scene_node_set_enabled(&toplevel->scene_tree->node, !toplevel->hidden_by_show_desktop);
 			if (toplevel_is_tiled(toplevel) && !server->overview_mode) layout_tiling(server, NULL);
 			set_toplevel_deco_active(toplevel, false);
