@@ -4304,6 +4304,24 @@ static void render_control_center_ui(struct wm_server *server);
 static bool cc_update_scroll_from_y(struct wm_server *server, int which, int ly);
 static void render_power_menu_ui(struct wm_server *server);
 static void hide_power_menu(struct wm_server *server);
+static bool has_any_popup_open(struct wm_server *server) {
+	if (!server) return false;
+	return server->launcher_active ||
+	       server->switcher_active ||
+	       server->cal_active ||
+	       server->cc_active ||
+	       server->sys_active ||
+	       server->vol_active ||
+	       server->min_active ||
+	       server->pm_active ||
+	       server->pk_active ||
+	       server->wifi_pw_active ||
+	       server->tray_menu_active ||
+	       server->desktop_menu_active ||
+	       server->desktop_rename_active ||
+	       server->screenshot_mode ||
+	       server->color_picker_mode;
+}
 static void render_polkit_modal(struct wm_server *server);
 static void hide_polkit_modal(struct wm_server *server);
 static void finish_polkit_auth(struct wm_server *server, bool ok);
@@ -11914,6 +11932,7 @@ static void toggle_launcher(struct wm_server *server) {
 		hide_launcher(server);
 		return;
 	}
+	if (has_any_popup_open(server)) return;
 	rescan_desktop_apps_if_needed(server);
 	server->launcher_query[0] = '\0';
 	server->launcher_cursor_pos = 0;
@@ -18056,6 +18075,7 @@ static void toggle_power_menu(struct wm_server *server) {
 		hide_power_menu(server);
 		return;
 	}
+	if (has_any_popup_open(server)) return;
 	server->pm_sel = -1;
 	render_power_menu_ui(server);
 }
@@ -18953,10 +18973,7 @@ static void toggle_volume_panel(struct wm_server *server) {
 	if (server->vol_active) {
 		hide_volume_panel(server);
 	} else {
-		hide_calendar_panel(server);
-		hide_sys_panel(server);
-		hide_control_center(server);
-		hide_power_menu(server);
+		if (has_any_popup_open(server)) return;
 		server->vol_drag_row = -1;
 		render_volume_panel_ui(server);
 		poll_mixer_async(server);
@@ -19382,10 +19399,7 @@ static void toggle_calendar_panel(struct wm_server *server) {
 	if (server->cal_active) {
 		hide_calendar_panel(server);
 	} else {
-		hide_volume_panel(server);
-		hide_sys_panel(server);
-		hide_control_center(server);
-		hide_power_menu(server);
+		if (has_any_popup_open(server)) return;
 		time_t now = time(NULL);
 		struct tm tm_now;
 		localtime_r(&now, &tm_now);
@@ -19582,10 +19596,7 @@ static void toggle_sys_panel(struct wm_server *server) {
 	if (server->sys_active) {
 		hide_sys_panel(server);
 	} else {
-		hide_volume_panel(server);
-		hide_calendar_panel(server);
-		hide_control_center(server);
-		hide_power_menu(server);
+		if (has_any_popup_open(server)) return;
 		render_sys_panel_ui(server);
 		poll_sys_async(server);
 	}
@@ -19775,11 +19786,7 @@ static void toggle_minimized_menu(struct wm_server *server) {
 	if (server->min_active) {
 		hide_minimized_menu(server);
 	} else {
-		hide_sys_panel(server);
-		hide_volume_panel(server);
-		hide_calendar_panel(server);
-		hide_control_center(server);
-		hide_power_menu(server);
+		if (has_any_popup_open(server)) return;
 		server->min_sel = -1;
 		render_minimized_menu_ui(server);
 	}
@@ -20148,6 +20155,7 @@ static void toggle_control_center(struct wm_server *server) {
 		hide_control_center(server);
 		return;
 	}
+	if (has_any_popup_open(server)) return;
 	render_control_center_ui(server);
 	poll_cc_async(server);
 }
@@ -24215,6 +24223,7 @@ static bool execute_wm_action(struct wm_server *server, enum bind_action action,
 		return true;
 	case ACT_NEXT_WINDOW:
 	case ACT_PREV_WINDOW: {
+		if (!server->switcher_active && has_any_popup_open(server)) return true;
 		int total = 0;
 		struct wm_toplevel *wt;
 		wl_list_for_each(wt, &server->toplevels, link) {
@@ -25001,6 +25010,15 @@ static void keyboard_handle_key(struct wl_listener *listener, void *data) {
 		goto swallow_key;
 	}
 
+	if (server->switcher_active && event->state == WL_KEYBOARD_KEY_STATE_PRESSED) {
+		xkb_keysym_t sym = xkb_state_key_get_one_sym(keyboard->wlr_keyboard->xkb_state, keycode);
+		if (sym == XKB_KEY_Escape && (modifiers & WLR_MODIFIER_ALT)) {
+			hide_switcher(server);
+			wl_display_flush_clients(server->wl_display);
+			goto swallow_key;
+		}
+	}
+
 	if (event->state == WL_KEYBOARD_KEY_STATE_PRESSED) {
 		for (int i = 0; i < nsyms; i++) {
 			handled = handle_keybinding(server, modifiers, syms[i]);
@@ -25562,12 +25580,14 @@ static void output_frame(struct wl_listener *listener, void *data) {
 		wlr_scene_get_scene_output(server->scene, output->wlr_output);
 
 	bool fs_out = output_has_fullscreen(server, output);
-	if (server->overview_mode && !fs_out) {
+	/* DO NOT FUCKING TOUCH: must rescale windows across all outputs before commit or browser subsurfaces spill onto adjacent monitors */
+	if (server->overview_mode) {
 		struct wm_toplevel *t;
 		wl_list_for_each(t, &server->toplevels, link) {
-			if (t->minimized || t->closing || !t->scene_tree || !t->scene_tree->node.enabled) continue;
-			if (output_for_toplevel(t) != output) continue;
-			double sc = (t->ov_win_scale > 0.05) ? t->ov_win_scale : output->ov_scale;
+			if (t->minimized || t->closing) continue;
+			struct wm_output *tout = output_for_toplevel(t);
+			if (!tout) continue;
+			double sc = (t->ov_win_scale > 0.05) ? t->ov_win_scale : tout->ov_scale;
 			if (sc > 0.05) {
 				apply_overview_scale(t, sc);
 			}
