@@ -10937,7 +10937,16 @@ static void ensure_output_in_config(const char *out_name) {
 
 struct ov_scale_ctx {
 	struct wm_toplevel *toplevel;
+	struct wlr_surface *root_surf;
 	double scale;
+	struct wlr_box geo;
+	int fb_right;
+	int win_x;
+	int tile_cw;
+	int tile_ch;
+	bool has_fb;
+	bool is_tiled_ov;
+	bool resizing_this;
 };
 
 static void scale_buffer_iter(
@@ -10952,10 +10961,11 @@ static void scale_buffer_iter(
 	double sc = ctx->scale;
 	if (!buffer) return;
 	struct wlr_scene_surface *ss = wlr_scene_surface_try_from_buffer(buffer);
-	struct wm_toplevel *t = ctx->toplevel;
-	struct wlr_subsurface *sub = (ss && ss->surface) ? wlr_subsurface_try_from_wlr_surface(ss->surface) : NULL;
+	struct wlr_surface *surf = ss ? ss->surface : NULL;
+	struct wlr_subsurface *sub = surf ? wlr_subsurface_try_from_wlr_surface(surf) : NULL;
 	if (sc >= 0.99) {
-		if (sub && buffer->node.parent) {
+		if (sub && buffer->node.parent &&
+		    (buffer->node.parent->node.x != sub->current.x || buffer->node.parent->node.y != sub->current.y)) {
 			wlr_scene_node_set_position(&buffer->node.parent->node, sub->current.x, sub->current.y);
 		}
 		if (buffer->src_box.width > 0 || buffer->src_box.height > 0) {
@@ -10965,50 +10975,37 @@ static void scale_buffer_iter(
 			wlr_scene_buffer_set_dest_size(buffer, 0, 0);
 		}
 	} else {
-		struct wlr_box geo = (t && t->xdg_toplevel && t->xdg_toplevel->base) ? t->xdg_toplevel->base->geometry : (struct wlr_box){0};
-		struct wlr_box out_fb = {0};
-		bool has_fb = false;
-		if (t && t->server && t->scene_tree && !t->cross_output_anim && !t->animating_pos && !(t == t->server->grabbed_toplevel && t->server->cursor_mode == CURSOR_MOVE)) {
-			struct wm_output *tout = output_for_toplevel(t);
-			if (tout && tout->wlr_output) {
-				wlr_output_layout_get_box(t->server->output_layout, tout->wlr_output, &out_fb);
-				if (out_fb.width > 0 && out_fb.height > 0) has_fb = true;
-			}
-		}
-		if (ss && ss->surface && t && t->xdg_toplevel && t->xdg_toplevel->base &&
-		    ss->surface == t->xdg_toplevel->base->surface &&
-		    geo.width > 0 && geo.height > 0) {
-			int sw_s = ss->surface->current.width;
-			int sh_s = ss->surface->current.height;
-			int cw_use = geo.width > 0 ? geo.width : sw_s;
-			int ch_use = geo.height > 0 ? geo.height : sh_s;
-			if (sw_s > 0 && geo.x >= 0 && geo.x < sw_s && cw_use > sw_s - geo.x) cw_use = sw_s - geo.x;
-			if (sh_s > 0 && geo.y >= 0 && geo.y < sh_s && ch_use > sh_s - geo.y) ch_use = sh_s - geo.y;
+		const struct wlr_box *geo = &ctx->geo;
+		struct wlr_surface *root = ctx->root_surf;
+		bool has_fb = ctx->has_fb;
+		int fb_right = ctx->fb_right;
+		int win_x = ctx->win_x;
+		if (surf && surf == root && geo->width > 0 && geo->height > 0) {
+			int sw_s = surf->current.width;
+			int sh_s = surf->current.height;
+			int cw_use = geo->width > 0 ? geo->width : sw_s;
+			int ch_use = geo->height > 0 ? geo->height : sh_s;
+			if (sw_s > 0 && geo->x >= 0 && geo->x < sw_s && cw_use > sw_s - geo->x) cw_use = sw_s - geo->x;
+			if (sh_s > 0 && geo->y >= 0 && geo->y < sh_s && ch_use > sh_s - geo->y) ch_use = sh_s - geo->y;
 			if (cw_use < 1) cw_use = 1;
 			if (ch_use < 1) ch_use = 1;
-			if (t->server && t->server->overview_mode &&
-			    toplevel_is_tiled(t) && !t->is_fullscreen && !t->maximized) {
-				struct wm_output *tout = output_for_toplevel(t);
-				if (tout) {
-					int tile_cw = 0, tile_ch = 0;
-					get_tile_content_size(t, tout, &tile_cw, &tile_ch);
-					if (tile_cw > 0 && cw_use > tile_cw) cw_use = tile_cw;
-					if (tile_ch > 0 && ch_use > tile_ch) ch_use = tile_ch;
-				}
+			if (ctx->is_tiled_ov) {
+				if (ctx->tile_cw > 0 && cw_use > ctx->tile_cw) cw_use = ctx->tile_cw;
+				if (ctx->tile_ch > 0 && ch_use > ctx->tile_ch) ch_use = ctx->tile_ch;
 			}
 			int buf_w = buffer->buffer ? buffer->buffer->width : 0;
 			int buf_h = buffer->buffer ? buffer->buffer->height : 0;
 			struct wlr_fbox crop = {0};
 			bool has_crop = false;
-			if (geo.x <= 0 && geo.y <= 0 && cw_use >= sw_s && ch_use >= sh_s && !ss->surface->current.viewport.has_src) {
+			if (geo->x <= 0 && geo->y <= 0 && cw_use >= sw_s && ch_use >= sh_s && !surf->current.viewport.has_src) {
 				has_crop = false;
-			} else if (ss->surface->current.viewport.has_src && sw_s > 0 && sh_s > 0) {
-				struct wlr_fbox vsrc = ss->surface->current.viewport.src;
+			} else if (surf->current.viewport.has_src && sw_s > 0 && sh_s > 0) {
+				struct wlr_fbox vsrc = surf->current.viewport.src;
 				double vx_scale = vsrc.width / (double)sw_s;
 				double vy_scale = vsrc.height / (double)sh_s;
 				crop = (struct wlr_fbox){
-					.x = vsrc.x + (geo.x >= 0 ? (double)geo.x : 0.0) * vx_scale,
-					.y = vsrc.y + (geo.y >= 0 ? (double)geo.y : 0.0) * vy_scale,
+					.x = vsrc.x + (geo->x >= 0 ? (double)geo->x : 0.0) * vx_scale,
+					.y = vsrc.y + (geo->y >= 0 ? (double)geo->y : 0.0) * vy_scale,
 					.width = (double)cw_use * vx_scale,
 					.height = (double)ch_use * vy_scale
 				};
@@ -11016,8 +11013,8 @@ static void scale_buffer_iter(
 			} else if (sw_s > 0 && sh_s > 0 && buf_w > 0 && buf_h > 0) {
 				double sx_scale = (double)buf_w / (double)sw_s;
 				double sy_scale = (double)buf_h / (double)sh_s;
-				double cx = (geo.x >= 0 ? (double)geo.x : 0.0) * sx_scale;
-				double cy = (geo.y >= 0 ? (double)geo.y : 0.0) * sy_scale;
+				double cx = (geo->x >= 0 ? (double)geo->x : 0.0) * sx_scale;
+				double cy = (geo->y >= 0 ? (double)geo->y : 0.0) * sy_scale;
 				double cw_c = (double)cw_use * sx_scale;
 				double ch_c = (double)ch_use * sy_scale;
 				if (cx >= buf_w) cx = 0.0;
@@ -11033,8 +11030,8 @@ static void scale_buffer_iter(
 			int dh = (int)llround(ch_use * sc);
 			if (dw < 1) dw = 1;
 			if (dh < 1) dh = 1;
-			if (has_fb && t->scene_tree->node.x + dw > out_fb.x + out_fb.width) {
-				int max_dw = (out_fb.x + out_fb.width) - t->scene_tree->node.x;
+			if (has_fb && win_x + dw > fb_right) {
+				int max_dw = fb_right - win_x;
 				if (max_dw < 1) max_dw = 1;
 				if (max_dw < dw) {
 					double ratio = (double)max_dw / (double)dw;
@@ -11061,9 +11058,10 @@ static void scale_buffer_iter(
 			return;
 		}
 		int sub_nx = 0;
+		bool is_direct_child = (sub && root && sub->parent == root);
 		if (sub && buffer->node.parent) {
-			int ox = (t && t->xdg_toplevel && t->xdg_toplevel->base && sub->parent == t->xdg_toplevel->base->surface) ? geo.x : 0;
-			int oy = (t && t->xdg_toplevel && t->xdg_toplevel->base && sub->parent == t->xdg_toplevel->base->surface) ? geo.y : 0;
+			int ox = is_direct_child ? geo->x : 0;
+			int oy = is_direct_child ? geo->y : 0;
 			int nx = (int)llround((sub->current.x - ox) * sc);
 			int ny = (int)llround((sub->current.y - oy) * sc);
 			sub_nx = nx;
@@ -11072,30 +11070,24 @@ static void scale_buffer_iter(
 			}
 		}
 		double bw = 0.0, bh = 0.0;
-		if (ss) {
-			bw = ss->surface->current.width;
-			bh = ss->surface->current.height;
+		if (surf) {
+			bw = surf->current.width;
+			bh = surf->current.height;
 		} else if (buffer->buffer) {
 			bw = buffer->buffer->width;
 			bh = buffer->buffer->height;
 		}
 		if (bw > 0.0 && bh > 0.0) {
 			double vis_bw = bw, vis_bh = bh;
-			if (sub && t && t->server && t->server->overview_mode && toplevel_is_tiled(t) && !t->is_fullscreen && !t->maximized) {
-				struct wm_output *tout = output_for_toplevel(t);
-				if (tout) {
-					int tile_cw = 0, tile_ch = 0;
-					get_tile_content_size(t, tout, &tile_cw, &tile_ch);
-					bool resizing_this = (t == t->server->grabbed_toplevel && t->server->cursor_mode == CURSOR_RESIZE);
-					int ox = (t->xdg_toplevel && t->xdg_toplevel->base && sub->parent == t->xdg_toplevel->base->surface) ? geo.x : 0;
-					int oy = (t->xdg_toplevel && t->xdg_toplevel->base && sub->parent == t->xdg_toplevel->base->surface) ? geo.y : 0;
-					int rx = sub->current.x - ox;
-					int ry = sub->current.y - oy;
-					if (!resizing_this && tile_cw > 0 && rx + vis_bw > tile_cw) vis_bw = tile_cw - rx;
-					if (tile_ch > 0 && ry + vis_bh > tile_ch) vis_bh = tile_ch - ry;
-					if (vis_bw < 1.0) vis_bw = 1.0;
-					if (vis_bh < 1.0) vis_bh = 1.0;
-				}
+			if (sub && ctx->is_tiled_ov) {
+				int ox = is_direct_child ? geo->x : 0;
+				int oy = is_direct_child ? geo->y : 0;
+				int rx = sub->current.x - ox;
+				int ry = sub->current.y - oy;
+				if (!ctx->resizing_this && ctx->tile_cw > 0 && rx + vis_bw > ctx->tile_cw) vis_bw = ctx->tile_cw - rx;
+				if (ctx->tile_ch > 0 && ry + vis_bh > ctx->tile_ch) vis_bh = ctx->tile_ch - ry;
+				if (vis_bw < 1.0) vis_bw = 1.0;
+				if (vis_bh < 1.0) vis_bh = 1.0;
 			}
 			int dw = (int)llround(vis_bw * sc);
 			int dh = (int)llround(vis_bh * sc);
@@ -11103,8 +11095,8 @@ static void scale_buffer_iter(
 			if (dh < 1) dh = 1;
 			struct wlr_fbox scrop = {0};
 			bool has_scrop = false;
-			if (ss && ss->surface->current.viewport.has_src) {
-				struct wlr_fbox vsrc = ss->surface->current.viewport.src;
+			if (surf && surf->current.viewport.has_src) {
+				struct wlr_fbox vsrc = surf->current.viewport.src;
 				scrop = (struct wlr_fbox){
 					.x = vsrc.x,
 					.y = vsrc.y,
@@ -11118,10 +11110,8 @@ static void scale_buffer_iter(
 				scrop = (struct wlr_fbox){ .x = 0.0, .y = 0.0, .width = vis_bw * sx_s, .height = vis_bh * sy_s };
 				has_scrop = true;
 			}
-			if (has_fb && sub && t && t->xdg_toplevel && t->xdg_toplevel->base &&
-			    sub->parent == t->xdg_toplevel->base->surface &&
-			    t->scene_tree->node.x + sub_nx + dw > out_fb.x + out_fb.width) {
-				int max_dw = (out_fb.x + out_fb.width) - (t->scene_tree->node.x + sub_nx);
+			if (has_fb && is_direct_child && win_x + sub_nx + dw > fb_right) {
+				int max_dw = fb_right - (win_x + sub_nx);
 				if (max_dw < 1) max_dw = 1;
 				if (max_dw < dw) {
 					double ratio = (double)max_dw / (double)dw;
@@ -11150,7 +11140,34 @@ static void scale_buffer_iter(
 }
 
 static void apply_overview_scale(struct wm_toplevel *t, double scale) {
+	if (!t || !t->content_tree) return;
 	struct ov_scale_ctx ctx = { .toplevel = t, .scale = scale };
+	if (scale < 0.99) {
+		if (t->xdg_toplevel && t->xdg_toplevel->base) {
+			ctx.geo = t->xdg_toplevel->base->geometry;
+			ctx.root_surf = t->xdg_toplevel->base->surface;
+		}
+		if (t->scene_tree) ctx.win_x = t->scene_tree->node.x;
+		if (t->server && t->scene_tree) {
+			struct wm_output *tout = NULL;
+			bool need_out = (t->server->overview_mode && toplevel_is_tiled(t) && !t->is_fullscreen && !t->maximized);
+			bool need_fb = (!t->cross_output_anim && !t->animating_pos && !(t == t->server->grabbed_toplevel && t->server->cursor_mode == CURSOR_MOVE));
+			if (need_out || need_fb) tout = output_for_toplevel(t);
+			if (need_fb && tout && tout->wlr_output) {
+				struct wlr_box out_fb = {0};
+				wlr_output_layout_get_box(t->server->output_layout, tout->wlr_output, &out_fb);
+				if (out_fb.width > 0 && out_fb.height > 0) {
+					ctx.has_fb = true;
+					ctx.fb_right = out_fb.x + out_fb.width;
+				}
+			}
+			if (need_out && tout) {
+				ctx.is_tiled_ov = true;
+				ctx.resizing_this = (t == t->server->grabbed_toplevel && t->server->cursor_mode == CURSOR_RESIZE);
+				get_tile_content_size(t, tout, &ctx.tile_cw, &ctx.tile_ch);
+			}
+		}
+	}
 	wlr_scene_node_for_each_buffer(&t->content_tree->node, scale_buffer_iter, &ctx);
 }
 
@@ -11179,11 +11196,10 @@ static void apply_toplevel_opacity(struct wm_toplevel *t) {
 		? (t->server->overview_mode ? t->server->cfg.accent_color : t->server->cfg.border_color)
 		: t->server->cfg.inactive_border_color;
 	float bcol[4] = { base_bcol[0], base_bcol[1], base_bcol[2], base_bcol[3] * a };
-	float bp[4] = { bcol[0] * bcol[3], bcol[1] * bcol[3], bcol[2] * bcol[3], bcol[3] };
-	if (t->border_top) wlr_scene_rect_set_color(t->border_top, bp);
-	if (t->border_bottom) wlr_scene_rect_set_color(t->border_bottom, bp);
-	if (t->border_left) wlr_scene_rect_set_color(t->border_left, bp);
-	if (t->border_right) wlr_scene_rect_set_color(t->border_right, bp);
+	set_rect_color_premul(t->border_top, bcol);
+	set_rect_color_premul(t->border_bottom, bcol);
+	set_rect_color_premul(t->border_left, bcol);
+	set_rect_color_premul(t->border_right, bcol);
 	for (int i = 0; i < 4; i++) {
 		if (t->border_corners[i] && fabsf(t->border_corners[i]->opacity - a) > 0.002f) {
 			wlr_scene_buffer_set_opacity(t->border_corners[i], a);
@@ -12270,8 +12286,12 @@ static struct wlr_buffer *make_corner_arc_buf(int r, int bpx, const float col[4]
 }
 
 static void set_rect_color_premul(struct wlr_scene_rect *rect, const float col[4]) {
+	if (!rect) return;
 	float p[4] = { col[0] * col[3], col[1] * col[3], col[2] * col[3], col[3] };
-	wlr_scene_rect_set_color(rect, p);
+	if (fabsf(rect->color[0] - p[0]) > 1e-4f || fabsf(rect->color[1] - p[1]) > 1e-4f ||
+	    fabsf(rect->color[2] - p[2]) > 1e-4f || fabsf(rect->color[3] - p[3]) > 1e-4f) {
+		wlr_scene_rect_set_color(rect, p);
+	}
 }
 
 static void ensure_corner_arc_buffers(struct wm_server *server, int r, int bpx) {
@@ -25542,13 +25562,12 @@ static void output_frame(struct wl_listener *listener, void *data) {
 		wlr_scene_get_scene_output(server->scene, output->wlr_output);
 
 	bool fs_out = output_has_fullscreen(server, output);
-	if (server->overview_mode) {
+	if (server->overview_mode && !fs_out) {
 		struct wm_toplevel *t;
 		wl_list_for_each(t, &server->toplevels, link) {
-			if (t->minimized || t->closing) continue;
-			struct wm_output *tout = output_for_toplevel(t);
-			if (!tout || output_has_fullscreen(server, tout)) continue;
-			double sc = (t->ov_win_scale > 0.05) ? t->ov_win_scale : tout->ov_scale;
+			if (t->minimized || t->closing || !t->scene_tree || !t->scene_tree->node.enabled) continue;
+			if (output_for_toplevel(t) != output) continue;
+			double sc = (t->ov_win_scale > 0.05) ? t->ov_win_scale : output->ov_scale;
 			if (sc > 0.05) {
 				apply_overview_scale(t, sc);
 			}
@@ -25593,7 +25612,7 @@ static void output_frame(struct wl_listener *listener, void *data) {
 			output->last_fs_off_frame = now;
 		}
 	}
-	if (send_occluded) {
+	if (send_occluded && (fs_out || !server->overview_mode)) {
 		struct wm_toplevel *ot;
 		wl_list_for_each(ot, &server->toplevels, link) {
 			bool ot_hidden = (!ot->scene_tree || !ot->scene_tree->node.enabled);
