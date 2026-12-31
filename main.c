@@ -13980,12 +13980,12 @@ static void layout_overview(struct wm_server *server) {
 				wlr_scene_rect_set_size(t->border_left, bth, sh > 0 ? sh : 1);
 				wlr_scene_node_set_position(&t->border_right->node, sw > bth ? sw - bth : 0, 0);
 				wlr_scene_rect_set_size(t->border_right, bth, sh > 0 ? sh : 1);
+				wlr_scene_node_set_position(&t->content_tree->node, -sn_x, -sn_y);
 				for (int i = 0; i < 4; i++) wlr_scene_node_set_enabled(&t->border_corners[i]->node, false);
 				wlr_scene_node_set_enabled(&t->titlebar_bg->node, false);
 				wlr_scene_node_set_enabled(&t->btn_min_bar->node, false);
 				for (int i = 0; i < 4; i++) wlr_scene_node_set_enabled(&t->btn_max_edges[i]->node, false);
 				for (int i = 0; i < 10; i++) wlr_scene_node_set_enabled(&t->btn_close_dots[i]->node, false);
-				wlr_scene_node_set_position(&t->content_tree->node, -sn_x, -sn_y);
 				t->frame_w = sw;
 				t->frame_h = sh;
 
@@ -14027,6 +14027,17 @@ static void layout_overview(struct wm_server *server) {
 				float wp[4] = {wc[0]*wc[3], wc[1]*wc[3], wc[2]*wc[3], wc[3]};
 				wlr_scene_rect_set_color(cur_wm_out->ov_ws_bg_rects[wi], wp);
 			}
+		}
+	}
+	struct wm_toplevel *ht;
+	wl_list_for_each(ht, &server->toplevels, link) {
+		if (!ht->scene_tree) continue;
+		if (ht == server->grabbed_toplevel && server->cursor_mode == CURSOR_MOVE) continue;
+		struct wm_output *hout = output_for_toplevel(ht);
+		if (!hout || ht->workspace < 0 || ht->workspace >= hout->ov_ws_count ||
+		    ht->minimized || ht->closing || ht->hiding_after_anim ||
+		    server->show_desktop_active || ht->hidden_by_show_desktop) {
+			wlr_scene_node_set_enabled(&ht->scene_tree->node, false);
 		}
 	}
 	if (server->grabbed_toplevel && server->cursor_mode == CURSOR_MOVE) {
@@ -14171,6 +14182,7 @@ static void toggle_overview(struct wm_server *server) {
 			update_toplevel_decorations(t);
 			struct wm_output *out = output_for_toplevel(t);
 			bool vis = (!t->minimized && !t->closing && !t->hidden_by_show_desktop && !server->show_desktop_active && out && t->workspace == out->active_ws);
+			if (vis) { t->hiding_after_anim = false; t->ws_y_anim = false; }
 			wlr_scene_node_set_enabled(&t->content_tree->node, true);
 			wlr_scene_node_set_enabled(&t->scene_tree->node, vis);
 			t->anim_alpha = 1.0;
@@ -14288,6 +14300,10 @@ static void toggle_overview(struct wm_server *server) {
 	server->ov_output = NULL;
 	struct wm_toplevel *t;
 	wl_list_for_each(t, &server->toplevels, link) {
+		if (!t->minimized && !t->closing) {
+			t->hiding_after_anim = false;
+			t->ws_y_anim = false;
+		}
 		if (!toplevel_is_tiled(t)) {
 			struct wm_output *out = output_for_toplevel(t);
 			bool is_active_vis = (out && t->workspace == out->active_ws && !t->hiding_after_anim && !t->minimized);
@@ -25526,12 +25542,13 @@ static void output_frame(struct wl_listener *listener, void *data) {
 		wlr_scene_get_scene_output(server->scene, output->wlr_output);
 
 	bool fs_out = output_has_fullscreen(server, output);
-	if (server->overview_mode && !fs_out) {
+	if (server->overview_mode) {
 		struct wm_toplevel *t;
 		wl_list_for_each(t, &server->toplevels, link) {
-			if (t->minimized || t->closing || !t->scene_tree || !t->scene_tree->node.enabled) continue;
-			if (output_for_toplevel(t) != output) continue;
-			double sc = (t->ov_win_scale > 0.05) ? t->ov_win_scale : output->ov_scale;
+			if (t->minimized || t->closing) continue;
+			struct wm_output *tout = output_for_toplevel(t);
+			if (!tout || output_has_fullscreen(server, tout)) continue;
+			double sc = (t->ov_win_scale > 0.05) ? t->ov_win_scale : tout->ov_scale;
 			if (sc > 0.05) {
 				apply_overview_scale(t, sc);
 			}
