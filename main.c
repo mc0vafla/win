@@ -1502,6 +1502,16 @@ static struct wlr_buffer *load_png_from_fp_max(FILE *fp, int max_w, int max_h) {
 		free(sx_lut);
 		free(row_buf);
 		png_destroy_read_struct(&png, &info, NULL);
+	} else if (out_w == width && out_h == height && interlace == PNG_INTERLACE_NONE) {
+		for (int y = 0; y < height; y++) {
+			uint8_t *drow = out_rgba + (size_t)y * out_stride;
+			png_read_row(png, drow, NULL);
+			for (int x = 0; x < out_w; x++) {
+				uint8_t *p = drow + (size_t)x * 4;
+				wm_premul_bgra_write(p, p[0], p[1], p[2], p[3]);
+			}
+		}
+		png_destroy_read_struct(&png, &info, NULL);
 	} else if (out_w == width && out_h == height) {
 		png_bytep *rows = malloc(sizeof(png_bytep) * (size_t)height);
 		if (!rows) {
@@ -2069,8 +2079,10 @@ static void desktop_md5_hex(const char *msg, char out_hex[33]) {
 	};
 	size_t mlen = strlen(msg);
 	size_t new_len = (((mlen + 8) / 64) + 1) * 64;
-	uint8_t *buf = calloc(1, new_len);
+	uint8_t stack_buf[256];
+	uint8_t *buf = (new_len <= sizeof(stack_buf)) ? stack_buf : calloc(1, new_len);
 	if (!buf) { out_hex[0] = '\0'; return; }
+	if (buf == stack_buf) memset(stack_buf, 0, new_len);
 	memcpy(buf, msg, mlen);
 	buf[mlen] = 0x80;
 	uint64_t bits = (uint64_t)mlen * 8;
@@ -2094,7 +2106,7 @@ static void desktop_md5_hex(const char *msg, char out_hex[33]) {
 		}
 		h0 += a; h1 += b; h2 += c; h3 += d;
 	}
-	free(buf);
+	if (buf != stack_buf) free(buf);
 	uint8_t digest[16];
 	memcpy(digest, &h0, 4); memcpy(digest + 4, &h1, 4);
 	memcpy(digest + 8, &h2, 4); memcpy(digest + 12, &h3, 4);
@@ -4625,25 +4637,27 @@ static bool step_spring(
 	const struct wm_anim_spec *spec,
 	double dt
 ) {
+	double v = *val;
+	double cur_vel = *vel;
 	double k = spec->stiffness > 0 ? spec->stiffness : 420.0;
 	double zeta = spec->damping_ratio > 0 ? spec->damping_ratio : 0.88;
 	double c = 2.0 * zeta * sqrt(k);
-
-	double sub_dt = dt / 4.0;
+	double sub_dt = dt * 0.25;
 	for (int s = 0; s < 4; s++) {
-		double disp = *val - target;
-		double acc = -k * disp - c * (*vel);
-		*vel += acc * sub_dt;
-		*val += (*vel) * sub_dt;
+		double acc = -k * (v - target) - c * cur_vel;
+		cur_vel += acc * sub_dt;
+		v += cur_vel * sub_dt;
 	}
 
 	double eps = (spec->epsilon > 0.0 && spec->epsilon <= 0.01) ? spec->epsilon : 0.01;
 	double thr = (fabs(target) <= 1.5) ? eps : 0.35;
-	if (fabs(*val - target) < thr && fabs(*vel) < (thr * 4.0)) {
+	if (fabs(v - target) < thr && fabs(cur_vel) < (thr * 4.0)) {
 		*val = target;
 		*vel = 0.0;
 		return false;
 	}
+	*val = v;
+	*vel = cur_vel;
 	return true;
 }
 
@@ -5361,32 +5375,26 @@ static void bar_fill_rect(uint32_t *px, int bw, int bh, int rx, int ry, int rw, 
 	}
 }
 
-static void ui_blend_px(uint32_t *px, int bw, int bh, int x, int y, uint32_t src_argb, double cov) {
-	if (x < 0 || y < 0 || x >= bw || y >= bh || cov <= 0.001) return;
-	if (cov > 1.0) cov = 1.0;
-	double sa = (((src_argb >> 24) & 0xFFu) / 255.0) * cov;
-	if (sa <= 0.001) return;
-	double sr = (((src_argb >> 16) & 0xFFu) / 255.0) * sa;
-	double sg = (((src_argb >> 8) & 0xFFu) / 255.0) * sa;
-	double sb = ((src_argb & 0xFFu) / 255.0) * sa;
-	uint32_t dst = px[y * bw + x];
-	double da = ((dst >> 24) & 0xFFu) / 255.0;
-	double dr = ((dst >> 16) & 0xFFu) / 255.0;
-	double dg = ((dst >> 8) & 0xFFu) / 255.0;
-	double db = (dst & 0xFFu) / 255.0;
-	double inv = 1.0 - sa;
-	double oa = sa + da * inv;
-	double or_c = sr + dr * inv;
-	double og_c = sg + dg * inv;
-	double ob_c = sb + db * inv;
-	if (oa > 1.0) oa = 1.0;
+static inline void ui_blend_px_sa(uint32_t *slot, uint32_t src_argb, uint32_t sa) {
+	if (sa == 0u) return;
+	uint32_t sr = wm_div255(((src_argb >> 16) & 0xFFu) * sa);
+	uint32_t sg = wm_div255(((src_argb >> 8) & 0xFFu) * sa);
+	uint32_t sb = wm_div255((src_argb & 0xFFu) * sa);
+	if (sa == 255u) {
+		*slot = 0xFF000000u | (sr << 16) | (sg << 8) | sb;
+		return;
+	}
+	uint32_t dst = *slot;
+	uint32_t inv = 255u - sa;
+	uint32_t oa = sa + wm_div255(((dst >> 24) & 0xFFu) * inv);
+	uint32_t or_c = sr + wm_div255(((dst >> 16) & 0xFFu) * inv);
+	uint32_t og_c = sg + wm_div255(((dst >> 8) & 0xFFu) * inv);
+	uint32_t ob_c = sb + wm_div255((dst & 0xFFu) * inv);
+	if (oa > 255u) oa = 255u;
 	if (or_c > oa) or_c = oa;
 	if (og_c > oa) og_c = oa;
 	if (ob_c > oa) ob_c = oa;
-	px[y * bw + x] = ((uint32_t)llround(oa * 255.0) << 24) |
-		((uint32_t)llround(or_c * 255.0) << 16) |
-		((uint32_t)llround(og_c * 255.0) << 8) |
-		(uint32_t)llround(ob_c * 255.0);
+	*slot = (oa << 24) | (or_c << 16) | (og_c << 8) | ob_c;
 }
 
 static void ui_fill_rounded_rect(uint32_t *px, int bw, int bh, int rx, int ry, int rw, int rh, int rad, uint32_t col) {
@@ -5398,27 +5406,52 @@ static void ui_fill_rounded_rect(uint32_t *px, int bw, int bh, int rx, int ry, i
 	int y0 = ry < 0 ? 0 : ry;
 	int x1 = rx + rw > bw ? bw : rx + rw;
 	int y1 = ry + rh > bh ? bh : ry + rh;
+	uint32_t base_a = (col >> 24) & 0xFFu;
+	if (base_a == 0u || x0 >= x1 || y0 >= y1) return;
+	uint32_t solid_sr = wm_div255(((col >> 16) & 0xFFu) * base_a);
+	uint32_t solid_sg = wm_div255(((col >> 8) & 0xFFu) * base_a);
+	uint32_t solid_sb = wm_div255((col & 0xFFu) * base_a);
+	uint32_t solid_px = (base_a << 24) | (solid_sr << 16) | (solid_sg << 8) | solid_sb;
+	double r_in = (double)rad - 0.5;
+	double r_out = (double)rad + 0.5;
+	double r_in2 = r_in > 0.0 ? r_in * r_in : 0.0;
+	double r_out2 = r_out * r_out;
 	for (int y = y0; y < y1; y++) {
 		int ly = y - ry;
+		uint32_t *row = px + (size_t)y * (size_t)bw;
 		if (rad > 0 && ly >= rad && ly < rh - rad) {
-			for (int x = x0; x < x1; x++) ui_blend_px(px, bw, bh, x, y, col, 1.0);
+			if (base_a == 255u) {
+				for (int x = x0; x < x1; x++) row[x] = solid_px;
+			} else {
+				for (int x = x0; x < x1; x++) ui_blend_px_sa(&row[x], col, base_a);
+			}
 			continue;
 		}
+		double dy = 0.0;
+		if (ly < rad) dy = (rad - 0.5) - ly;
+		else if (ly >= rh - rad) dy = ly - (rh - rad - 0.5);
 		for (int x = x0; x < x1; x++) {
 			int lx = x - rx;
-			double dx = 0.0, dy = 0.0;
+			double dx = 0.0;
 			if (lx < rad) dx = (rad - 0.5) - lx;
 			else if (lx >= rw - rad) dx = lx - (rw - rad - 0.5);
-			if (ly < rad) dy = (rad - 0.5) - ly;
-			else if (ly >= rh - rad) dy = ly - (rh - rad - 0.5);
-			double cov = 1.0;
 			if (dx > 0.0 && dy > 0.0) {
-				double dist = sqrt(dx * dx + dy * dy);
-				cov = (double)rad - dist + 0.5;
-				if (cov < 0.0) cov = 0.0;
-				if (cov > 1.0) cov = 1.0;
+				double d2 = dx * dx + dy * dy;
+				if (d2 >= r_out2) continue;
+				if (d2 <= r_in2) {
+					if (base_a == 255u) row[x] = solid_px;
+					else ui_blend_px_sa(&row[x], col, base_a);
+					continue;
+				}
+				double cov = (double)rad - sqrt(d2) + 0.5;
+				if (cov > 0.001) {
+					if (cov > 1.0) cov = 1.0;
+					ui_blend_px_sa(&row[x], col, (uint32_t)((double)base_a * cov + 0.5));
+				}
+			} else {
+				if (base_a == 255u) row[x] = solid_px;
+				else ui_blend_px_sa(&row[x], col, base_a);
 			}
-			if (cov > 0.001) ui_blend_px(px, bw, bh, x, y, col, cov);
 		}
 	}
 }
@@ -5432,36 +5465,60 @@ static void ui_stroke_rounded_rect(uint32_t *px, int bw, int bh, int rx, int ry,
 	int y0 = ry < 0 ? 0 : ry;
 	int x1 = rx + rw > bw ? bw : rx + rw;
 	int y1 = ry + rh > bh ? bh : ry + rh;
+	uint32_t base_a = (col >> 24) & 0xFFu;
+	if (base_a == 0u || x0 >= x1 || y0 >= y1) return;
 	for (int y = y0; y < y1; y++) {
 		int ly = y - ry;
+		uint32_t *row = px + (size_t)y * (size_t)bw;
+		if (rad > 0 && ly >= rad && ly < rh - rad) {
+			if (rx >= 0 && rx < bw) ui_blend_px_sa(&row[rx], col, base_a);
+			int rxe = rx + rw - 1;
+			if (rxe >= 0 && rxe < bw) ui_blend_px_sa(&row[rxe], col, base_a);
+			continue;
+		}
+		if (rad == 0 && ly > 0 && ly < rh - 1) {
+			if (rx >= 0 && rx < bw) ui_blend_px_sa(&row[rx], col, base_a);
+			int rxe = rx + rw - 1;
+			if (rxe >= 0 && rxe < bw) ui_blend_px_sa(&row[rxe], col, base_a);
+			continue;
+		}
+		double dy = 0.0;
+		if (ly < rad) dy = (rad - 0.5) - ly;
+		else if (ly >= rh - rad) dy = ly - (rh - rad - 0.5);
 		for (int x = x0; x < x1; x++) {
 			int lx = x - rx;
-			double dx = 0.0, dy = 0.0;
+			double dx = 0.0;
 			if (lx < rad) dx = (rad - 0.5) - lx;
 			else if (lx >= rw - rad) dx = lx - (rw - rad - 0.5);
-			if (ly < rad) dy = (rad - 0.5) - ly;
-			else if (ly >= rh - rad) dy = ly - (rh - rad - 0.5);
-			double cov = 0.0;
 			if (dx > 0.0 && dy > 0.0) {
 				double dist = sqrt(dx * dx + dy * dy);
 				double outer = (double)rad - dist + 0.5;
+				if (outer <= 0.001) continue;
 				double inner = dist - (double)(rad - 1) + 0.5;
-				if (outer < 0.0) outer = 0.0;
+				if (inner <= 0.001) continue;
 				if (outer > 1.0) outer = 1.0;
-				if (inner < 0.0) inner = 0.0;
 				if (inner > 1.0) inner = 1.0;
-				cov = outer < inner ? outer : inner;
+				double cov = outer < inner ? outer : inner;
+				ui_blend_px_sa(&row[x], col, (uint32_t)((double)base_a * cov + 0.5));
 			} else if (lx == 0 || lx == rw - 1 || ly == 0 || ly == rh - 1) {
-				cov = 1.0;
+				ui_blend_px_sa(&row[x], col, base_a);
 			}
-			if (cov > 0.001) ui_blend_px(px, bw, bh, x, y, col, cov);
 		}
 	}
 }
 
 static void ui_blend_hline(uint32_t *px, int bw, int bh, int x, int y, int len, uint32_t col) {
 	if (y < 0 || y >= bh || len <= 0) return;
-	for (int i = 0; i < len; i++) ui_blend_px(px, bw, bh, x + i, y, col, 1.0);
+	int x0 = x < 0 ? 0 : x;
+	int x1 = x + len > bw ? bw : x + len;
+	uint32_t sa = (col >> 24) & 0xFFu;
+	if (sa == 0u || x0 >= x1) return;
+	uint32_t *row = px + (size_t)y * (size_t)bw;
+	if (sa == 255u) {
+		for (int i = x0; i < x1; i++) row[i] = col;
+	} else {
+		for (int i = x0; i < x1; i++) ui_blend_px_sa(&row[i], col, sa);
+	}
 }
 
 static void draw_rounded_panel_bg(uint32_t *px, int w, int h, const float *canvas_col, const float *accent_col, int rad);
@@ -5520,10 +5577,10 @@ static struct wlr_buffer *render_bar_buffer(struct wm_server *server, struct wm_
 				double gf = bg[1] * bg[3] * bg_cov + bdr[1] * bdr[3] * bdr_cov;
 				double bf = bg[2] * bg[3] * bg_cov + bdr[2] * bdr[3] * bdr_cov;
 				double af = bg[3] * bg_cov + bdr[3] * bdr_cov;
-				uint8_t A = (uint8_t)llround(fmin(1.0, af) * 255.0);
-				uint8_t R = (uint8_t)llround(fmin(1.0, rf) * 255.0);
-				uint8_t G = (uint8_t)llround(fmin(1.0, gf) * 255.0);
-				uint8_t B = (uint8_t)llround(fmin(1.0, bf) * 255.0);
+				uint8_t A = (uint8_t)((af > 1.0 ? 1.0 : af) * 255.0 + 0.5);
+				uint8_t R = (uint8_t)((rf > 1.0 ? 1.0 : rf) * 255.0 + 0.5);
+				uint8_t G = (uint8_t)((gf > 1.0 ? 1.0 : gf) * 255.0 + 0.5);
+				uint8_t B = (uint8_t)((bf > 1.0 ? 1.0 : bf) * 255.0 + 0.5);
 				row[x] = ((uint32_t)A << 24) | ((uint32_t)R << 16) | ((uint32_t)G << 8) | B;
 			}
 		}
@@ -5534,10 +5591,17 @@ static struct wlr_buffer *render_bar_buffer(struct wm_server *server, struct wm_
 		FILE *mf = fopen("/proc/meminfo", "r");
 		if (mf) {
 			long mem_total = 0, mem_avail = 0;
+			bool got_total = false, got_avail = false;
 			char line[128];
 			while (fgets(line, sizeof(line), mf)) {
-				if (sscanf(line, "MemTotal: %ld kB", &mem_total) == 1) continue;
-				if (sscanf(line, "MemAvailable: %ld kB", &mem_avail) == 1) continue;
+				if (!got_total && strncmp(line, "MemTotal:", 9) == 0) {
+					mem_total = strtol(line + 9, NULL, 10);
+					got_total = true;
+				} else if (!got_avail && strncmp(line, "MemAvailable:", 13) == 0) {
+					mem_avail = strtol(line + 13, NULL, 10);
+					got_avail = true;
+				}
+				if (got_total && got_avail) break;
 			}
 			fclose(mf);
 			if (mem_total > 0) server->cached_ram_gib = (double)(mem_total - mem_avail) / (1024.0 * 1024.0);
@@ -7778,41 +7842,66 @@ static struct wlr_buffer *render_rounded_box_buf(
 	if (r > w / 2) r = w / 2;
 	if (r > h / 2) r = h / 2;
 
+	double bg_r = bg[0] * bg[3], bg_g = bg[1] * bg[3], bg_b = bg[2] * bg[3];
+	double bdr_r = bdr[0] * bdr[3], bdr_g = bdr[1] * bdr[3], bdr_b = bdr[2] * bdr[3];
+	uint32_t bg_u32 = ((uint32_t)((bg[3] > 1.0f ? 1.0 : bg[3]) * 255.0 + 0.5) << 24) |
+		((uint32_t)((bg_r > 1.0 ? 1.0 : bg_r) * 255.0 + 0.5) << 16) |
+		((uint32_t)((bg_g > 1.0 ? 1.0 : bg_g) * 255.0 + 0.5) << 8) |
+		(uint32_t)((bg_b > 1.0 ? 1.0 : bg_b) * 255.0 + 0.5);
+	uint32_t bdr_u32 = ((uint32_t)((bdr[3] > 1.0f ? 1.0 : bdr[3]) * 255.0 + 0.5) << 24) |
+		((uint32_t)((bdr_r > 1.0 ? 1.0 : bdr_r) * 255.0 + 0.5) << 16) |
+		((uint32_t)((bdr_g > 1.0 ? 1.0 : bdr_g) * 255.0 + 0.5) << 8) |
+		(uint32_t)((bdr_b > 1.0 ? 1.0 : bdr_b) * 255.0 + 0.5);
+	double r_out2 = ((double)r + 0.5) * ((double)r + 0.5);
+	double r_in_fill = (double)(r - bpx) - 0.5;
+	double r_in_fill2 = r_in_fill > 0.0 ? r_in_fill * r_in_fill : 0.0;
 	for (int y = 0; y < h; y++) {
+		uint32_t *row = px + (size_t)y * (size_t)w;
+		if (y >= r && y < h - r) {
+			bool y_bdr = (y < bpx || y >= h - bpx);
+			if (y_bdr) {
+				for (int x = 0; x < w; x++) row[x] = bdr_u32;
+			} else {
+				int bl = bpx < w ? bpx : w;
+				int br = w - bpx > bl ? w - bpx : bl;
+				for (int x = 0; x < bl; x++) row[x] = bdr_u32;
+				for (int x = bl; x < br; x++) row[x] = bg_u32;
+				for (int x = br; x < w; x++) row[x] = bdr_u32;
+			}
+			continue;
+		}
+		double dy = 0.0;
+		if (y < r) dy = (r - 0.5) - y;
+		else if (y >= h - r) dy = y - (h - r - 0.5);
 		for (int x = 0; x < w; x++) {
-			double dx = 0.0, dy = 0.0;
+			double dx = 0.0;
 			if (x < r) dx = (r - 0.5) - x;
 			else if (x >= w - r) dx = x - (w - r - 0.5);
-			if (y < r) dy = (r - 0.5) - y;
-			else if (y >= h - r) dy = y - (h - r - 0.5);
-
-			double outer_cov = 1.0;
-			double bdr_cov = 0.0;
 			if (dx > 0.0 && dy > 0.0) {
-				double dist = sqrt(dx * dx + dy * dy);
-				outer_cov = (double)r - dist + 0.5;
-				if (outer_cov < 0.0) outer_cov = 0.0;
+				double d2 = dx * dx + dy * dy;
+				if (d2 >= r_out2) continue;
+				if (d2 <= r_in_fill2) { row[x] = bg_u32; continue; }
+				double dist = sqrt(d2);
+				double outer_cov = (double)r - dist + 0.5;
+				if (outer_cov <= 0.001) continue;
 				if (outer_cov > 1.0) outer_cov = 1.0;
 				double inner_cov = dist - (double)(r - bpx) + 0.5;
 				if (inner_cov < 0.0) inner_cov = 0.0;
 				if (inner_cov > 1.0) inner_cov = 1.0;
-				bdr_cov = outer_cov < inner_cov ? outer_cov : inner_cov;
-			} else {
-				if (x < bpx || x >= w - bpx || y < bpx || y >= h - bpx) bdr_cov = 1.0;
-			}
-
-			if (outer_cov > 0.001) {
+				double bdr_cov = outer_cov < inner_cov ? outer_cov : inner_cov;
 				double bg_cov = outer_cov - bdr_cov;
 				if (bg_cov < 0.0) bg_cov = 0.0;
-				double r_f = bg[0] * bg[3] * bg_cov + bdr[0] * bdr[3] * bdr_cov;
-				double g_f = bg[1] * bg[3] * bg_cov + bdr[1] * bdr[3] * bdr_cov;
-				double b_f = bg[2] * bg[3] * bg_cov + bdr[2] * bdr[3] * bdr_cov;
+				double r_f = bg_r * bg_cov + bdr_r * bdr_cov;
+				double g_f = bg_g * bg_cov + bdr_g * bdr_cov;
+				double b_f = bg_b * bg_cov + bdr_b * bdr_cov;
 				double a_f = bg[3] * bg_cov + bdr[3] * bdr_cov;
-				uint8_t A = (uint8_t)llround(fmin(1.0, a_f) * 255.0);
-				uint8_t R = (uint8_t)llround(fmin(1.0, r_f) * 255.0);
-				uint8_t G = (uint8_t)llround(fmin(1.0, g_f) * 255.0);
-				uint8_t B = (uint8_t)llround(fmin(1.0, b_f) * 255.0);
-				px[y * w + x] = ((uint32_t)A << 24) | ((uint32_t)R << 16) | ((uint32_t)G << 8) | B;
+				uint8_t A = (uint8_t)((a_f > 1.0 ? 1.0 : a_f) * 255.0 + 0.5);
+				uint8_t R = (uint8_t)((r_f > 1.0 ? 1.0 : r_f) * 255.0 + 0.5);
+				uint8_t G = (uint8_t)((g_f > 1.0 ? 1.0 : g_f) * 255.0 + 0.5);
+				uint8_t B = (uint8_t)((b_f > 1.0 ? 1.0 : b_f) * 255.0 + 0.5);
+				row[x] = ((uint32_t)A << 24) | ((uint32_t)R << 16) | ((uint32_t)G << 8) | B;
+			} else {
+				row[x] = (x < bpx || x >= w - bpx || y < bpx || y >= h - bpx) ? bdr_u32 : bg_u32;
 			}
 		}
 	}
@@ -9204,6 +9293,18 @@ static bool desktop_snap_to_free_grid(struct wm_server *server, struct wm_output
                                       int cw, int ch, int *x, int *y,
                                       const int *extra_xs, const int *extra_ys, int extra_cnt);
 
+struct desktop_scan_entry {
+	char name[256];
+	uint8_t saved;
+};
+
+static int desktop_scan_entry_cmp(const void *pa, const void *pb) {
+	const struct desktop_scan_entry *a = (const struct desktop_scan_entry *)pa;
+	const struct desktop_scan_entry *b = (const struct desktop_scan_entry *)pb;
+	if (a->saved != b->saved) return a->saved ? -1 : 1;
+	return strcmp(a->name, b->name);
+}
+
 static void desktop_rescan_ws(struct wm_server *server, int ws) {
 	if (!server->desktop_tree || ws < 0 || ws >= MAX_WORKSPACES) return;
 	char dir_path[512];
@@ -9275,41 +9376,28 @@ static void desktop_rescan_ws(struct wm_server *server, int ws) {
 	int placed_y[256];
 	int placed_cnt = 0;
 	int count = 0;
-	char entry_names[256][256];
-	bool entry_saved[256];
+	struct desktop_scan_entry *entries = calloc(256, sizeof(*entries));
+	if (!entries) {
+		free(pos_tbl);
+		return;
+	}
 	int entry_cnt = 0;
 	DIR *d = opendir(dir_path);
 	if (d) {
 		struct dirent *ent;
 		while ((ent = readdir(d)) != NULL && entry_cnt < 256) {
 			if (ent->d_name[0] == '.') continue;
-			snprintf(entry_names[entry_cnt], sizeof(entry_names[entry_cnt]), "%s", ent->d_name);
+			snprintf(entries[entry_cnt].name, sizeof(entries[entry_cnt].name), "%s", ent->d_name);
 			int tx = 0, ty = 0;
 			char ton[64] = "";
-			entry_saved[entry_cnt] = desktop_lookup_saved_pos(pos_tbl, ent->d_name, &tx, &ty, ton, sizeof(ton));
+			entries[entry_cnt].saved = desktop_lookup_saved_pos(pos_tbl, ent->d_name, &tx, &ty, ton, sizeof(ton)) ? 1 : 0;
 			entry_cnt++;
 		}
 		closedir(d);
 	}
-
-	for (int a = 0; a < entry_cnt - 1; a++) {
-		for (int b = a + 1; b < entry_cnt; b++) {
-			bool swap = false;
-			if (!entry_saved[a] && entry_saved[b]) swap = true;
-			else if (entry_saved[a] == entry_saved[b] && strcmp(entry_names[a], entry_names[b]) > 0) swap = true;
-			if (swap) {
-				char tmp_n[256];
-				memcpy(tmp_n, entry_names[a], sizeof(tmp_n));
-				memcpy(entry_names[a], entry_names[b], sizeof(tmp_n));
-				memcpy(entry_names[b], tmp_n, sizeof(tmp_n));
-				bool tmp_s = entry_saved[a];
-				entry_saved[a] = entry_saved[b];
-				entry_saved[b] = tmp_s;
-			}
-		}
-	}
+	if (entry_cnt > 1) qsort(entries, (size_t)entry_cnt, sizeof(*entries), desktop_scan_entry_cmp);
 	for (int ei = 0; ei < entry_cnt && count < 256; ei++) {
-		const char *ename = entry_names[ei];
+		const char *ename = entries[ei].name;
 		char fp[768];
 		snprintf(fp, sizeof(fp), "%.511s/%.255s", dir_path, ename);
 		struct stat st;
@@ -9512,6 +9600,7 @@ static void desktop_rescan_ws(struct wm_server *server, int ws) {
 			wlr_scene_node_set_enabled(&server->desktop_rb_bdr[b]->node, false);
 		}
 	}
+	free(entries);
 	free(pos_tbl);
 	wlr_scene_node_place_above(&server->desktop_tree->node, &server->bg_tree->node);
 	desktop_sync_visibility(server);
@@ -12298,25 +12387,30 @@ static struct wlr_buffer *make_corner_arc_buf(int r, int bpx, const float col[4]
 	if (!raw) return NULL;
 	uint32_t *px = (uint32_t *)raw;
 
+	double r_out2 = ((double)r + 0.5) * ((double)r + 0.5);
+	double r_in = (double)(r - bpx) - 0.5;
+	double r_in2 = r_in > 0.0 ? r_in * r_in : 0.0;
 	for (int y = 0; y < r; y++) {
+		double dy = (r - 0.5) - y;
+		double dy2 = dy * dy;
+		uint32_t *row = px + (size_t)y * (size_t)r;
 		for (int x = 0; x < r; x++) {
 			double dx = (r - 0.5) - x;
-			double dy = (r - 0.5) - y;
-			double dist = sqrt(dx * dx + dy * dy);
+			double d2 = dx * dx + dy2;
+			if (d2 >= r_out2 || d2 <= r_in2) continue;
+			double dist = sqrt(d2);
 			double outer = (double)r - dist + 0.5;
-			if (outer < 0.0) outer = 0.0;
-			if (outer > 1.0) outer = 1.0;
+			if (outer <= 0.001) continue;
 			double inner = dist - (double)(r - bpx) + 0.5;
-			if (inner < 0.0) inner = 0.0;
+			if (inner <= 0.001) continue;
+			if (outer > 1.0) outer = 1.0;
 			if (inner > 1.0) inner = 1.0;
 			double cov = (outer < inner) ? outer : inner;
-			if (cov > 0.001) {
-				uint8_t a = (uint8_t)llround(cov * col[3] * 255.0);
-				uint8_t cr = (uint8_t)llround(col[0] * a);
-				uint8_t cg = (uint8_t)llround(col[1] * a);
-				uint8_t cb = (uint8_t)llround(col[2] * a);
-				px[y * r + x] = ((uint32_t)a << 24) | ((uint32_t)cr << 16) | ((uint32_t)cg << 8) | cb;
-			}
+			uint8_t a = (uint8_t)(cov * col[3] * 255.0 + 0.5);
+			uint8_t cr = (uint8_t)(col[0] * a + 0.5);
+			uint8_t cg = (uint8_t)(col[1] * a + 0.5);
+			uint8_t cb = (uint8_t)(col[2] * a + 0.5);
+			row[x] = ((uint32_t)a << 24) | ((uint32_t)cr << 16) | ((uint32_t)cg << 8) | cb;
 		}
 	}
 
@@ -17293,8 +17387,9 @@ static int notif_dbus_cb(void *m, void *userdata, void *ret_error) {
 static bool wm_strcasestr_ci(const char *hay, const char *needle) {
 	if (!hay || !needle || !needle[0]) return false;
 	size_t nlen = strlen(needle);
-	for (size_t i = 0; hay[i]; i++) {
-		if (strncasecmp(hay + i, needle, nlen) == 0) return true;
+	int first = tolower((unsigned char)needle[0]);
+	for (const char *p = hay; *p; p++) {
+		if (tolower((unsigned char)*p) == first && strncasecmp(p, needle, nlen) == 0) return true;
 	}
 	return false;
 }
@@ -18710,14 +18805,14 @@ static void draw_rounded_panel_bg(uint32_t *px, int w, int h, const float *canva
 		};
 		float ba = (float)(0.56 - 0.28 * t);
 		float bdr[4] = {accent_col[0], accent_col[1], accent_col[2], ba};
-		uint32_t bg_u32 = ((uint32_t)llround(bg[3] * 255.0) << 24) |
-			((uint32_t)llround(bg[0] * bg[3] * 255.0) << 16) |
-			((uint32_t)llround(bg[1] * bg[3] * 255.0) << 8) |
-			(uint32_t)llround(bg[2] * bg[3] * 255.0);
-		uint32_t bdr_u32 = ((uint32_t)llround(bdr[3] * 255.0) << 24) |
-			((uint32_t)llround(bdr[0] * bdr[3] * 255.0) << 16) |
-			((uint32_t)llround(bdr[1] * bdr[3] * 255.0) << 8) |
-			(uint32_t)llround(bdr[2] * bdr[3] * 255.0);
+		uint32_t bg_u32 = ((uint32_t)(bg[3] * 255.0f + 0.5f) << 24) |
+			((uint32_t)(bg[0] * bg[3] * 255.0f + 0.5f) << 16) |
+			((uint32_t)(bg[1] * bg[3] * 255.0f + 0.5f) << 8) |
+			(uint32_t)(bg[2] * bg[3] * 255.0f + 0.5f);
+		uint32_t bdr_u32 = ((uint32_t)(bdr[3] * 255.0f + 0.5f) << 24) |
+			((uint32_t)(bdr[0] * bdr[3] * 255.0f + 0.5f) << 16) |
+			((uint32_t)(bdr[1] * bdr[3] * 255.0f + 0.5f) << 8) |
+			(uint32_t)(bdr[2] * bdr[3] * 255.0f + 0.5f);
 		if (y >= rad && y < h - rad && w > 2) {
 			uint32_t *row = px + y * w;
 			row[0] = bdr_u32;
@@ -26347,8 +26442,10 @@ static struct wm_output *output_for_wlr_output(struct wm_server *server, struct 
 static bool wm_str_icontains(const char *hay, const char *needle) {
 	if (!hay || !needle || !needle[0]) return false;
 	size_t nlen = strlen(needle);
+	int first = tolower((unsigned char)needle[0]);
 	for (const char *p = hay; *p; p++) {
-		size_t i = 0;
+		if (tolower((unsigned char)*p) != first) continue;
+		size_t i = 1;
 		while (i < nlen && p[i] && tolower((unsigned char)p[i]) == tolower((unsigned char)needle[i])) i++;
 		if (i == nlen) return true;
 	}
