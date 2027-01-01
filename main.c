@@ -5316,7 +5316,8 @@ static void layout_tiling(struct wm_server *server, struct wm_toplevel *focused_
 						t->last_cfg_h = col_h;
 						wlr_xdg_toplevel_set_size(t->xdg_toplevel, target_w, col_h);
 					}
-				} else if (t->xdg_toplevel->scheduled.width != w || t->xdg_toplevel->scheduled.height != col_h) {
+				} else if (t->xdg_toplevel->scheduled.width != w || t->xdg_toplevel->scheduled.height != col_h ||
+				           t->last_cfg_w != w || t->last_cfg_h != col_h) {
 					t->last_cfg_w = w;
 					t->last_cfg_h = col_h;
 					wlr_xdg_toplevel_set_size(t->xdg_toplevel, w, col_h);
@@ -5943,6 +5944,7 @@ static int anim_timer_cb(void *data) {
 
 	{
 		bool any_tile_w_changed = false;
+		bool any_tile_w_finished = false;
 		struct wm_toplevel *tw_it;
 		wl_list_for_each(tw_it, &server->toplevels, link) {
 			if (tw_it->animating_tile_w) {
@@ -5952,7 +5954,12 @@ static int anim_timer_cb(void *data) {
 				tw_spec.epsilon = 1.5;
 				tw_it->animating_tile_w = step_spring(&tw_it->anim_tile_w, tw_it->target_tile_w, &tw_it->vel_tile_w, &tw_spec, dt);
 				int nw = (int)llround(tw_it->anim_tile_w);
-				if (!tw_it->animating_tile_w) nw = (int)llround(tw_it->target_tile_w);
+				if (!tw_it->animating_tile_w) {
+					nw = (int)llround(tw_it->target_tile_w);
+					tw_it->last_cfg_w = 0;
+					tw_it->last_cfg_h = 0;
+					any_tile_w_finished = true;
+				}
 				if (nw != tw_it->tile_width) {
 					tw_it->tile_width = nw;
 					any_tile_w_changed = true;
@@ -5960,7 +5967,7 @@ static int anim_timer_cb(void *data) {
 				if (tw_it->animating_tile_w) any_active = true;
 			}
 		}
-		if (any_tile_w_changed) {
+		if (any_tile_w_changed || any_tile_w_finished) {
 			if (!server->overview_mode) {
 				layout_tiling(server, focused_wm_toplevel(server));
 				struct wm_toplevel *gt = server->grabbed_toplevel;
@@ -23688,6 +23695,8 @@ static void adjust_tile_width(struct wm_server *server, int delta_pct) {
 	}
 	t->target_tile_w = nw;
 	t->vel_tile_w = 0.0;
+	t->last_cfg_w = 0;
+	t->last_cfg_h = 0;
 	t->animating_tile_w = true;
 	start_anim_loop(server);
 }
@@ -23943,7 +23952,10 @@ static void toggle_col_width_full(struct wm_server *server) {
 		t->target_tile_w = full_w;
 	}
 	t->vel_tile_w = 0.0;
+	t->last_cfg_w = 0;
+	t->last_cfg_h = 0;
 	t->animating_tile_w = true;
+	if (!server->overview_mode) layout_tiling(server, t);
 	start_anim_loop(server);
 }
 
