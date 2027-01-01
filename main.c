@@ -30,7 +30,9 @@
 #include <time.h>
 #include <unistd.h>
 #include <wayland-server-core.h>
+#include <libinput.h>
 #include <wlr/backend.h>
+#include <wlr/backend/libinput.h>
 #include <wlr/backend/session.h>
 #include <wlr/interfaces/wlr_buffer.h>
 #include <wlr/render/allocator.h>
@@ -25455,6 +25457,33 @@ static void server_new_pointer(
 	struct wm_server *server,
 	struct wlr_input_device *device
 ) {
+	if (wlr_input_device_is_libinput(device)) {
+		struct libinput_device *libinput_dev = wlr_libinput_get_device_handle(device);
+		if (libinput_dev && libinput_device_config_tap_get_finger_count(libinput_dev) > 0) {
+			libinput_device_config_tap_set_enabled(libinput_dev, LIBINPUT_CONFIG_TAP_ENABLED);
+			libinput_device_config_tap_set_button_map(libinput_dev, LIBINPUT_CONFIG_TAP_MAP_LRM);
+			libinput_device_config_tap_set_drag_enabled(libinput_dev, LIBINPUT_CONFIG_DRAG_ENABLED);
+			libinput_device_config_tap_set_drag_lock_enabled(libinput_dev, LIBINPUT_CONFIG_DRAG_LOCK_DISABLED);
+			if (libinput_device_config_dwt_is_available(libinput_dev)) {
+				libinput_device_config_dwt_set_enabled(libinput_dev, LIBINPUT_CONFIG_DWT_ENABLED);
+			}
+			if (libinput_device_config_scroll_has_natural_scroll(libinput_dev)) {
+				libinput_device_config_scroll_set_natural_scroll_enabled(libinput_dev, true);
+			}
+			uint32_t scroll_methods = libinput_device_config_scroll_get_methods(libinput_dev);
+			if (scroll_methods & LIBINPUT_CONFIG_SCROLL_2FG) {
+				libinput_device_config_scroll_set_method(libinput_dev, LIBINPUT_CONFIG_SCROLL_2FG);
+			} else if (scroll_methods & LIBINPUT_CONFIG_SCROLL_EDGE) {
+				libinput_device_config_scroll_set_method(libinput_dev, LIBINPUT_CONFIG_SCROLL_EDGE);
+			}
+			uint32_t click_methods = libinput_device_config_click_get_methods(libinput_dev);
+			if (click_methods & LIBINPUT_CONFIG_CLICK_METHOD_BUTTON_AREAS) {
+				libinput_device_config_click_set_method(libinput_dev, LIBINPUT_CONFIG_CLICK_METHOD_BUTTON_AREAS);
+			} else if (click_methods & LIBINPUT_CONFIG_CLICK_METHOD_CLICKFINGER) {
+				libinput_device_config_click_set_method(libinput_dev, LIBINPUT_CONFIG_CLICK_METHOD_CLICKFINGER);
+			}
+		}
+	}
 	wlr_cursor_attach_input_device(server->cursor, device);
 }
 

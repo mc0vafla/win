@@ -15,7 +15,7 @@ PANGO_PKG := $(shell pkg-config --exists pangocairo && echo pangocairo)
 PANGO_CFLAGS := $(if $(PANGO_PKG),-DHAVE_PANGO $(shell pkg-config --cflags $(PANGO_PKG)),)
 PANGO_LIBS   := $(if $(PANGO_PKG),$(shell pkg-config --libs $(PANGO_PKG)),)
 
-PKGS := $(WLROOTS_PKG) wayland-server xkbcommon
+PKGS := $(WLROOTS_PKG) wayland-server xkbcommon libinput
 CFLAGS  := -Wall -Wextra -Werror=implicit-function-declaration -O2 -g -pthread -DWLR_USE_UNSTABLE -I. $(shell pkg-config --cflags $(PKGS)) $(PNG_CFLAGS) $(PANGO_CFLAGS)
 LDLIBS  := -pthread -lm $(shell pkg-config --libs $(PKGS)) $(PNG_LIBS) $(PANGO_LIBS)
 
@@ -34,3 +34,4 @@ clean:
 	rm -f $(TARGET) xdg-shell-protocol.h
 
 .PHONY: all clean
+
